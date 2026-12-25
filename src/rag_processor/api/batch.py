@@ -34,6 +34,7 @@ class JobDetailResponse(BaseModel):
     Attributes:
         job_id (UUID): Unique job identifier.
         batch_id (UUID): Parent batch identifier.
+        trace_id (UUID): Identifies the processing run in the logs of every service.
         filename (str): Original filename.
         file_type (str): MIME type of the file.
         file_size_bytes (int): Size in bytes.
@@ -51,6 +52,7 @@ class JobDetailResponse(BaseModel):
 
     job_id: UUID
     batch_id: UUID
+    trace_id: UUID
     filename: str
     file_type: str
     file_size_bytes: int
@@ -78,6 +80,7 @@ class JobDetailResponse(BaseModel):
         return cls(
             job_id=job.job_id,
             batch_id=job.batch_id,
+            trace_id=job.trace_id,
             filename=job.filename,
             file_type=job.file_type,
             file_size_bytes=job.file_size_bytes,

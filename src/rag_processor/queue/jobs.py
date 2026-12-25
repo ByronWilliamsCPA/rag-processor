@@ -6,17 +6,23 @@ Functions for enqueuing jobs and checking their status.
 from __future__ import annotations
 
 import asyncio
+import shutil
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from redis.exceptions import RedisError
 from rq.timeouts import JobTimeoutException
 
+from rag_processor.core.config import settings
+from rag_processor.core.pipeline_config import get_pipeline_config
+from rag_processor.middleware.correlation import set_correlation_id
 from rag_processor.models.batch import Batch, BatchStatus
 from rag_processor.models.job import Job, JobStatus
 from rag_processor.models.job_errors import JobErrorCode, describe_job_error
+from rag_processor.pipelines import PipelineError, run_pipeline
 from rag_processor.queue.client import get_queue_client
 from rag_processor.queue.redis_store import get_redis_store
 from rag_processor.utils.logging import get_logger
@@ -35,12 +41,26 @@ UTC = timezone.utc  # noqa: UP017
 
 logger = get_logger(__name__)
 
-# Default per-job processing timeout (seconds) applied when enqueuing to RQ.
-JOB_TIMEOUT_SECONDS = 600
+# Time a job gets on top of its pipeline's own limit, to record the outcome. RQ
+# stops the job at the end of it.
+JOB_TIMEOUT_MARGIN_SECONDS = 60
 
 # Extra time after the timeout before a silent job is declared lost. RQ enforces
 # the timeout, so a job past this point has no live worker.
 LOST_JOB_GRACE_SECONDS = 60
+
+
+def _job_timeout(job: Job) -> int:
+    """Return how long RQ lets a job run.
+
+    Args:
+        job (Job): The job.
+
+    Returns:
+        int: Seconds.
+    """
+    config = get_pipeline_config().pipelines.get(job.routed_to)
+    return (config.timeout if config else 0) + JOB_TIMEOUT_MARGIN_SECONDS
 
 
 def _publish(event: BatchEvent) -> None:
@@ -84,7 +104,7 @@ def enqueue_job(job: Job) -> str:
         process_job_task,
         str(job.job_id),
         priority=job.priority,
-        job_timeout=JOB_TIMEOUT_SECONDS,
+        job_timeout=_job_timeout(job),
     )
 
     logger.info(
@@ -156,7 +176,7 @@ def enqueue_batch_jobs(batch: Batch, jobs: list[Job]) -> list[str]:
                 process_job_task,
                 str(job.job_id),
                 priority=job.priority,
-                job_timeout=JOB_TIMEOUT_SECONDS,
+                job_timeout=_job_timeout(job),
             )
             enqueued_rq_jobs.append(rq_job)
     except Exception:
@@ -345,6 +365,9 @@ def process_job_task(job_id: str) -> dict[str, str]:
         logger.error("Job not found for processing", job_id=job_id)
         return {"status": "error", "error": "Job not found"}
 
+    # Logs of this run, here and in the downstream service, share the trace ID.
+    set_correlation_id(str(job.trace_id))
+
     # An enqueue that failed partway deletes its batch, but cannot recall a job
     # a worker has already picked up.
     if store.get_batch(job.batch_id) is None:
@@ -364,9 +387,7 @@ def process_job_task(job_id: str) -> dict[str, str]:
     # #VERIFY: claim the job with a compare-and-set, which fails if it is gone or
     # no longer queued. The deadline is recorded first, so a worker that dies
     # right after claiming is still found by fail_stale_jobs().
-    store.mark_active(
-        job_id, time.time() + JOB_TIMEOUT_SECONDS + LOST_JOB_GRACE_SECONDS
-    )
+    store.mark_active(job_id, time.time() + _job_timeout(job) + LOST_JOB_GRACE_SECONDS)
     claimed = store.update_job_status(
         job_id,
         status=JobStatus.PROCESSING.value,
@@ -401,21 +422,32 @@ def process_job_task(job_id: str) -> dict[str, str]:
     update_batch_progress(job.batch_id)
 
     try:
-        _run_pipeline(job)
+        result_path = run_pipeline(job)
     except Exception as exc:
         # Worker boundary: any pipeline failure must be recorded against the
         # job and reflected in the batch rather than crashing the worker and
         # leaving the batch stuck in PROCESSING.
-        logger.exception(
-            "Job processing failed",
-            job_id=job_id,
-            batch_id=str(job.batch_id),
-        )
-        code = (
-            JobErrorCode.TIMEOUT
-            if isinstance(exc, JobTimeoutException)
-            else JobErrorCode.INTERNAL_ERROR
-        )
+        if isinstance(exc, PipelineError):
+            # A known reason, so the traceback would add nothing.
+            code = exc.code
+            logger.warning(
+                "Job failed",
+                job_id=job_id,
+                batch_id=str(job.batch_id),
+                error_code=code.value,
+                detail=exc.detail,
+            )
+        else:
+            code = (
+                JobErrorCode.TIMEOUT
+                if isinstance(exc, JobTimeoutException)
+                else JobErrorCode.INTERNAL_ERROR
+            )
+            logger.exception(
+                "Job processing failed",
+                job_id=job_id,
+                batch_id=str(job.batch_id),
+            )
         # If Redis itself is down these writes fail too. Swallow that so the
         # worker exits cleanly: the job keeps its deadline in the active set, so
         # fail_stale_jobs() records the failure once Redis is back.
@@ -432,11 +464,14 @@ def process_job_task(job_id: str) -> dict[str, str]:
     completed = store.update_job_status(
         job_id,
         status=JobStatus.COMPLETED.value,
+        result_path=result_path,
         completed_at=datetime.now(tz=UTC).isoformat(),
         expected_status=(JobStatus.PROCESSING,),
     )
     store.clear_active(job_id)
     if not completed:
+        # Nothing refers to these results, so nothing would ever remove them.
+        shutil.rmtree(Path(settings.result_dir) / result_path, ignore_errors=True)
         logger.warning(
             "Job finished after it was deleted or marked failed; result ignored",
             job_id=job_id,
@@ -510,41 +545,37 @@ def fail_stale_jobs() -> int:
     Returns:
         int: Number of jobs marked failed.
     """
-    store = get_redis_store()
-    recovered = 0
-    for job_id in store.get_overdue_jobs(time.time()):
-        try:
-            job = store.get_job(job_id)
-        except (KeyError, ValueError):
-            # Overdue jobs come back in the same order every time, so raising
-            # here would block recovery of every job behind this one for good.
-            logger.exception("Unreadable job record; skipping", job_id=job_id)
-            job = None
-        if job is None:
-            store.clear_active(job_id)
-            continue
-        if _fail_job(store, job, JobErrorCode.WORKER_LOST):
-            recovered += 1
-            logger.warning(
-                "Job lost its worker; marked failed",
-                job_id=job_id,
-                batch_id=str(job.batch_id),
-            )
-    return recovered
+    overdue = get_redis_store().get_overdue_jobs(time.time())
+    return sum(fail_lost_job(job_id) for job_id in overdue)
 
 
-def _run_pipeline(job: Job) -> None:
-    """Execute the processing pipeline for a job.
+def fail_lost_job(job_id: str) -> bool:
+    """Fail a job whose worker is gone.
 
-    Placeholder for the pipeline adapter call. Isolated into its own function so
-    the failure-handling boundary in ``process_job_task`` has a single, mockable
-    seam and real pipeline errors are captured per job.
+    Does nothing to a job that has finished, so it is safe to call twice.
 
     Args:
-        job (Job): The job to process.
+        job_id (str): Job identifier.
+
+    Returns:
+        bool: True if this call marked the job failed.
     """
-    logger.debug(
-        "Running pipeline (no-op placeholder)",
-        job_id=str(job.job_id),
-        pipeline=job.routed_to.value,
-    )
+    store = get_redis_store()
+    try:
+        job = store.get_job(job_id)
+    except (KeyError, ValueError):
+        # Overdue jobs come back in the same order every time, so raising here
+        # would block recovery of every job behind this one for good.
+        logger.exception("Unreadable job record; skipping", job_id=job_id)
+        job = None
+    if job is None:
+        store.clear_active(job_id)
+        return False
+    failed = _fail_job(store, job, JobErrorCode.WORKER_LOST)
+    if failed:
+        logger.warning(
+            "Job lost its worker; marked failed",
+            job_id=job_id,
+            batch_id=str(job.batch_id),
+        )
+    return failed

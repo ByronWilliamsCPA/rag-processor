@@ -17,9 +17,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **config**: removed the `vector_stores` block from `config/pipelines.yaml` and `VectorStoreConfig` /
   `PipelineConfiguration.vector_stores` from `rag_processor.core.pipeline_config`. A leftover `vector_stores` key in a
   config file is ignored.
+- **config**: `config/pipelines.yaml` is now what the worker uses, and it names only the services that exist. `ocr` and
+  `doc_processing` are Prepare-Doc; `transcription` is Prepare-Audio. Addresses and keys come from `PREPARE_DOC_URL`,
+  `PREPARE_DOC_API_KEY`, `PREPARE_AUDIO_URL`, `PREPARE_AUDIO_API_KEY` and `PREPARE_AUDIO_LANGUAGE`. There are no
+  `localhost` defaults. The `fusion`, `routing`, `rate_limiting` and `health_check` settings are gone, nothing read
+  them. A missing or invalid file is now an error at startup.
+- **worker**: run `python -m rag_processor.queue.worker` instead of `rq worker`. The new entrypoint applies the logging
+  settings, checks the pipeline configuration and fails a job at once when its process is killed. It connects with the
+  `RAG_PROCESSOR_REDIS_*` settings.
 
 ### Fixed
 
+- **jobs**: jobs were marked `completed` without being processed. The worker now sends each file to its service and
+  completes the job only after the result is stored. A job whose service has no URL fails with
+  `pipeline_not_configured`; Office files, GIF and plain text fail with `unsupported_file_type`, because no service
+  accepts them yet.
 - **jobs**: live updates now work. The WebSocket endpoint and its Redis bridge existed, but nothing ever published an
   event. Batch and job changes are now announced after they are stored.
 - **jobs**: a batch could stay in `processing` for good when two workers finished its last jobs at the same moment, or
@@ -36,9 +48,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **docker**: Redis uses `noeviction`. `allkeys-lru` could silently drop queued jobs and job state under memory pressure.
 - **docker**: the development stack works without a Cloudflare account, allows the frontend's origin, reloads on source
   changes, has a health check that exists in the image, and listens on `127.0.0.1` only.
-- **config**: the `transcription` pipeline URL now points at audio-processor's real route, `POST /api/v1/process`
-  (was `/api/v1/transcribe`). The `ocr`, `doc_processing` and `fusion` entries are marked as placeholders with no
-  matching service in the current pipeline design.
 
 ### Security
 
@@ -53,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **pipelines**: hand-off to Prepare-Doc (`POST /process`) and Prepare-Audio (`POST /api/v1/process`, then status and
+  results). Temporary failures are retried within the job's time limit. Results are written to
+  `{result_dir}/{trace_id}/01-preprocessed/` or `02-transcribed/`. Job responses include `trace_id`, which is also
+  sent to the service as `X-Correlation-ID`. A transcription that comes back without a transcript is a failure.
 - **jobs**: a failed job now carries `error_code` and `suggested_action` next to `error_message` in
   `GET /api/v1/batch/{batch_id}` and `GET /api/v1/batch/job/{job_id}`. Messages are written for the person who uploaded
   the file; the raw exception goes to the logs only.

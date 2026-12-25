@@ -192,7 +192,11 @@ class RedisStore:
         if not data:
             return None
 
-        return Batch.from_redis_dict(data)
+        try:
+            return Batch.from_redis_dict(data)
+        except (KeyError, ValueError):
+            logger.warning("Ignoring unreadable batch record", batch_id=str(batch_id))
+            return None
 
     def update_batch_status(
         self,
@@ -328,7 +332,11 @@ class RedisStore:
         if not data:
             return None
 
-        return Job.from_redis_dict(data)
+        try:
+            return Job.from_redis_dict(data)
+        except (KeyError, ValueError):
+            logger.warning("Ignoring unreadable job record", job_id=str(job_id))
+            return None
 
     def update_job_status(
         self,
@@ -337,6 +345,7 @@ class RedisStore:
         status: str | None = None,
         error_code: str | None = None,
         error_message: str | None = None,
+        result_path: str | None = None,
         retry_count: int | None = None,
         started_at: str | None = None,
         completed_at: str | None = None,
@@ -352,6 +361,7 @@ class RedisStore:
             status (str | None): New status value.
             error_code (str | None): Machine-readable failure reason.
             error_message (str | None): Error message if failed.
+            result_path (str | None): Folder that holds the results.
             retry_count (int | None): Updated retry count.
             started_at (str | None): Processing start time (ISO format).
             completed_at (str | None): Processing completion time (ISO format).
@@ -366,6 +376,7 @@ class RedisStore:
             "status": status,
             "error_code": error_code,
             "error_message": error_message,
+            "result_path": result_path,
             "retry_count": retry_count,
             "started_at": started_at,
             "completed_at": completed_at,

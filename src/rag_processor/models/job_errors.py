@@ -18,11 +18,24 @@ class JobErrorCode(StrEnum):
         INTERNAL_ERROR: Unexpected error inside this service.
         TIMEOUT: The job ran longer than its time limit.
         WORKER_LOST: The worker stopped before it could record a result.
+        PIPELINE_NOT_CONFIGURED: No usable connection settings for the service: no
+            URL, a wrong URL, or a refused API key.
+        UNSUPPORTED_FILE_TYPE: No service can process this type of file.
+        FILE_MISSING: The stored upload is gone.
+        FILE_REJECTED: The service refused the file itself.
+        PROCESSING_FAILED: The service accepted the file but could not process it.
+        SERVICE_UNAVAILABLE: The service did not answer, or kept failing.
     """
 
     INTERNAL_ERROR = "internal_error"
     TIMEOUT = "timeout"
     WORKER_LOST = "worker_lost"
+    PIPELINE_NOT_CONFIGURED = "pipeline_not_configured"
+    UNSUPPORTED_FILE_TYPE = "unsupported_file_type"
+    FILE_MISSING = "file_missing"
+    FILE_REJECTED = "file_rejected"
+    PROCESSING_FAILED = "processing_failed"
+    SERVICE_UNAVAILABLE = "service_unavailable"
 
 
 @dataclass(frozen=True)
@@ -52,6 +65,38 @@ _CATALOG: dict[JobErrorCode, JobErrorInfo] = {
     JobErrorCode.WORKER_LOST: JobErrorInfo(
         message="Processing was interrupted before it finished.",
         suggested_action="Try again. Your file is still stored.",
+    ),
+    JobErrorCode.PIPELINE_NOT_CONFIGURED: JobErrorInfo(
+        message="The service that processes this kind of file is not set up.",
+        suggested_action=(
+            "Contact support. Your file is stored and can be processed once the"
+            " service is set up."
+        ),
+    ),
+    JobErrorCode.UNSUPPORTED_FILE_TYPE: JobErrorInfo(
+        message="This type of file cannot be processed yet.",
+        suggested_action="Convert the file to PDF and upload it again.",
+    ),
+    JobErrorCode.FILE_MISSING: JobErrorInfo(
+        message="The uploaded file is no longer stored.",
+        suggested_action="Upload the file again.",
+    ),
+    JobErrorCode.FILE_REJECTED: JobErrorInfo(
+        message="The file could not be read. It may be damaged, too large or empty.",
+        suggested_action=(
+            "Check that the file opens on your computer, then upload it again."
+        ),
+    ),
+    JobErrorCode.PROCESSING_FAILED: JobErrorInfo(
+        message="The file was read, but processing it failed.",
+        suggested_action=(
+            "Try again. If it keeps failing, the file may contain something that"
+            " cannot be processed."
+        ),
+    ),
+    JobErrorCode.SERVICE_UNAVAILABLE: JobErrorInfo(
+        message="The processing service is not available right now.",
+        suggested_action="Try again in a few minutes.",
     ),
 }
 

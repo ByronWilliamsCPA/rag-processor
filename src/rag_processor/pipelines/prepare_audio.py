@@ -1,0 +1,138 @@
+"""Prepare-Audio: transcription of audio and video.
+
+`POST /api/v1/process` queues the file; the result is fetched once the job's
+status is `completed`.
+Service: https://github.com/ByronWilliamsCPA/audio-processor
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from uuid import UUID
+
+from rag_processor.models.job_errors import JobErrorCode
+from rag_processor.pipelines.client import json_object
+from rag_processor.pipelines.errors import PipelineError
+from rag_processor.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from rag_processor.models.job import Job
+    from rag_processor.pipelines.client import ServiceClient
+
+logger = get_logger(__name__)
+
+ARTIFACTS = ("docling_dom.json", "transcript.txt", "transcript.srt", "transcript.vtt")
+
+FIRST_POLL_SECONDS = 2.0
+MAX_POLL_SECONDS = 15.0
+
+
+def run(
+    job: Job, client: ServiceClient, options: Mapping[str, str]
+) -> dict[str, bytes]:
+    """Have Prepare-Audio transcribe a recording.
+
+    Args:
+        job (Job): The job to run.
+        client (ServiceClient): Client for the service.
+        options (Mapping[str, str]): Extra form fields, for example `language`.
+
+    Returns:
+        dict[str, bytes]: Result files by name.
+
+    Raises:
+        PipelineError: If the recording could not be transcribed.
+    """
+    response = client.upload(
+        "/api/v1/process",
+        Path(job.file_path),
+        job.filename,
+        job.file_type,
+        data=options,
+        repeatable=False,
+    )
+    remote_id = _remote_job_id(json_object(response))
+    logger.info("Transcription queued", remote_job_id=remote_id)
+
+    _wait_until_done(client, remote_id)
+
+    # The full result is required. The other formats are generated from it, and
+    # the service may finish without some of them.
+    results = client.get(f"/api/v1/results/{remote_id}")
+    _require_transcript(json_object(results))
+    files = {"result.json": results.content}
+    for name in ARTIFACTS:
+        try:
+            files[name] = client.get(f"/api/v1/artifacts/{remote_id}/{name}").content
+        except PipelineError as exc:
+            # Only an artifact the service does not have may be left out.
+            if exc.status != 404:
+                raise
+            logger.warning("Artifact not available", artifact=name, problem=exc.detail)
+    return files
+
+
+def _remote_job_id(body: dict[str, Any]) -> str:
+    """Read the job ID from the submit response.
+
+    Args:
+        body (dict[str, Any]): Parsed response.
+
+    Returns:
+        str: The job ID, safe to use in a URL path.
+
+    Raises:
+        PipelineError: If there is no valid ID.
+    """
+    try:
+        return str(UUID(str(body.get("job_id"))))
+    except ValueError as exc:
+        raise PipelineError(
+            JobErrorCode.PIPELINE_NOT_CONFIGURED, "response has no valid job_id"
+        ) from exc
+
+
+def _require_transcript(body: dict[str, Any]) -> None:
+    """Reject a result that holds no transcript.
+
+    Prepare-Audio reports a job as completed, with `result.transcription` set to
+    null, when it has no speech-to-text key.
+
+    Args:
+        body (dict[str, Any]): Parsed results response.
+
+    Raises:
+        PipelineError: If there is no transcript.
+    """
+    result = body.get("result")
+    result = result if isinstance(result, dict) else {}
+    if not isinstance(result.get("transcription"), dict):
+        raise PipelineError(
+            JobErrorCode.PIPELINE_NOT_CONFIGURED,
+            f"completed without a transcript: {result.get('warning')}",
+        )
+
+
+def _wait_until_done(client: ServiceClient, remote_id: str) -> None:
+    """Poll until the transcription has finished.
+
+    Args:
+        client (ServiceClient): Client for the service.
+        remote_id (str): The service's job ID.
+
+    Raises:
+        PipelineError: If the transcription failed or took too long.
+    """
+    delay = FIRST_POLL_SECONDS
+    while True:
+        client.sleep(delay)
+        body = json_object(client.get(f"/api/v1/status/{remote_id}"))
+        status = body.get("status")
+        if status == "completed":
+            return
+        if status == "failed":
+            raise PipelineError(JobErrorCode.PROCESSING_FAILED, str(body.get("error")))
+        delay = min(delay * 1.5, MAX_POLL_SECONDS)

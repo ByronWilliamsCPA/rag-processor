@@ -159,23 +159,16 @@ services:
         BUILD_ENV: ${ENVIRONMENT:-development}
     image: rag_processor:${VERSION:-latest}
     container_name: rag_processor-worker
-    # Process jobs from high, default, and low priority queues. Use the `rq`
-    # console script rather than `python -m rq.cli`, which is not a stable
-    # module entry point across rq versions.
-    command: >
-      rq worker
-      high default low
-      --url redis://:${REDIS_PASSWORD:-redispassword}@redis:6379/0
-      --with-scheduler
+    # Processes the high, default and low priority queues. It connects with the
+    # RAG_PROCESSOR_REDIS_* settings below.
+    command: python -m rag_processor.queue.worker
 
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-development}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       REDIS_URL: redis://:${REDIS_PASSWORD:-redispassword}@redis:6379/0
-      # process_job_task builds its job store and event publisher from the
-      # discrete RAG_PROCESSOR_REDIS_* settings (core/redis.py). The RQ --url
-      # flag only configures the queue connection, so these are required for the
-      # worker to record job state and publish WebSocket events.
+      # The queue, job store and event publisher all use the discrete
+      # RAG_PROCESSOR_REDIS_* settings (core/redis.py).
       RAG_PROCESSOR_LOG_LEVEL: ${LOG_LEVEL:-INFO}
       RAG_PROCESSOR_JSON_LOGS: ${JSON_LOGS:-false}
       RAG_PROCESSOR_REDIS_HOST: redis
@@ -183,6 +176,13 @@ services:
       RAG_PROCESSOR_REDIS_PASSWORD: ${REDIS_PASSWORD:-redispassword}
       RAG_PROCESSOR_REDIS_DB: "0"
       RAG_PROCESSOR_ENQUEUE_ENABLED: ${ENQUEUE_ENABLED:-true}
+      # Services that process the files (config/pipelines.yaml). Jobs for a
+      # service with no URL fail with pipeline_not_configured.
+      PREPARE_DOC_URL: ${PREPARE_DOC_URL:-}
+      PREPARE_DOC_API_KEY: ${PREPARE_DOC_API_KEY:-}
+      PREPARE_AUDIO_URL: ${PREPARE_AUDIO_URL:-}
+      PREPARE_AUDIO_API_KEY: ${PREPARE_AUDIO_API_KEY:-}
+      PREPARE_AUDIO_LANGUAGE: ${PREPARE_AUDIO_LANGUAGE:-en}
 
     volumes:
       # Shared file storage with gateway

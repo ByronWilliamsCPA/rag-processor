@@ -37,6 +37,7 @@ class Settings(BaseSettings):
         redis_db (int): Redis database number.
         upload_dir (str): Directory for uploaded files.
         result_dir (str): Directory for processing results.
+        pipeline_config_path (str): YAML file that describes downstream services.
         max_file_size_mb (int): Maximum file size in megabytes.
         allowed_mime_types (list[str]): Allowed MIME types for upload.
         pdf_scanned_chars_threshold (int): PDFs with fewer chars per page classified as scanned.
@@ -174,6 +175,13 @@ class Settings(BaseSettings):
     result_dir: str = Field(
         default="/data/results",
         description="Directory for processing results",
+    )
+    pipeline_config_path: str = Field(
+        default="config/pipelines.yaml",
+        description=(
+            "YAML file that describes the downstream services. A relative path "
+            "is resolved against the working directory."
+        ),
     )
     max_file_size_mb: int = Field(
         default=100,

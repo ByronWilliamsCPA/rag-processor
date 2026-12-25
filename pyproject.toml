@@ -81,6 +81,7 @@ dependencies = [
     # See: https://docs.astral.sh/uv/concepts/dependencies/#dependency-specifiers
     "pdfminer-six>=20251230",
     "pymdown-extensions>=10.21.3",
+    "pyyaml>=6.0",
 ]
 
 # Optional dependency groups

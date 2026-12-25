@@ -33,6 +33,7 @@ from rag_processor.api.user import router as user_router
 from rag_processor.auth.cloudflare import CloudflareAuthMiddleware
 from rag_processor.core.config import settings
 from rag_processor.core.exceptions import ProjectBaseError, http_status_for
+from rag_processor.core.pipeline_config import get_pipeline_config
 from rag_processor.core.redis import close_redis_pools
 from rag_processor.middleware import (
     CorrelationMiddleware,
@@ -87,6 +88,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         log_level=settings.log_level,
         cloudflare_enabled=settings.cloudflare_enabled,
     )
+
+    # Fail at startup, not on the first upload, if the file is missing or broken.
+    # Checked before anything is started, so there is nothing left to clean up.
+    if settings.enqueue_enabled:
+        get_pipeline_config()
 
     # Start the event bridge. It degrades gracefully if Redis is unavailable,
     # so a missing broker never blocks application startup.

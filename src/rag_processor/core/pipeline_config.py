@@ -1,380 +1,172 @@
-"""Pipeline configuration loader.
+"""Configuration of the downstream services that process files.
 
-Loads pipeline configuration from YAML file with environment variable substitution.
+Loaded from the YAML file named by `settings.pipeline_config_path`, with
+``${VAR:-default}`` replaced from the environment.
 """
 
 from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from rag_processor.core.config import settings
 from rag_processor.core.exceptions import ConfigurationError
-from rag_processor.models.job import FileClassification, Pipeline
-from rag_processor.utils.logging import get_logger
+from rag_processor.models.job import (
+    Pipeline,  # noqa: TC001 - Pydantic resolves it at runtime
+)
 
-logger = get_logger(__name__)
-
-
-# Environment variable pattern: ${VAR_NAME:-default_value} or ${VAR_NAME}
+# ${VAR_NAME} or ${VAR_NAME:-default_value}
 ENV_VAR_PATTERN = re.compile(r"\$\{([^}:-]+)(?::-([^}]*))?\}")
 
 
 def substitute_env_vars(value: str) -> str:
     """Substitute environment variables in a string.
 
-    Supports format: ${VAR_NAME:-default_value}
+    An unset or empty variable takes the default, as in a shell.
 
     Args:
-        value (str): String potentially containing env var references.
+        value (str): String that may contain `${VAR}` or `${VAR:-default}`.
 
     Returns:
-        str: String with env vars substituted.
+        str: String with the variables substituted.
+    """
+    return ENV_VAR_PATTERN.sub(
+        lambda match: os.environ.get(match.group(1)) or match.group(2) or "", value
+    )
+
+
+class RetryConfig(BaseModel):
+    """How to retry a request that failed for a temporary reason.
+
+    Attributes:
+        model_config: Pydantic model settings.
+        max_attempts (int): Attempts per request, including the first.
+        initial_delay (float): Seconds before the second attempt.
+        backoff_multiplier (float): Factor applied to the delay after each attempt.
+        max_delay (float): Longest delay in seconds.
     """
 
-    def replacer(match: re.Match[str]) -> str:
-        var_name = match.group(1)
-        default_value = match.group(2) or ""
-        return os.environ.get(var_name, default_value)
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
-    return ENV_VAR_PATTERN.sub(replacer, value)
+    max_attempts: int = Field(default=3, ge=1)
+    initial_delay: float = Field(default=2.0, ge=0)
+    backoff_multiplier: float = Field(default=2.0, ge=1)
+    max_delay: float = Field(default=60.0, ge=0)
 
 
-def process_config_values(obj: Any) -> Any:
-    """Recursively process config values, substituting env vars in strings.
+class PipelineConfig(BaseModel):
+    """One downstream service.
 
-    Args:
-        obj (Any): Config object (dict, list, or value).
-
-    Returns:
-        Any: Processed config with env vars substituted.
+    Attributes:
+        model_config: Pydantic model settings.
+        name (str): Name used in logs.
+        url (str): Base URL. Empty if the service is not set up.
+        api_key_env (str): Environment variable that holds the API key.
+        timeout (int): Seconds one job may take in total.
+        retries (RetryConfig): Retry behaviour.
+        options (dict[str, str]): Extra request parameters for the service.
     """
-    if isinstance(obj, dict):
-        return {k: process_config_values(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [process_config_values(item) for item in obj]
-    if isinstance(obj, str):
-        return substitute_env_vars(obj)
-    return obj
 
-
-@dataclass
-class RetryConfig:
-    """Retry configuration for pipeline calls."""
-
-    max_attempts: int = 3
-    backoff_multiplier: float = 2.0
-    initial_delay: float = 1.0
-    max_delay: float = 60.0
-
-
-@dataclass
-class HealthCheckConfig:
-    """Health check configuration for a pipeline."""
-
-    enabled: bool = True
-    path: str = "/health"
-    interval: int = 60
-
-
-@dataclass
-class AuthConfig:
-    """Authentication configuration for a pipeline."""
-
-    type: str = "bearer"
-    token_env: str = ""
-
-    @property
-    def token(self) -> str | None:
-        """Get the auth token from environment.
-
-        Returns:
-            str | None: Auth token string or None if not configured.
-        """
-        if not self.token_env:
-            return None
-        return os.environ.get(self.token_env)
-
-
-@dataclass
-class PipelineConfig:
-    """Configuration for a single processing pipeline."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     name: str
-    description: str
-    url: str
-    timeout: int = 30
-    auth: AuthConfig = field(default_factory=AuthConfig)
-    health_check: HealthCheckConfig = field(default_factory=HealthCheckConfig)
-    retries: RetryConfig = field(default_factory=RetryConfig)
+    url: str = ""
+    api_key_env: str = ""
+    timeout: int = Field(default=900, ge=1)
+    retries: RetryConfig = RetryConfig()
+    options: dict[str, str] = Field(default_factory=dict)
 
-
-@dataclass
-class RateLimitConfig:
-    """Rate limiting configuration."""
-
-    enabled: bool = True
-    requests_per_minute: int = 100
-    burst_size: int = 20
-
-
-@dataclass
-class PipelineConfiguration:
-    """Complete pipeline configuration."""
-
-    version: str
-    default_timeout: int
-    default_retries: RetryConfig
-    pipelines: dict[str, PipelineConfig]
-    routing: dict[FileClassification, Pipeline]
-    rate_limiting: RateLimitConfig
-
-    def get_pipeline(self, pipeline: Pipeline) -> PipelineConfig | None:
-        """Get configuration for a specific pipeline.
+    @field_validator("url")
+    @classmethod
+    def _check_url(cls, url: str) -> str:
+        """Reject a URL that no request could be sent to.
 
         Args:
-            pipeline (Pipeline): The pipeline enum value.
+            url (str): Configured URL.
 
         Returns:
-            PipelineConfig | None: Pipeline configuration or None if not found.
+            str: The URL, unchanged.
+
+        Raises:
+            ValueError: If the URL is set but does not start with http(s)://.
         """
-        if pipeline == Pipeline.NONE:
-            return None
-        return self.pipelines.get(pipeline.value)
+        if url and not url.startswith(("http://", "https://")):
+            msg = "must start with http:// or https://"
+            raise ValueError(msg)
+        return url
 
-    def get_pipeline_for_classification(
-        self, classification: FileClassification
-    ) -> Pipeline:
-        """Get the target pipeline for a file classification.
-
-        Args:
-            classification (FileClassification): The file classification.
+    @property
+    def api_key(self) -> str | None:
+        """Read the API key from the environment.
 
         Returns:
-            Pipeline: Target pipeline.
+            str | None: The key, or None if the service needs none.
         """
-        return self.routing.get(classification, Pipeline.NONE)
+        return os.environ.get(self.api_key_env) or None
 
 
-def load_pipeline_config(
-    config_path: str | Path | None = None,
-    *,
-    strict: bool = False,
-) -> PipelineConfiguration:
-    """Load pipeline configuration from YAML file.
+class PipelineConfiguration(BaseModel):
+    """All downstream services.
 
-    Falls back to default configuration if the file doesn't exist, unless
-    strict mode is enabled.
+    Unknown top-level blocks are ignored, such as `vector_stores` in older files.
+
+    Attributes:
+        model_config: Pydantic model settings.
+        pipelines (dict[Pipeline, PipelineConfig]): Service for each pipeline.
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    pipelines: dict[Pipeline, PipelineConfig]
+
+
+def _substitute(node: Any) -> Any:
+    """Substitute environment variables in every string of a parsed YAML file.
 
     Args:
-        config_path (str | Path | None): Path to the config file. If None, uses default location.
-        strict (bool): If True, raise ConfigurationError when the file is missing
-            instead of silently falling back to the built-in localhost
-            defaults. Use in production to fail fast on misconfiguration.
+        node (Any): Parsed YAML value.
 
     Returns:
-        PipelineConfiguration: Loaded pipeline configuration.
+        Any: The same structure with variables substituted.
+    """
+    if isinstance(node, dict):
+        return {key: _substitute(value) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_substitute(item) for item in node]
+    return substitute_env_vars(node) if isinstance(node, str) else node
+
+
+def load_pipeline_config(path: str | Path) -> PipelineConfiguration:
+    """Load the pipeline configuration.
+
+    Args:
+        path (str | Path): YAML file to read.
+
+    Returns:
+        PipelineConfiguration: The validated configuration.
 
     Raises:
-        ConfigurationError: In strict mode, when the config file is missing.
+        ConfigurationError: If the file is missing or invalid.
     """
-    if config_path is None:
-        # Default to config/pipelines.yaml relative to project root
-        config_path = (
-            Path(__file__).parent.parent.parent.parent / "config" / "pipelines.yaml"
-        )
-    else:
-        config_path = Path(config_path)
-
-    if not config_path.exists():
-        if strict:
-            msg = f"Pipeline config file not found: {config_path}"
-            raise ConfigurationError(msg, details={"path": str(config_path)})
-        logger.warning(
-            "Pipeline config not found, using built-in defaults (which point at "
-            "localhost and are NOT production-safe)",
-            path=str(config_path),
-        )
-        return _create_default_config()
-
-    logger.info("Loading pipeline configuration", path=str(config_path))
-
-    with config_path.open("r") as f:
-        raw_config = yaml.safe_load(f)
-
-    # Process env vars
-    config = process_config_values(raw_config)
-
-    return _parse_config(config)
+    try:
+        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        return PipelineConfiguration.model_validate(_substitute(raw))
+    except (OSError, yaml.YAMLError, ValidationError) as exc:
+        msg = f"Cannot load pipeline config {path}: {exc}"
+        raise ConfigurationError(msg, details={"path": str(path)}) from exc
 
 
-def _create_default_config() -> PipelineConfiguration:
-    """Create default configuration when no config file exists.
-
-    Returns:
-        PipelineConfiguration: Default pipeline configuration with standard pipelines.
-    """
-    default_retries = RetryConfig()
-
-    return PipelineConfiguration(
-        version="1.0",
-        default_timeout=30,
-        default_retries=default_retries,
-        pipelines={
-            "ocr": PipelineConfig(
-                name="OCR Pipeline",
-                description="Optical character recognition",
-                url="http://localhost:8001/api/v1/ocr",
-                timeout=120,
-            ),
-            "transcription": PipelineConfig(
-                name="Transcription Pipeline",
-                description="Audio/video transcription",
-                url="http://localhost:8002/api/v1/transcribe",
-                timeout=300,
-            ),
-            "doc_processing": PipelineConfig(
-                name="Document Processing",
-                description="Document text extraction",
-                url="http://localhost:8003/api/v1/extract",
-                timeout=60,
-            ),
-            "fusion": PipelineConfig(
-                name="Fusion Pipeline",
-                description="Multi-modal fusion",
-                url="http://localhost:8004/api/v1/fuse",
-                timeout=180,
-            ),
-        },
-        routing={
-            FileClassification.SCANNED_PDF: Pipeline.OCR,
-            FileClassification.BORN_DIGITAL_PDF: Pipeline.DOC_PROCESSING,
-            FileClassification.IMAGE: Pipeline.OCR,
-            FileClassification.AUDIO: Pipeline.TRANSCRIPTION,
-            FileClassification.VIDEO: Pipeline.TRANSCRIPTION,
-            FileClassification.DOCUMENT: Pipeline.DOC_PROCESSING,
-            FileClassification.UNKNOWN: Pipeline.NONE,
-        },
-        rate_limiting=RateLimitConfig(),
-    )
-
-
-def _parse_config(config: dict[str, Any]) -> PipelineConfiguration:
-    """Parse raw config dict into typed configuration.
-
-    Args:
-        config (dict[str, Any]): Raw config dictionary.
-
-    Returns:
-        PipelineConfiguration: Typed pipeline configuration.
-    """
-    # Parse default retries
-    default_retries_raw = config.get("default_retries", {})
-    default_retries = RetryConfig(
-        max_attempts=default_retries_raw.get("max_attempts", 3),
-        backoff_multiplier=default_retries_raw.get("backoff_multiplier", 2.0),
-        initial_delay=default_retries_raw.get("initial_delay", 1.0),
-        max_delay=default_retries_raw.get("max_delay", 60.0),
-    )
-
-    # Parse pipelines
-    pipelines: dict[str, PipelineConfig] = {}
-    for name, pipeline_raw in config.get("pipelines", {}).items():
-        auth_raw = pipeline_raw.get("auth", {})
-        health_raw = pipeline_raw.get("health_check", {})
-        retries_raw = pipeline_raw.get("retries", {})
-
-        pipelines[name] = PipelineConfig(
-            name=pipeline_raw.get("name", name),
-            description=pipeline_raw.get("description", ""),
-            url=pipeline_raw.get("url", ""),
-            timeout=pipeline_raw.get("timeout", config.get("default_timeout", 30)),
-            auth=AuthConfig(
-                type=auth_raw.get("type", "bearer"),
-                token_env=auth_raw.get("token_env", ""),
-            ),
-            health_check=HealthCheckConfig(
-                enabled=health_raw.get("enabled", True),
-                path=health_raw.get("path", "/health"),
-                interval=health_raw.get("interval", 60),
-            ),
-            retries=RetryConfig(
-                max_attempts=retries_raw.get(
-                    "max_attempts", default_retries.max_attempts
-                ),
-                backoff_multiplier=retries_raw.get(
-                    "backoff_multiplier", default_retries.backoff_multiplier
-                ),
-                initial_delay=retries_raw.get(
-                    "initial_delay", default_retries.initial_delay
-                ),
-                max_delay=retries_raw.get("max_delay", default_retries.max_delay),
-            ),
-        )
-
-    # Parse routing
-    routing: dict[FileClassification, Pipeline] = {}
-    for classification_str, pipeline_str in config.get("routing", {}).items():
-        try:
-            classification = FileClassification(classification_str)
-            pipeline = Pipeline(pipeline_str)
-            routing[classification] = pipeline
-        except ValueError:
-            logger.warning(
-                "Invalid routing entry",
-                classification=classification_str,
-                pipeline=pipeline_str,
-            )
-
-    # Parse rate limiting
-    rate_limit_raw = config.get("rate_limiting", {})
-    rate_limiting = RateLimitConfig(
-        enabled=rate_limit_raw.get("enabled", True),
-        requests_per_minute=rate_limit_raw.get("requests_per_minute", 100),
-        burst_size=rate_limit_raw.get("burst_size", 20),
-    )
-
-    return PipelineConfiguration(
-        version=config.get("version", "1.0"),
-        default_timeout=config.get("default_timeout", 30),
-        default_retries=default_retries,
-        pipelines=pipelines,
-        routing=routing,
-        rate_limiting=rate_limiting,
-    )
-
-
-# Global config instance (lazy loaded)
-_config: PipelineConfiguration | None = None
-
-
+@lru_cache(maxsize=1)
 def get_pipeline_config() -> PipelineConfiguration:
-    """Get the global pipeline configuration.
+    """Load the configured pipelines once per process.
 
     Returns:
-        PipelineConfiguration: Pipeline configuration (lazy loaded).
+        PipelineConfiguration: The pipeline configuration.
     """
-    global _config  # noqa: PLW0603
-    if _config is None:
-        _config = load_pipeline_config()
-    return _config
-
-
-def reload_pipeline_config(
-    config_path: str | Path | None = None,
-) -> PipelineConfiguration:
-    """Reload the pipeline configuration.
-
-    Args:
-        config_path (str | Path | None): Optional path to config file.
-
-    Returns:
-        PipelineConfiguration: Reloaded pipeline configuration.
-    """
-    global _config  # noqa: PLW0603
-    _config = load_pipeline_config(config_path)
-    return _config
+    return load_pipeline_config(settings.pipeline_config_path)

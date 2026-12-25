@@ -96,6 +96,8 @@ class Job(BaseModel):
     Attributes:
         job_id (UUID): Unique identifier for the job.
         batch_id (UUID): ID of the parent batch.
+        trace_id (UUID): Identifies one processing run across all services. Names
+            the folder that holds the run's results.
         filename (str): Original filename.
         file_path (str): Path to stored file.
         file_type (str): MIME type of the file.
@@ -106,6 +108,8 @@ class Job(BaseModel):
         priority (Priority): Job priority level.
         error_code (str | None): Machine-readable failure reason (see `job_errors`).
         error_message (str | None): Error message if failed.
+        result_path (str | None): Folder with the results, relative to
+            `settings.result_dir`. Set once the job is completed.
         retry_count (int): Number of retry attempts.
         max_retries (int): Maximum retry attempts allowed.
         created_at (datetime): When the job was created.
@@ -116,6 +120,9 @@ class Job(BaseModel):
 
     job_id: UUID = Field(default_factory=uuid4, description="Unique job identifier")
     batch_id: UUID = Field(..., description="Parent batch identifier")
+    trace_id: UUID = Field(
+        default_factory=uuid4, description="Processing run identifier"
+    )
     filename: str = Field(..., min_length=1, description="Original filename")
     file_path: str = Field(..., description="Path to stored file")
     file_type: str = Field(..., description="MIME type of the file")
@@ -131,6 +138,9 @@ class Job(BaseModel):
     )
     error_message: str | None = Field(
         default=None, description="Error message if failed"
+    )
+    result_path: str | None = Field(
+        default=None, description="Result folder, relative to the result directory"
     )
     retry_count: int = Field(default=0, ge=0, description="Current retry count")
     max_retries: int = Field(default=3, ge=0, description="Maximum retries")
@@ -197,6 +207,7 @@ class Job(BaseModel):
         return {
             "job_id": str(self.job_id),
             "batch_id": str(self.batch_id),
+            "trace_id": str(self.trace_id),
             "filename": self.filename,
             "file_path": self.file_path,
             "file_type": self.file_type,
@@ -207,6 +218,7 @@ class Job(BaseModel):
             "priority": self.priority.value,
             "error_code": self.error_code or "",
             "error_message": self.error_message or "",
+            "result_path": self.result_path or "",
             "retry_count": str(self.retry_count),
             "max_retries": str(self.max_retries),
             "created_at": self.created_at.isoformat(),
@@ -228,6 +240,8 @@ class Job(BaseModel):
         return cls(
             job_id=UUID(data["job_id"]),
             batch_id=UUID(data["batch_id"]),
+            # Absent on jobs written before this field existed.
+            trace_id=UUID(data.get("trace_id") or data["job_id"]),
             filename=data["filename"],
             file_path=data["file_path"],
             file_type=data["file_type"],
@@ -239,6 +253,7 @@ class Job(BaseModel):
             # Absent on jobs written before this field existed.
             error_code=data.get("error_code") or None,
             error_message=data["error_message"] or None,
+            result_path=data.get("result_path") or None,
             retry_count=int(data["retry_count"]),
             max_retries=int(data["max_retries"]),
             created_at=_parse_iso_datetime(data["created_at"]),
