@@ -111,7 +111,7 @@
           "ingest"
         ],
         "summary": "Upload files for processing",
-        "description": "Upload one or more files for RAG pipeline processing. Each file is validated for size and MIME type, then assigned to a pipeline. Files that cannot be accepted are listed in `rejected`; the others are processed. Requires Cloudflare Access authentication.",
+        "description": "Upload one or more files for RAG pipeline processing. Each file is validated for size and MIME type, then assigned to a pipeline. Files that cannot be accepted are listed in `rejected`; the others are queued, or, if background processing is turned off, only stored: `status` is then `stored` and `tracked` is false. Requires Cloudflare Access authentication.",
         "operationId": "ingest_files_api_v1_ingest_post",
         "parameters": [
           {
@@ -841,7 +841,7 @@
             "title": "Batch Id"
           },
           "status": {
-            "$ref": "#/components/schemas/BatchStatus"
+            "$ref": "#/components/schemas/UploadStatus"
           },
           "total_files": {
             "type": "integer",
@@ -880,7 +880,7 @@
           "jobs"
         ],
         "title": "IngestResponse",
-        "description": "Response model for file ingestion.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    status (BatchStatus): Batch status.\n    total_files (int): Total number of files uploaded.\n    jobs (list[JobResponse]): List of created jobs.\n    tracked (bool): Whether the batch was queued, so its status can be\n        followed. False when background processing is turned off.\n    rejected (list[RejectedFile]): Files that were not accepted, with the reason.\n    message (str): Human-readable message."
+        "description": "Response model for file ingestion.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    status (UploadStatus): `queued`, or `stored` if nothing will be processed.\n    total_files (int): Total number of files uploaded.\n    jobs (list[JobResponse]): List of created jobs.\n    tracked (bool): Whether the batch was queued, so its status can be\n        followed. False when background processing is turned off.\n    rejected (list[RejectedFile]): Files that were not accepted, with the reason.\n    message (str): Human-readable message."
       },
       "JobAttempt": {
         "properties": {
@@ -1112,7 +1112,7 @@
             "title": "File Size Bytes"
           },
           "status": {
-            "$ref": "#/components/schemas/JobStatus"
+            "$ref": "#/components/schemas/UploadStatus"
           },
           "classification": {
             "$ref": "#/components/schemas/FileClassification"
@@ -1132,7 +1132,7 @@
           "pipeline"
         ],
         "title": "JobResponse",
-        "description": "Response model for a job.\n\nAttributes:\n    job_id (UUID): Unique job identifier.\n    filename (str): Original filename.\n    file_type (str): MIME type of the file.\n    file_size_bytes (int): Size in bytes.\n    status (JobStatus): Current job status.\n    classification (FileClassification): File classification for routing.\n    pipeline (Pipeline): Target processing pipeline."
+        "description": "Response model for a job.\n\nAttributes:\n    job_id (UUID): Unique job identifier.\n    filename (str): Original filename.\n    file_type (str): MIME type of the file.\n    file_size_bytes (int): Size in bytes.\n    status (UploadStatus): `queued`, or `stored` if it will not be processed.\n    classification (FileClassification): File classification for routing.\n    pipeline (Pipeline): Target processing pipeline."
       },
       "JobStatus": {
         "type": "string",
@@ -1360,6 +1360,15 @@
         ],
         "title": "UploadLimits",
         "description": "What an upload may contain.\n\nAttributes:\n    max_file_size_mb (int): Largest accepted file of any type.\n    max_files_per_upload (int): Most files in one upload.\n    max_upload_total_mb (int): Largest combined size of one upload.\n    type_limits (list[TypeLimit]): Smaller limits for some file types."
+      },
+      "UploadStatus": {
+        "type": "string",
+        "enum": [
+          "queued",
+          "stored"
+        ],
+        "title": "UploadStatus",
+        "description": "What becomes of an upload, as the answer to it says.\n\nOnly the upload response uses these values. Batches and jobs that can be\nlooked up afterwards report `BatchStatus` and `JobStatus`.\n\nAttributes:\n    QUEUED: Waiting to be processed. Its status can be followed.\n    STORED: Stored only. Background processing is turned off, so nothing will\n        process it and there is no status to follow."
       },
       "UserResponse": {
         "properties": {

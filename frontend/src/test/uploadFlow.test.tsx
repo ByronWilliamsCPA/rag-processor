@@ -147,8 +147,12 @@ describe('uploading files', () => {
     expect(screen.queryByText('Files not accepted')).not.toBeInTheDocument()
   })
 
-  it('says when stored files will not be processed', async () => {
-    mockApi({ [INGEST]: { body: { ...ingestResponse, tracked: false } } })
+  it.each([
+    ['a server that says stored', 'stored' as const],
+    ['an older server that says queued', 'queued' as const],
+  ])('says when stored files will not be processed, from %s', async (_, status) => {
+    const jobs = ingestResponse.jobs.map((job) => ({ ...job, status }))
+    mockApi({ [INGEST]: { body: { ...ingestResponse, status, jobs, tracked: false } } })
     renderUpload()
     await selectFiles(file('report.pdf', 'application/pdf'))
     fireEvent.click(screen.getByRole('button', { name: 'Upload Files' }))

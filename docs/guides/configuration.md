@@ -83,6 +83,9 @@ listed. Requests without an `Origin` header, such as from `curl`, are not affect
 | `RAG_PROCESSOR_STALE_JOB_SWEEP_INTERVAL_SECONDS` | How often the API marks jobs failed whose worker died. At least `5` | `60` |
 | `RAG_PROCESSOR_READINESS_REQUIRE_REDIS` | Let `/health/ready` return 503 when Redis is down | `false` |
 
+With `RAG_PROCESSOR_ENQUEUE_ENABLED` off, uploads are only stored. The upload response then says
+`"status": "stored"` and `"tracked": false`.
+
 ### Uploads
 
 | Variable | Description | Default |
@@ -143,6 +146,10 @@ document is `completed` with a `pages_truncated` warning that says how many page
 
 Of a TIFF with several pages, Prepare-Doc processes only the first and does not say so. The worker counts the pages
 itself and adds the same warning.
+
+Prepare-Audio completes a job even when it cannot generate the transcript files, and then answers 404 for them. The
+job is `completed` with a `transcript_files_missing` warning that names the files. The service records the cause as
+`artifacts_error` in `result.json` and in its own log. A recording in which it hears no speech is one such cause.
 
 ## Error reporting
 

@@ -22,7 +22,7 @@ from rag_processor.core.pipeline_config import (
     RetryConfig,
 )
 from rag_processor.models.job import Job, Pipeline
-from rag_processor.models.job_errors import JobErrorCode
+from rag_processor.models.job_errors import JobErrorCode, describe_job_error
 from rag_processor.pipelines import PipelineError, run_pipeline
 from rag_processor.pipelines.client import ServiceClient
 
@@ -338,6 +338,7 @@ class TestPrepareAudio:
 
         assert path == f"{job.trace_id}/02-transcribed"
         folder = tmp_path / "results" / path
+        # What was left out is reported, see test_incomplete_results.py.
         assert {f.name for f in folder.iterdir()} == {"result.json", "transcript.txt"}
         assert (folder / "transcript.txt").read_text() == "hola"
         assert calls.count(f"GET /api/v1/status/{self.remote_id}") == 3
@@ -397,8 +398,82 @@ class TestPrepareAudio:
 
         error = _failure(_audio_job(tmp_path), handler)
 
-        assert error.code is JobErrorCode.SERVICE_UNAVAILABLE
+        # Only a 500 can mean that the recording is the problem.
+        assert error.code is (
+            JobErrorCode.SERVICE_ERROR
+            if isinstance(problem, httpx.Response) and problem.status_code == 500
+            else JobErrorCode.SERVICE_UNAVAILABLE
+        )
         assert calls == ["/api/v1/process"]
+
+    @pytest.mark.parametrize(
+        ("answers", "code"),
+        [
+            ([500], JobErrorCode.SERVICE_ERROR),
+            # Not taken twice, then an internal error: the last answer counts.
+            ([503, 429, 500], JobErrorCode.SERVICE_ERROR),
+            ([502], JobErrorCode.SERVICE_UNAVAILABLE),
+            ([503, 503, 503], JobErrorCode.SERVICE_UNAVAILABLE),
+            ([504], JobErrorCode.SERVICE_UNAVAILABLE),
+            ([httpx.ConnectError("refused")] * 3, JobErrorCode.SERVICE_UNAVAILABLE),
+            ([httpx.ConnectTimeout("slow")] * 3, JobErrorCode.SERVICE_UNAVAILABLE),
+            ([httpx.ReadTimeout("slow")], JobErrorCode.SERVICE_UNAVAILABLE),
+        ],
+        ids=[
+            "500",
+            "busy-then-500",
+            "502",
+            "503",
+            "504",
+            "refused",
+            "connect-timeout",
+            "read-timeout",
+        ],
+    )
+    def test_only_an_internal_error_blames_the_file(
+        self,
+        tmp_path: Path,
+        answers: list[int | httpx.TransportError],
+        code: JobErrorCode,
+    ) -> None:
+        remaining = list(answers)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            answer = remaining.pop(0)
+            if isinstance(answer, int):
+                return httpx.Response(answer)
+            raise answer
+
+        error = _failure(_audio_job(tmp_path), handler)
+
+        assert error.code is code
+        assert remaining == []
+        described = describe_job_error(code)
+        assert ("damaged" in described.message) is (code is JobErrorCode.SERVICE_ERROR)
+        assert described.retryable
+
+    @pytest.mark.parametrize("step", ["status", "results", "artifacts"])
+    def test_an_internal_error_after_acceptance_is_not_blamed_on_the_file(
+        self, tmp_path: Path, step: str
+    ) -> None:
+        # The service has read the recording by then.
+        handler, _ = self._service({"status": "completed"})
+
+        def broken(request: httpx.Request) -> httpx.Response:
+            if request.url.path.startswith(f"/api/v1/{step}/"):
+                return httpx.Response(500)
+            return handler(request)
+
+        error = _failure(_audio_job(tmp_path), broken)
+
+        assert error.code is JobErrorCode.SERVICE_UNAVAILABLE
+
+    def test_an_internal_error_from_prepare_doc_is_unchanged(
+        self, tmp_path: Path
+    ) -> None:
+        error = _failure(_job(tmp_path), lambda _: httpx.Response(500))
+
+        assert error.code is JobErrorCode.SERVICE_UNAVAILABLE
 
     @pytest.mark.parametrize(
         "problem",

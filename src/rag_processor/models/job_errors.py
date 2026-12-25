@@ -26,6 +26,8 @@ class JobErrorCode(StrEnum):
         FILE_TOO_LARGE: The file is over the service's size limit.
         PROCESSING_FAILED: The service accepted the file but could not process it.
         SERVICE_UNAVAILABLE: The service did not answer, or kept failing.
+        SERVICE_ERROR: The service was given the file and failed with an internal
+            error. The file may be the cause, or the service may be.
     """
 
     INTERNAL_ERROR = "internal_error"
@@ -38,6 +40,7 @@ class JobErrorCode(StrEnum):
     FILE_TOO_LARGE = "file_too_large"
     PROCESSING_FAILED = "processing_failed"
     SERVICE_UNAVAILABLE = "service_unavailable"
+    SERVICE_ERROR = "service_error"
 
 
 @dataclass(frozen=True)
@@ -114,6 +117,17 @@ _CATALOG: dict[JobErrorCode, JobErrorInfo] = {
     JobErrorCode.SERVICE_UNAVAILABLE: JobErrorInfo(
         message="The processing service is not available right now.",
         suggested_action="Try again in a few minutes.",
+    ),
+    JobErrorCode.SERVICE_ERROR: JobErrorInfo(
+        message=(
+            "The processing service failed on this file. The file may be damaged, or"
+            " the service may have a problem."
+        ),
+        suggested_action=(
+            "Check that the file plays on your computer. If it does not, export it"
+            " again and upload the new file. If it does, try again in a few minutes,"
+            " and contact support if it keeps failing."
+        ),
     ),
 }
 

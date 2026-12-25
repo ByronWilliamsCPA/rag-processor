@@ -409,6 +409,7 @@ class AudioStandIn(StandIn):
         self.statuses: dict[str, str] = {}  # job ID to the status it is in
         self.status_polls: list[str] = []  # statuses reported, in order
         self._steps: dict[str, deque[str]] = {}
+        self.without_artifacts: set[str] = set()  # filenames
 
     def report_steps(self, filename: str, *statuses: str) -> None:
         """Report these statuses, one per poll, before `completed`.
@@ -522,6 +523,34 @@ def _add_submit_route(router: APIRouter, stand_in: AudioStandIn) -> None:
         )
 
 
+def _artifact_response(
+    stand_in: AudioStandIn, filename: str, artifact_name: str
+) -> Response:
+    """Answer a request for one artifact of a finished job.
+
+    Args:
+        stand_in (AudioStandIn): Behaviour and record of requests.
+        filename (str): Name of the file the job is for.
+        artifact_name (str): The artifact asked for.
+
+    Returns:
+        Response: The artifact.
+
+    Raises:
+        HTTPException: If the name is unknown or nothing was stored.
+    """
+    if artifact_name not in _ARTIFACT_TYPES:
+        raise HTTPException(400, detail=f"Unknown artifact: {artifact_name}")
+    if filename in stand_in.without_artifacts:
+        # AUDIO api/routes.py:600-605: nothing was stored for this job.
+        raise HTTPException(404, detail="Artifacts not available for this job")
+    return Response(
+        content=artifacts_of(filename)[artifact_name],
+        media_type=_ARTIFACT_TYPES[artifact_name],
+        headers={"Content-Disposition": f'attachment; filename="{artifact_name}"'},
+    )
+
+
 def _add_job_routes(router: APIRouter, stand_in: AudioStandIn) -> None:
     """Add the routes that tell about an accepted job.
 
@@ -586,6 +615,10 @@ def _add_job_routes(router: APIRouter, stand_in: AudioStandIn) -> None:
                 "utterances": [],
             },
         }
+        if filename in stand_in.without_artifacts:
+            # AUDIO jobs/audio_tasks.py:287-291: a failure to generate the
+            # artifacts is recorded, and the job still completes.
+            result["artifacts_error"] = "Docling DOM could not be built"
         now = datetime.now(tz=UTC).isoformat()
         return {
             "job_id": job_id,
@@ -609,14 +642,7 @@ def _add_job_routes(router: APIRouter, stand_in: AudioStandIn) -> None:
     # AUDIO api/routes.py:546-628
     @router.get("/artifacts/{job_id}/{artifact_name}")
     async def artifact(job_id: str, artifact_name: str) -> Response:
-        filename = finished_file(job_id)
-        if artifact_name not in _ARTIFACT_TYPES:
-            raise HTTPException(400, detail=f"Unknown artifact: {artifact_name}")
-        return Response(
-            content=artifacts_of(filename)[artifact_name],
-            media_type=_ARTIFACT_TYPES[artifact_name],
-            headers={"Content-Disposition": f'attachment; filename="{artifact_name}"'},
-        )
+        return _artifact_response(stand_in, finished_file(job_id), artifact_name)
 
 
 def audio_app(stand_in: AudioStandIn) -> FastAPI:

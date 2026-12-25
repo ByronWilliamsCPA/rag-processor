@@ -161,10 +161,16 @@ gives up. If nothing changes for much longer than that, tell your operator.
 
 ### Warnings
 
-A file can be **Completed** and still be missing pages. It then shows **Incomplete result:**
-with the number of pages left out, when known, and what to do. For a PDF, split the document
-into parts no longer than the number of pages that were processed, and upload those. For a
-TIFF, convert it to PDF or save each page as its own image.
+A file can be **Completed** and still be missing something. It then shows **Incomplete result:**
+with what is missing and what to do:
+
+- **Pages of a document.** The message gives the number of pages left out, when known. For a PDF,
+  split the document into parts no longer than the number of pages that were processed, and upload
+  those. For a TIFF, convert it to PDF or save each page as its own image.
+- **Transcript files of a recording.** The message names the files that the transcription service
+  did not provide, and says whether `result.json` still holds the text. If it does, take the text
+  from there, or upload the recording again. A recording in which the service hears no speech
+  also gets this message; uploading that one again does not help.
 
 Always check for this message before you rely on a result.
 
@@ -180,7 +186,7 @@ Click **Download result** next to a completed file.
 | `meeting.wav` or another recording | `meeting-results.zip` |
 
 If the transcription service gave back only `result.json`, a recording downloads as
-`meeting-result.json` instead.
+`meeting-result.json` instead, and the file is marked **Incomplete result:**.
 
 ### A whole batch
 
@@ -204,14 +210,16 @@ fields are set by that service and can change. If pages were left out, the file 
 `gateway_warnings` entry.
 
 **Audio and video files** give a ZIP with `result.json` and, when the transcription service
-provides them, the files below. The page does not warn you if some are missing, so check that the
-ones you need are there.
+provides them, the files below. If some are missing, the page says that the result is incomplete.
 
 | File | Contents |
 | --- | --- |
 | `transcript.txt` | The transcript as plain text |
 | `transcript.srt`, `transcript.vtt` | Subtitles with times |
 | `docling_dom.json` | The transcript as structured data, for other programs |
+
+If any of these four files is missing, the recording shows **Incomplete result:**, `metadata.json`
+lists the warning, and `result.json` has a `gateway_warnings` entry that names the missing files.
 
 Transcription expects English unless your operator has set another language. You cannot choose
 the language on the web page. Check transcripts before you rely on them.

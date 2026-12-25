@@ -189,7 +189,9 @@ instead. A refused file is not stored and does not appear in the batch.
 
 - **"PDF is damaged and cannot be read. Export it again and upload the new file."**
 
-  Make a new PDF from the original document.
+  Make a new PDF from the original document. A `.txt`, `.md` or `.csv` file that only mentions
+  `%PDF-` is read as text. One that holds a PDF itself is treated as a PDF, so give it the ending
+  `.pdf`, or remove the pasted PDF code from your note.
 
 - **"PDF has no pages"**
 
@@ -234,7 +236,8 @@ instead. A refused file is not stored and does not appear in the batch.
   processing is turned off, so the files are stored but will not be processed", and each file is
   listed as "name - stored". There is no status, no result and no entry under
   **Recent batches**, and the batch page says "This batch was not found." Tell your operator
-  and give them the Batch ID.
+  and give them the Batch ID. A program that uses the API sees `"status": "stored"` for the
+  batch and each file, and `"tracked": false`.
 
 ## Queued or Processing for a long time
 
@@ -271,9 +274,15 @@ is the `error_code` in the batch ZIP's `metadata.json`.
 
 - **"The processing service is not available right now."** (`service_unavailable`)
 
-  "What to do: Try again in a few minutes." Click **Retry** later. A damaged recording can
-  also end this way. If one recording keeps failing while other files work, check that it
-  plays, save it again, for example as WAV or MP3, and upload that.
+  "What to do: Try again in a few minutes." Click **Retry** later.
+
+- **"The processing service failed on this file. The file may be damaged, or the service may
+  have a problem."** (`service_error`)
+
+  Shown for a recording when the transcription service answers with an internal error. It does
+  that for audio it cannot read, and also for faults of its own. Check that the recording plays
+  on your computer. If it does not, export it again, for example as WAV or MP3, and upload the
+  new file. If it does, click **Retry** later, and tell your operator if it keeps failing.
 
 - **"The file was read, but processing it failed."** (`processing_failed`)
 
@@ -315,10 +324,13 @@ is the `error_code` in the batch ZIP's `metadata.json`.
 ## Incomplete results
 
 These appear on a **Completed** file and start with "Incomplete result:". The result is usable,
-but pages are missing from it. There is no **Retry** button, because the same file would be cut
-off in the same place. For a PDF, the "What to do:" line says: "Split the document into
-smaller files and upload them again, or ask your administrator to raise the page limit of the
-processing service."
+but something is missing from it. There is no **Retry** button on a completed file.
+
+### Missing pages
+
+The same file would be cut off in the same place. For a PDF, the "What to do:" line says: "Split
+the document into smaller files and upload them again, or ask your administrator to raise the page
+limit of the processing service."
 
 - **"Only the first P of T pages were processed. The other M page(s) are not in the result."**
   or **"Only the first of T pages was processed. The other M page(s) are not in the result."**
@@ -334,6 +346,25 @@ processing service."
 - **"The processing service left out pages of the document, but did not say how many."**
 
   Split the document into smaller files and upload them again.
+
+### Missing transcript files
+
+The transcription service finished the recording but did not provide one or more of
+`docling_dom.json`, `transcript.txt`, `transcript.srt` and `transcript.vtt`.
+
+- **"The transcription service did not provide these transcript files: NAMES. The text of the
+  transcript is in result.json."**
+
+  Open `result.json` and take the text from `result`, `transcription`, `transcript`. If you need
+  the text or subtitle files, upload the recording again. If they are still missing, tell your
+  operator.
+
+- **"The transcription service did not provide these transcript files: NAMES. result.json holds no
+  transcript text either, which happens when the service hears no speech in a recording."**
+
+  Play the recording. If it has no speech, for example it is silent or only music, there is
+  nothing to transcribe, and uploading it again gives the same result. If it has speech, upload
+  it again, and tell your operator if the files are still missing.
 
 ## Status panel and batch page
 

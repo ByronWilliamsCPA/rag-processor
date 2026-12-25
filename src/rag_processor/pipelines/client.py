@@ -47,12 +47,14 @@ class _Failure(NamedTuple):
         may_retry (bool): Whether the request may be sent again.
         min_wait (float): Seconds the service asked us to wait.
         timed_out (bool): Whether the service did not finish the file in time.
+        status (int | None): HTTP status, if the service answered.
     """
 
     problem: str
     may_retry: bool
     min_wait: float = 0.0
     timed_out: bool = False
+    status: int | None = None
 
 
 class ServiceClient:
@@ -227,7 +229,9 @@ class ServiceClient:
                     if outcome.timed_out
                     else JobErrorCode.SERVICE_UNAVAILABLE
                 )
-                raise PipelineError(code, f"{problem} (attempt {attempt})")
+                raise PipelineError(
+                    code, f"{problem} (attempt {attempt})", status=outcome.status
+                )
             logger.warning(
                 "Service request failed; retrying",
                 service=self._config.name,
@@ -284,6 +288,7 @@ class ServiceClient:
             _describe(response),
             may_retry=repeatable or status in _NOT_ACCEPTED_STATUSES,
             min_wait=_retry_after(response),
+            status=status,
         )
 
     def _send(

@@ -10,6 +10,7 @@ import math
 import shutil
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
 from uuid import UUID, uuid4
@@ -36,11 +37,10 @@ from rag_processor.middleware.upload_limit import (
     total_size_problem,
     upload_too_large,
 )
-from rag_processor.models.batch import Batch, BatchStatus
+from rag_processor.models.batch import Batch
 from rag_processor.models.job import (
     FileClassification,
     Job,
-    JobStatus,
     Pipeline,
     Priority,
 )
@@ -67,6 +67,22 @@ _MIB = 1024 * 1024
 _OTHER_EXTENSIONS = {".jpg": (".jpeg",), ".tiff": (".tif",)}
 
 
+class UploadStatus(StrEnum):
+    """What becomes of an upload, as the answer to it says.
+
+    Only the upload response uses these values. Batches and jobs that can be
+    looked up afterwards report `BatchStatus` and `JobStatus`.
+
+    Attributes:
+        QUEUED: Waiting to be processed. Its status can be followed.
+        STORED: Stored only. Background processing is turned off, so nothing will
+            process it and there is no status to follow.
+    """
+
+    QUEUED = "queued"
+    STORED = "stored"
+
+
 class JobResponse(BaseModel):
     """Response model for a job.
 
@@ -75,7 +91,7 @@ class JobResponse(BaseModel):
         filename (str): Original filename.
         file_type (str): MIME type of the file.
         file_size_bytes (int): Size in bytes.
-        status (JobStatus): Current job status.
+        status (UploadStatus): `queued`, or `stored` if it will not be processed.
         classification (FileClassification): File classification for routing.
         pipeline (Pipeline): Target processing pipeline.
     """
@@ -84,7 +100,7 @@ class JobResponse(BaseModel):
     filename: str
     file_type: str
     file_size_bytes: int
-    status: JobStatus
+    status: UploadStatus
     classification: FileClassification
     pipeline: Pipeline
 
@@ -106,7 +122,7 @@ class IngestResponse(BaseModel):
 
     Attributes:
         batch_id (UUID): Unique batch identifier.
-        status (BatchStatus): Batch status.
+        status (UploadStatus): `queued`, or `stored` if nothing will be processed.
         total_files (int): Total number of files uploaded.
         jobs (list[JobResponse]): List of created jobs.
         tracked (bool): Whether the batch was queued, so its status can be
@@ -116,7 +132,7 @@ class IngestResponse(BaseModel):
     """
 
     batch_id: UUID
-    status: BatchStatus
+    status: UploadStatus
     total_files: int
     jobs: list[JobResponse]
     tracked: bool = False
@@ -483,7 +499,9 @@ async def _persist_and_enqueue(
         "Upload one or more files for RAG pipeline processing. Each file is "
         "validated for size and MIME type, then assigned to a pipeline. Files "
         "that cannot be accepted are listed in `rejected`; the others are "
-        "processed. Requires Cloudflare Access authentication."
+        "queued, or, if background processing is turned off, only stored: "
+        "`status` is then `stored` and `tracked` is false. Requires Cloudflare "
+        "Access authentication."
     ),
     responses={
         400: {"description": "No file could be accepted"},
@@ -659,6 +677,13 @@ async def _create_batch(
         validation_errors=len(rejected),
     )
 
+    # #ASSUME: Data Integrity: without a queue nothing was saved and nothing will
+    # ever process these files, so "queued" would have a client wait for good.
+    # #VERIFY: test_ingest.py checks the status with processing off and on.
+    upload_status = (
+        UploadStatus.QUEUED if settings.enqueue_enabled else UploadStatus.STORED
+    )
+
     # Build response
     job_responses = [
         JobResponse(
@@ -666,7 +691,7 @@ async def _create_batch(
             filename=job.filename,
             file_type=job.file_type,
             file_size_bytes=job.file_size_bytes,
-            status=job.status,
+            status=upload_status,
             classification=job.classification,
             pipeline=job.routed_to,
         )
@@ -684,7 +709,7 @@ async def _create_batch(
 
     return IngestResponse(
         batch_id=batch.batch_id,
-        status=batch.status,
+        status=upload_status,
         total_files=batch.total_files,
         jobs=job_responses,
         tracked=settings.enqueue_enabled,

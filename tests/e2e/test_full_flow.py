@@ -36,6 +36,10 @@ FINISHED = frozenset({"completed", "partial", "failed"})
 # What the user reads, written out so that a change to it is deliberate.
 REJECTED_MESSAGE = "The file could not be read. It may be damaged, too large or empty."
 FAILED_MESSAGE = "The file was read, but processing it failed."
+SERVICE_ERROR_MESSAGE = (
+    "The processing service failed on this file. The file may be damaged, or the"
+    " service may have a problem."
+)
 
 
 @pytest.fixture
@@ -204,6 +208,30 @@ def test_pdf_and_audio_complete_and_results_download(
     assert by_file["meeting/transcript.txt"] == files["transcript.txt"]
 
 
+def test_a_recording_without_transcript_files_says_so(
+    stack: Stack, alice: httpx.Client
+) -> None:
+    stack.audio.without_artifacts.add("call.wav")
+    batch_id, jobs = upload(alice, ("call.wav", samples.wav(1.5), WAV))
+
+    status, finished = finished_batch(stack, alice, batch_id)
+
+    assert status == "completed"
+    (warning,) = finished["call.wav"]["warnings"]
+    assert warning["code"] == "transcript_files_missing"
+    assert "transcript.txt" in warning["message"]
+    assert "The text of the transcript is in result.json" in warning["message"]
+    assert alice.get(f"/api/v1/batch/{batch_id}").json()["warning_files"] == 1
+    download = alice.get(f"/api/v1/batch/job/{jobs['call.wav']}/result")
+    assert download.status_code == 200, download.text
+    stored = download.json()
+    assert stored["gateway_warnings"][0]["code"] == "transcript_files_missing"
+    assert stored["result"]["transcription"]["transcript"]
+    everything = unzip(alice.get(f"/api/v1/batch/{batch_id}/results"))
+    (entry,) = json.loads(everything["metadata.json"])["files"]
+    assert [w["code"] for w in entry["warnings"]] == ["transcript_files_missing"]
+
+
 def test_rejected_files_fail_with_a_plain_message_and_are_not_sent_again(
     stack: Stack, alice: httpx.Client
 ) -> None:
@@ -236,6 +264,25 @@ def test_rejected_files_fail_with_a_plain_message_and_are_not_sent_again(
     assert [u.status for u in stack.doc.uploads_of("damaged.pdf")] == [422]
     assert [u.status for u in stack.audio.uploads_of("blip.wav")] == [400]
     assert alice.get(f"/api/v1/batch/{batch_id}/results").status_code == 404
+
+
+def test_an_unreadable_recording_may_be_damaged(
+    stack: Stack, alice: httpx.Client
+) -> None:
+    # A WAV header with nothing readable behind it. Prepare-Audio answers 500.
+    damaged = b"RIFF\x04\x00\x00\x00WAVE" + b"\x13" * 4000
+    batch_id, _ = upload(alice, ("damaged.wav", damaged, WAV))
+
+    status, jobs = finished_batch(stack, alice, batch_id)
+
+    assert status == "failed", jobs
+    job = jobs["damaged.wav"]
+    assert job["error_code"] == "service_error"
+    assert job["error_message"] == SERVICE_ERROR_MESSAGE
+    assert "plays on your computer" in job["suggested_action"]
+    assert job["retryable"] is True
+    # Sent once: the service may have taken it, and would transcribe it twice.
+    assert [u.status for u in stack.audio.uploads_of("damaged.wav")] == [500]
 
 
 def test_temporary_failures_are_retried(stack: Stack, alice: httpx.Client) -> None:

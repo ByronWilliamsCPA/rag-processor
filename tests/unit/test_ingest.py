@@ -92,7 +92,7 @@ class TestIngestEndpoint:
         assert data["total_files"] == 1
         assert len(data["jobs"]) == 1
         assert data["jobs"][0]["filename"] == "test.pdf"
-        assert data["jobs"][0]["status"] == "queued"
+        assert data["jobs"][0]["status"] == "stored"
         # Verify routing info is included
         assert "classification" in data["jobs"][0]
         assert "pipeline" in data["jobs"][0]
@@ -250,6 +250,9 @@ class TestIngestEnqueue:
             )
 
         assert response.status_code == status.HTTP_201_CREATED
+        body = response.json()
+        assert body["tracked"] is True
+        assert [body["status"], body["jobs"][0]["status"]] == ["queued", "queued"]
         mock_enqueue.assert_called_once()
         # First positional arg is the batch, second is the list of jobs.
         batch_arg, jobs_arg = mock_enqueue.call_args[0]
@@ -259,7 +262,10 @@ class TestIngestEnqueue:
     def test_enqueue_not_called_when_disabled(
         self, client, sample_pdf, mock_ingest_settings
     ):
-        """When enqueue is disabled (default), no enqueue is attempted."""
+        """When enqueue is disabled (default), no enqueue is attempted.
+
+        Nothing will process the files, so the response must not call them queued.
+        """
         mock_ingest_settings.enqueue_enabled = False
 
         with (
@@ -274,6 +280,9 @@ class TestIngestEnqueue:
             )
 
         assert response.status_code == status.HTTP_201_CREATED
+        body = response.json()
+        assert body["tracked"] is False
+        assert [body["status"], body["jobs"][0]["status"]] == ["stored", "stored"]
         mock_enqueue.assert_not_called()
 
     def test_enqueue_failure_returns_503_and_rolls_back(

@@ -202,6 +202,101 @@ class TestPdfBehindWhiteSpace:
         assert detect_mime_from_bytes(content, "a.pdf") != "application/pdf"
 
 
+# A PDF of ASCII characters only, which is the kind that looks like a note
+ASCII_PDF = (
+    b"%PDF-1.4\n"
+    b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+    b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
+    b"xref\n0 3\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n"
+    b"trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n110\n%%EOF\n"
+)
+_TEXT_NAMES = {
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".csv": "text/csv",
+}
+
+
+class TestTextThatMentionsPdf:
+    """libmagic calls any text a PDF that says "%PDF-" near its start."""
+
+    @pytest.mark.parametrize("extension", list(_TEXT_NAMES))
+    @pytest.mark.parametrize(
+        "content",
+        [
+            b"Notes\n\nEvery PDF file starts with %PDF-1.7 on its first line.\n",
+            b"field,value\nheader,%PDF-1.4\n",
+            b"%PDF-1.7 is the header of a PDF 1.7 file.\nIt ends with %%EOF\n",
+            b"%PDF-1.7\nis the first line, then come the objects and startxref.\n",
+            b"# PDF\n\nA minimal file:\n\n```\n%PDF-1.4\n1 0 obj\n<<>>\nendobj\n```\n",
+            "\ufeffLe format commence par %PDF-1.7, voil\u00e0.\n".encode(),
+            b"x" * 900 + b" %PDF-1.7 quoted late\n",
+        ],
+        ids=[
+            "sentence",
+            "table-cell",
+            "first-words",
+            "first-line",
+            "code-sample",
+            "bom",
+            "far-in",
+        ],
+    )
+    def test_is_text(self, tmp_path: Path, content: bytes, extension: str) -> None:
+        path = tmp_path / "stored.part"
+        path.write_bytes(content)
+
+        expected = _TEXT_NAMES[extension]
+        assert detect_mime_from_path(path, f"note{extension}") == expected
+        assert detect_mime_from_bytes(content, f"note{extension}") == expected
+
+    @pytest.mark.parametrize("name", ["a.txt", "a.md", "a.csv", "a.pdf", "a"])
+    @pytest.mark.parametrize(
+        "content",
+        [
+            ASCII_PDF,
+            ASCII_PDF.replace(b"\n", b"\r\n"),
+            ASCII_PDF.replace(b"\n", b"\r"),
+            b"\xef\xbb\xbf" + ASCII_PDF,
+            b"junk\r\n" + ASCII_PDF,
+            b"x" * 500 + b"\n" + ASCII_PDF,
+            ASCII_PDF + b"left over\n",
+            ASCII_PDF[:80],
+            b"xx" + ASCII_PDF[:80],
+            samples.text_pdf(),
+            samples.encrypted_pdf(),
+        ],
+        ids=[
+            "ascii",
+            "crlf",
+            "cr",
+            "bom",
+            "junk",
+            "much-junk",
+            "junk-at-the-end",
+            "cut-off",
+            "junk-and-cut-off",
+            "binary",
+            "encrypted",
+        ],
+    )
+    def test_a_pdf_is_still_a_pdf(
+        self, tmp_path: Path, content: bytes, name: str
+    ) -> None:
+        path = tmp_path / "stored.part"
+        path.write_bytes(content)
+
+        assert detect_mime_from_path(path, name) == "application/pdf"
+        assert detect_mime_from_bytes(content, name) == "application/pdf"
+
+    def test_a_note_without_a_text_name_is_left_to_libmagic(self) -> None:
+        content = b"Every PDF file starts with %PDF-1.7.\n"
+
+        assert detect_mime_from_bytes(content, "note.pdf") == "application/pdf"
+        assert detect_mime_from_bytes(content, "note") == "application/pdf"
+
+
 class TestUnrecognisedByLibmagic:
     """libmagic 5.46 answers "unknown" for many ZIP archives."""
 

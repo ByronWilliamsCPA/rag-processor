@@ -16,9 +16,12 @@ class JobWarningCode(StrEnum):
 
     Attributes:
         PAGES_TRUNCATED: The service processed only the first pages of a document.
+        TRANSCRIPT_FILES_MISSING: The service did not provide some or all of the
+            transcript files of a recording.
     """
 
     PAGES_TRUNCATED = "pages_truncated"
+    TRANSCRIPT_FILES_MISSING = "transcript_files_missing"
 
 
 class JobWarning(BaseModel):
@@ -87,6 +90,51 @@ def pages_truncated(
         ),
         pages_processed=processed,
         pages_missing=missing,
+    )
+
+
+def transcript_files_missing(names: list[str], *, text_in_result: bool) -> JobWarning:
+    """Say that transcript files of a recording are not in the result.
+
+    Args:
+        names (list[str]): The files that the service did not provide.
+        text_in_result (bool): Whether `result.json` holds the transcribed text.
+
+    Returns:
+        JobWarning: The warning.
+    """
+    missing = (
+        "The transcription service did not provide these transcript files: "
+        f"{', '.join(names)}."
+    )
+    check = (
+        "If they are still missing, ask your administrator to check the "
+        "transcription service."
+    )
+    if text_in_result:
+        message = f"{missing} The text of the transcript is in result.json."
+        action = (
+            "Take the text from result.json, or upload the recording again to get "
+            f"the files. {check}"
+        )
+    else:
+        # #ASSUME: External Resources: Prepare-Audio builds no transcript file at
+        # all for a recording in which it recognizes no speech (dom_builder.py
+        # refuses one without utterances), so sending that one again is paid for
+        # and changes nothing. #VERIFY: test_incomplete_results.py.
+        message = (
+            f"{missing} result.json holds no transcript text either, which happens "
+            "when the service hears no speech in a recording."
+        )
+        action = (
+            "Play the recording. If it has no speech, there is nothing to "
+            "transcribe. If it has, upload it again. If the files are still "
+            "missing, ask your administrator to check the transcription service."
+        )
+    return JobWarning(
+        code=JobWarningCode.TRANSCRIPT_FILES_MISSING.value,
+        message=message,
+        suggested_action=action,
     )
 
 

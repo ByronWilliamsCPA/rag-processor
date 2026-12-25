@@ -94,14 +94,14 @@ class TestEndToEndUploadFlow:
         # Verify batch created
         assert "batch_id" in data
         assert data["total_files"] == 1
-        # Batch starts in "queued" or "pending" depending on implementation
-        assert data["status"] in ("queued", "pending", "processing")
+        # No background processing here, so nothing is queued
+        assert data["status"] == "stored"
 
         # Verify job created
         assert len(data["jobs"]) == 1
         job = data["jobs"][0]
         assert job["filename"] == "test.pdf"
-        assert job["status"] == "queued"
+        assert job["status"] == "stored"
         assert "classification" in job
         assert "pipeline" in job
 
