@@ -155,6 +155,7 @@ def test_simulated_users_ask_as_often_as_the_web_ui(
         ("MAX_PER_MINUTE", load_test.UI_MAX_PER_MINUTE),
         ("MAX_PER_SECOND", load_test.UI_MAX_PER_SECOND),
         ("KEPT_FOR_NEWS", load_test.UI_KEPT_FOR_NEWS),
+        ("KEPT_FOR_USERS", load_test.UI_KEPT_FOR_USERS),
         ("DEFAULT_RETRY_AFTER_SECONDS", load_test.UI_RETRY_AFTER_SECONDS),
         ("MAX_RETRY_AFTER_SECONDS", load_test.UI_MAX_RETRY_AFTER_SECONDS),
     ],
@@ -447,6 +448,21 @@ def test_routine_checks_leave_turns_of_each_minute_for_news() -> None:
     pacer = load_test.Pacer()
     _turns(pacer, 40, load_test.Urgency.ROUTINE)
     assert pacer.delay(159.0, load_test.Urgency.NEWS) == 0
+
+
+def test_news_leaves_turns_of_each_minute_for_the_user() -> None:
+    pacer = load_test.Pacer()
+    _turns(pacer, 40, load_test.Urgency.NOW)
+    news = _turns(pacer, 4, load_test.Urgency.NEWS, start=110.0)
+
+    # Three fill the 43 that news may use; the fourth waits for the minute.
+    assert news[2] < 9
+    assert news[3] == pytest.approx(50)
+
+    pacer = load_test.Pacer()
+    _turns(pacer, 43, load_test.Urgency.NOW)
+    assert pacer.delay(120.0, load_test.Urgency.NEWS) > 0
+    assert pacer.delay(120.0, load_test.Urgency.NOW) == 0
 
 
 @pytest.mark.parametrize(

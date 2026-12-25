@@ -80,6 +80,7 @@ UI_BURST = 4
 UI_MAX_PER_MINUTE = 45
 UI_MAX_PER_SECOND = 5
 UI_KEPT_FOR_NEWS = 5
+UI_KEPT_FOR_USERS = 2
 UI_RETRY_AFTER_SECONDS = 60.0
 UI_MAX_RETRY_AFTER_SECONDS = 300.0
 UI_PING_SECONDS = 25.0
@@ -1323,8 +1324,9 @@ class Pacer:
     at most UI_MAX_PER_MINUTE in any 60 s and UI_MAX_PER_SECOND in any second,
     UI_BURST at once and then one every UI_PACE_SECONDS. What a user waits for
     goes first and is not spread out, only limited. News and routine checks take
-    turns while both wait, and checks leave UI_KEPT_FOR_NEWS turns of each
-    minute unused. A 429 stops them all.
+    turns while both wait. Checks leave UI_KEPT_FOR_NEWS turns of each minute
+    unused, and news and checks together leave UI_KEPT_FOR_USERS. A 429 stops
+    them all.
     """
 
     def __init__(self) -> None:
@@ -1346,10 +1348,14 @@ class Pacer:
             float: Seconds, 0 if it can be taken now.
         """
         self.taken_at = [at for at in self.taken_at if now - at < 60]
-        kept = UI_KEPT_FOR_NEWS if urgency is Urgency.ROUTINE else 0
+        leaves = {
+            Urgency.ROUTINE: UI_KEPT_FOR_NEWS,
+            Urgency.NEWS: UI_KEPT_FOR_USERS,
+            Urgency.NOW: 0,
+        }
         delays = [self.paused_until - now]
         for limit, window in (
-            (UI_MAX_PER_MINUTE - kept, 60),
+            (UI_MAX_PER_MINUTE - leaves[urgency], 60),
             (UI_MAX_PER_SECOND, 1),
         ):
             if len(self.taken_at) >= limit:

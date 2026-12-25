@@ -98,6 +98,16 @@ describe('turns', () => {
     expect(routine.length).toBeGreaterThan(40)
   })
 
+  it('keeps two turns of each minute for a user, however much news there is', async () => {
+    ask(40, 'now')
+    await advance(10 * SECOND)
+    const news = ask(10, 'news')
+    await advance(40 * SECOND)
+    expect(news).toHaveLength(3)
+
+    expect(ask(2, 'now')).toEqual([0, 0])
+  })
+
   it('gives up a turn that is no longer wanted', async () => {
     ask(4)
     const take = vi.fn()

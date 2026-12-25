@@ -5,9 +5,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { BatchStatusPanel } from '@/components/BatchStatusPanel'
-import { batch, job } from './batchFixtures'
+import { batch, failedJob, job } from './batchFixtures'
 import { batchEvent, FakeWebSocket } from './fakeWebSocket'
 import { mockApi, restoreApi, type MockReply } from './mockApi'
+import type { BatchJob } from '@/types/batch'
 
 const SECOND = 1000
 const MINUTE = 60 * SECOND
@@ -29,11 +30,22 @@ function busiest(times: number[], length: number): number {
   )
 }
 
+interface Page {
+  /** The files of a batch, where they are not the one that is answered below */
+  jobs?: (batchId: string) => BatchJob[]
+  /** Answers to other requests */
+  routes?: Record<string, () => MockReply>
+}
+
 /**
  * Open a page with many panels. Returns when each status request went out, by
  * batch. The job of a batch in `finished` is answered as completed.
  */
-function openPanels(count: number, finished = new Set<string>()): Map<string, number[]> {
+function openPanels(
+  count: number,
+  finished = new Set<string>(),
+  page: Page = {}
+): Map<string, number[]> {
   const asked = new Map<string, number[]>()
   const routes = Array.from({ length: count }, (_, index) => {
     const id = `batch-${index + 1}`
@@ -41,11 +53,11 @@ function openPanels(count: number, finished = new Set<string>()): Map<string, nu
     const answer = () => {
       asked.get(id)!.push(performance.now())
       const status = finished.has(id) ? 'completed' : 'processing'
-      return { body: batch([job({ status })], { batch_id: id }) }
+      return { body: batch(page.jobs?.(id) ?? [job({ status })], { batch_id: id }) }
     }
     return [`GET /api/v1/batch/${id}`, answer] as const
   })
-  mockApi(Object.fromEntries(routes))
+  mockApi({ ...Object.fromEntries(routes), ...page.routes })
   render(
     <>
       {[...asked.keys()].map((id) => (
@@ -135,6 +147,39 @@ describe('the pace of the status panels', { timeout: 30_000 }, () => {
     for (const times of asked.values()) {
       expect(times.filter((time) => time > third).length).toBeGreaterThanOrEqual(1)
     }
+  })
+
+  it('asks at once after a retry, though the panels use all they may', async () => {
+    let retriedAt = 0
+    const asked = openPanels(20, new Set(), {
+      // Also lists a failed file for the second panel
+      jobs: (id) => (id === 'batch-2' ? [failedJob(), job({ job_id: 'job-2' })] : [job()]),
+      routes: {
+        'POST /api/v1/batch/job/job-1/retry': () => {
+          retriedAt = performance.now()
+          return { status: 202, body: job({ batch_id: 'batch-2' }) }
+        },
+      },
+    })
+
+    let accepted = 0
+    // By now the first panel's events have filled what the panels may ask
+    for (let time = 0; time < 45 * SECOND; time += SECOND / 2) {
+      act(() => {
+        for (const socket of FakeWebSocket.instances.slice(accepted)) socket.accept()
+        accepted = FakeWebSocket.instances.length
+        for (const socket of FakeWebSocket.live) {
+          if (socket.url.endsWith('/batch-1')) socket.receive(batchEvent())
+          else if (socket.sent.length > 0) socket.receive({ type: 'pong' })
+        }
+      })
+      await advance(SECOND / 2)
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Retry report.pdf' }))
+    await advance(SECOND)
+
+    expect(retriedAt).toBeGreaterThan(0)
+    expect(asked.get('batch-2')!.filter((time) => time >= retriedAt)).toHaveLength(1)
   })
 
   it('shows each change within 2 seconds when events never pause', async () => {

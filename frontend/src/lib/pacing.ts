@@ -16,7 +16,8 @@
  * - a panel that has heard of a change ('news') does not queue behind those
  *   that only check ('routine': polls and new sockets): while both wait they
  *   take turns, news first, so that neither waits for ever. Checks also leave
- *   KEPT_FOR_NEWS turns of each minute unused;
+ *   KEPT_FOR_NEWS turns of each minute unused, and news and checks together
+ *   leave KEPT_FOR_USERS, so that a click is answered while panels are busy;
  * - after a 429 on any request of the page, no turn for as long as the server
  *   asks, up to MAX_RETRY_AFTER_SECONDS.
  *
@@ -38,6 +39,8 @@ export const MAX_PER_SECOND = 5
 export const PACE_MS = 1500
 export const BURST = 4
 export const KEPT_FOR_NEWS = 5
+/** Few, so that one batch whose events never pause is not held back by them */
+export const KEPT_FOR_USERS = 2
 /** Pause after a 429 that does not say how long. The server counts a minute. */
 export const DEFAULT_RETRY_AFTER_SECONDS = 60
 /**
@@ -49,6 +52,9 @@ export const MAX_RETRY_AFTER_SECONDS = 300
 export type Urgency = 'now' | 'news' | 'routine'
 
 const LEVEL: Record<Urgency, number> = { routine: 0, news: 1, now: 2 }
+
+/** How many turns of each minute a turn of this kind leaves to others */
+const LEAVES: Record<Urgency, number> = { routine: KEPT_FOR_NEWS, news: KEPT_FOR_USERS, now: 0 }
 
 interface Turn {
   urgency: Urgency
@@ -77,7 +83,7 @@ function inOrder(): Turn[] {
 
 function delayFor(urgency: Urgency, now: number): number {
   takenAt = takenAt.filter((time) => now - time < 60_000)
-  const perMinute = MAX_PER_MINUTE - (urgency === 'routine' ? KEPT_FOR_NEWS : 0)
+  const perMinute = MAX_PER_MINUTE - LEAVES[urgency]
   const delays = [pausedUntil - now]
   if (takenAt.length >= perMinute) {
     delays.push(takenAt[takenAt.length - perMinute] + 60_000 - now)
