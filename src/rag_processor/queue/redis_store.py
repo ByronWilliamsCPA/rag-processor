@@ -16,7 +16,13 @@ import redis
 from rag_processor.core.config import settings
 from rag_processor.core.redis import get_redis_client
 from rag_processor.models.batch import TERMINAL_BATCH_STATUSES, Batch, BatchStatus
-from rag_processor.models.job import TERMINAL_JOB_STATUSES, Job, JobStatus
+from rag_processor.models.job import (
+    TERMINAL_JOB_STATUSES,
+    Job,
+    JobAttempt,
+    JobStatus,
+    add_attempt,
+)
 from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -716,6 +722,8 @@ class RedisStore:
     def requeue_failed_job(self, job_id: UUID | str, trace_id: UUID) -> bool:
         """Reset a failed job so that it can be run again.
 
+        The failed run is kept in the job's history.
+
         Args:
             job_id (UUID | str): Job identifier.
             trace_id (UUID): Identifier for the new run.
@@ -732,6 +740,23 @@ class RedisStore:
                 return False
             retries = int(pipe.hget(key, "retry_count") or 0)
             batch_id = _hget_optional(pipe, key, "batch_id")
+            previous = JobAttempt.model_validate(
+                {
+                    "attempt": retries + 1,
+                    # Jobs written before runs had a trace ID used their own
+                    "trace_id": _hget_optional(pipe, key, "trace_id") or str(job_id),
+                    **{
+                        name: _hget_optional(pipe, key, name) or None
+                        for name in (
+                            "error_code",
+                            "error_message",
+                            "started_at",
+                            "completed_at",
+                        )
+                    },
+                }
+            )
+            attempts = add_attempt(_hget_optional(pipe, key, "attempts"), previous)
             pipe.multi()
             # The uploads are needed again. Not left to the next cleanup run,
             # which may come only after the records have expired.
@@ -743,6 +768,7 @@ class RedisStore:
                     "status": JobStatus.QUEUED.value,
                     "trace_id": str(trace_id),
                     "retry_count": str(retries + 1),
+                    "attempts": attempts,
                     "error_code": "",
                     "error_message": "",
                     "result_path": "",

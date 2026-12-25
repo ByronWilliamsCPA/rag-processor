@@ -35,10 +35,11 @@ from rag_processor.models.batch import (
 from rag_processor.models.job import (
     FileClassification,
     Job,
+    JobAttempt,
     JobStatus,
     Pipeline,
 )
-from rag_processor.models.job_errors import suggested_action_for
+from rag_processor.models.job_errors import is_retryable, suggested_action_for
 from rag_processor.models.job_warnings import JobWarning
 from rag_processor.queue.jobs import (
     get_batch_status_async,
@@ -73,6 +74,10 @@ class JobDetailResponse(BaseModel):
         warnings (list[JobWarning]): What the result is missing. A completed job
             with warnings is not complete.
         retry_count (int): Number of retry attempts.
+        retryable (bool): Whether the job failed for a reason that running it
+            again could overcome.
+        previous_attempts (list[JobAttempt]): Failed runs before this one, oldest
+            first.
         created_at (str): When the job was created.
         started_at (str | None): When processing started.
         completed_at (str | None): When processing completed.
@@ -93,6 +98,8 @@ class JobDetailResponse(BaseModel):
     has_result: bool = False
     warnings: list[JobWarning] = Field(default_factory=list)
     retry_count: int = 0
+    retryable: bool = False
+    previous_attempts: list[JobAttempt] = Field(default_factory=list)
     created_at: str
     started_at: str | None = None
     completed_at: str | None = None
@@ -123,6 +130,8 @@ class JobDetailResponse(BaseModel):
             has_result=has_result(job),
             warnings=job.warnings,
             retry_count=job.retry_count,
+            retryable=(job.status is JobStatus.FAILED and is_retryable(job.error_code)),
+            previous_attempts=job.previous_attempts,
             created_at=job.created_at.isoformat(),
             started_at=job.started_at.isoformat() if job.started_at else None,
             completed_at=job.completed_at.isoformat() if job.completed_at else None,
