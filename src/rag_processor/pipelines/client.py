@@ -348,6 +348,27 @@ class ServiceClient:
         raise PipelineError(code, _describe(response), status=response.status_code)
 
 
+def form_bytes(filename: str, mime_type: str, data: Mapping[str, str]) -> int:
+    """Return how many bytes an upload has besides the file itself.
+
+    Args:
+        filename (str): Name the file is sent with.
+        mime_type (str): MIME type of the file.
+        data (Mapping[str, str]): Extra form fields.
+
+    Returns:
+        int: Length of the request body with an empty file.
+    """
+    # Built as `upload` builds it, and never sent
+    request = httpx.Request(
+        "POST",
+        "http://localhost",
+        files={"file": (filename, b"", mime_type)},
+        data=dict(data),
+    )
+    return int(request.headers["Content-Length"])
+
+
 def json_object(response: httpx.Response) -> dict[str, Any]:
     """Parse a response body that must be a JSON object.
 

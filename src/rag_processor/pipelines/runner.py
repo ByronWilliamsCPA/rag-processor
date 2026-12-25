@@ -13,7 +13,7 @@ from rag_processor.core.pipeline_config import get_pipeline_config
 from rag_processor.models.job import Pipeline
 from rag_processor.models.job_errors import JobErrorCode
 from rag_processor.pipelines import prepare_audio, prepare_doc
-from rag_processor.pipelines.client import ServiceClient
+from rag_processor.pipelines.client import ServiceClient, form_bytes
 from rag_processor.pipelines.errors import PipelineError
 from rag_processor.pipelines.outcome import PipelineResult
 
@@ -38,6 +38,10 @@ _ADAPTERS: dict[Pipeline, tuple[Adapter, str, Collection[str] | None]] = {
 }
 
 
+# Prepare-Audio compares the Content-Length of the whole request with its limit,
+# so the form around a recording counts towards it.
+_LIMITS_THE_WHOLE_REQUEST = frozenset({Pipeline.TRANSCRIPTION})
+
 # What the user calls the files of each service, and the pipelines that use it.
 _FAMILIES = (
     ("PDF and image files", (Pipeline.OCR, Pipeline.DOC_PROCESSING)),
@@ -52,18 +56,31 @@ class SizeLimit:
     Attributes:
         label (str): What the user calls the files of this service.
         max_file_size_mb (int): The limit, in units of 1024 * 1024 bytes.
+        form_bytes (int): Part of the limit that the rest of the request takes,
+            for a service that measures the whole request.
     """
 
     label: str
     max_file_size_mb: int
+    form_bytes: int = 0
+
+    @property
+    def max_file_bytes(self) -> int:
+        """Return the size of the largest file that the service takes.
+
+        Returns:
+            int: Bytes.
+        """
+        return self.max_file_size_mb * 1024 * 1024 - self.form_bytes
 
 
-def size_limit(pipeline: Pipeline, mime_type: str) -> SizeLimit | None:
+def size_limit(pipeline: Pipeline, mime_type: str, filename: str) -> SizeLimit | None:
     """Return the size limit of the service that would process a file.
 
     Args:
         pipeline (Pipeline): Pipeline the file is routed to.
         mime_type (str): MIME type of the file.
+        filename (str): Name the file is sent with.
 
     Returns:
         SizeLimit | None: The limit, or None if no service takes the file or the
@@ -76,7 +93,12 @@ def size_limit(pipeline: Pipeline, mime_type: str) -> SizeLimit | None:
     if config is None or config.max_file_size_mb is None:
         return None
     label = next(label for label, members in _FAMILIES if pipeline in members)
-    return SizeLimit(label, config.max_file_size_mb)
+    around = (
+        form_bytes(filename, mime_type, config.options)
+        if pipeline in _LIMITS_THE_WHOLE_REQUEST
+        else 0
+    )
+    return SizeLimit(label, config.max_file_size_mb, around)
 
 
 def size_limits(mime_types: Collection[str]) -> list[tuple[SizeLimit, list[str]]]:

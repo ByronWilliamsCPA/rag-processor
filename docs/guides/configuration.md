@@ -129,6 +129,9 @@ While background processing is on, an upload over the limit of the service that 
 with a reason that names the limit. The API enforces this, so it needs the two size variables as well as the
 worker. `GET /api/v1/ingest/limits` reports the limits in force; the web page uses it.
 
+Prepare-Audio applies its limit to the whole request, not to the file alone, so the largest recording that is accepted
+is a few hundred bytes under the limit.
+
 Time limits are set in `config/pipelines.yaml`. As shipped, Prepare-Doc has up to 900 seconds for a document and
 is asked up to three times, so a job can take 2760 seconds before it fails. Prepare-Audio has two hours for a
 recording. A status request that gets no answer within 60 seconds is repeated; the recording is not sent again.

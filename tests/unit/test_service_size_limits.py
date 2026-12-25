@@ -20,6 +20,7 @@ from rag_processor.main import app
 from rag_processor.models.job import Job, Pipeline
 from rag_processor.models.job_errors import JobErrorCode
 from rag_processor.pipelines import PipelineError, run_pipeline
+from rag_processor.pipelines.runner import size_limit
 from rag_processor.queue import jobs as jobs_module
 from tests.unit import file_samples as samples
 
@@ -144,6 +145,59 @@ def test_recordings_have_their_own_limit() -> None:
     response = _upload(("long.wav", content, "audio/wav"))
 
     assert response.status_code == 201, response.text
+
+
+@pytest.mark.parametrize(
+    "name", ["note.wav", 'Zo\u00eb\'s \u97f3\u58f0 "memo".wav' * 4]
+)
+def test_a_recording_that_fits_is_one_that_prepare_audio_takes(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The service compares the length of the whole request with its limit, so
+    # the largest recording is a little smaller than the limit itself.
+    monkeypatch.setenv("PREPARE_AUDIO_MAX_FILE_SIZE_MB", "1")
+    monkeypatch.setenv("PREPARE_AUDIO_URL", "http://audio")
+    monkeypatch.setattr(settings, "result_dir", str(tmp_path / "results"))
+    config = load_pipeline_config(SHIPPED)
+    lengths: list[int] = []
+
+    def service(request: httpx.Request) -> httpx.Response:
+        lengths.append(int(request.headers["content-length"]))
+        return httpx.Response(413 if lengths[-1] > MIB else 401)
+
+    def sent(size: int) -> JobErrorCode:
+        """Run a recording of this size and return how the service took it."""
+        source = tmp_path / "source"
+        source.write_bytes(b"\0" * size)
+        job = Job(
+            batch_id="00000000-0000-0000-0000-000000000000",
+            filename=name,
+            file_path=str(source),
+            file_type="audio/wav",
+            file_size_bytes=size,
+            routed_to=Pipeline.TRANSCRIPTION,
+        )
+        with pytest.raises(PipelineError) as caught:
+            run_pipeline(job, transport=httpx.MockTransport(service))
+        return caught.value.code
+
+    with patch(
+        "rag_processor.pipelines.runner.get_pipeline_config", return_value=config
+    ):
+        limit = size_limit(Pipeline.TRANSCRIPTION, "audio/wav", name)
+        assert limit is not None
+        largest = limit.max_file_bytes
+        assert MIB - 2048 < largest < MIB
+        assert sent(largest) is not JobErrorCode.FILE_TOO_LARGE
+        assert lengths[-1] == MIB
+        assert sent(largest + 1) is JobErrorCode.FILE_TOO_LARGE
+
+        fits = (name, WAV + b"\0" * (largest - len(WAV)), "audio/wav")
+        assert _upload(fits).status_code == 201
+        refused = _upload((name, fits[1] + b"\0", "audio/wav"))
+        assert refused.status_code == 413
+        (error,) = refused.json()["detail"]["errors"]
+        assert "Audio and video files must be smaller than 1 MB" in error
 
 
 def test_the_limit_follows_the_configuration(monkeypatch: pytest.MonkeyPatch) -> None:

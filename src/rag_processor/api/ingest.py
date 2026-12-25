@@ -252,11 +252,13 @@ def _inspect_file(
     routing = file_router.route_from_path(path, filename, mime_type=mime_type)
     if routing.rejection_reason:
         raise _FileRejectedError(routing.rejection_reason)
-    _check_service_limit(path.stat().st_size, routing.pipeline, mime_type)
+    _check_service_limit(path.stat().st_size, routing.pipeline, mime_type, filename)
     return mime_type, routing
 
 
-def _check_service_limit(size: int, pipeline: Pipeline, mime_type: str) -> None:
+def _check_service_limit(
+    size: int, pipeline: Pipeline, mime_type: str, filename: str
+) -> None:
     """Refuse a file that the service which processes it would refuse.
 
     Accepting it would only produce a job that always fails. Without background
@@ -266,21 +268,25 @@ def _check_service_limit(size: int, pipeline: Pipeline, mime_type: str) -> None:
         size (int): Size of the file in bytes.
         pipeline (Pipeline): Pipeline the file is routed to.
         mime_type (str): MIME type of the file.
+        filename (str): Name the file is sent to the service with.
 
     Raises:
         _FileRejectedError: If the file is over the service's limit.
     """
     if not settings.enqueue_enabled:
         return
-    limit = size_limit(pipeline, mime_type)
-    if limit is None or size <= limit.max_file_size_mb * _MIB:
+    limit = size_limit(pipeline, mime_type, filename)
+    if limit is None or size <= limit.max_file_bytes:
         return
-    # Rounded up, so that the size shown is never the limit itself
+    # Rounded up, so that the size shown is never under the limit
     shown = math.ceil(size * 10 / _MIB) / 10
-    msg = (
-        f"This file is {shown} MB. {limit.label} over {limit.max_file_size_mb} MB "
-        "cannot be processed."
+    rule = (
+        f"{limit.label} must be smaller than {limit.max_file_size_mb} MB to be "
+        "processed."
+        if limit.form_bytes
+        else f"{limit.label} over {limit.max_file_size_mb} MB cannot be processed."
     )
+    msg = f"This file is {shown} MB. {rule}"
     raise _FileRejectedError(msg, too_large=True)
 
 
