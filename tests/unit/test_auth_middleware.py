@@ -6,8 +6,10 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
+import httpx
 import jwt
 import pytest
+import respx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
@@ -18,13 +20,14 @@ from rag_processor.api.user import router as user_router
 from rag_processor.auth.cloudflare import (
     CF_ACCESS_JWT_HEADER,
     CloudflareAuthMiddleware,
+    _jwks_cache,
     clear_jwks_cache,
 )
 
 UTC = timezone.utc  # noqa: UP017
 
 if TYPE_CHECKING:
-    pass
+    from httpx import Response
 
 
 # Generate test RSA keys
@@ -69,12 +72,13 @@ def create_test_token(
     audience: str = TEST_AUDIENCE,
     issuer: str = f"https://{TEST_TEAM_DOMAIN}",
     kid: str = "test-key-1",
+    **claims: object,
 ) -> str:
-    """Create a test JWT token."""
+    """Create a test JWT token. ``claims`` override or, if None, remove claims."""
     # Use timezone-aware datetime to avoid timestamp conversion issues
     # datetime.utcnow() is deprecated and produces incorrect timestamps
     now = datetime.now(tz=UTC)
-    payload = {
+    payload: dict[str, object] = {
         "iss": issuer,
         "sub": "user-123",
         "aud": audience,
@@ -83,7 +87,9 @@ def create_test_token(
         "email": email,
         "type": "app",
         "groups": ["test-group"],
+        **claims,
     }
+    payload = {name: value for name, value in payload.items() if value is not None}
 
     private_pem = PRIVATE_KEY.private_bytes(
         encoding=serialization.Encoding.PEM,
@@ -122,6 +128,7 @@ def mock_settings():
         mock.cloudflare_enabled = True
         mock.cloudflare_team_domain = TEST_TEAM_DOMAIN
         mock.cloudflare_audience_tag = TEST_AUDIENCE
+        mock.jwks_stale_seconds = 86400
         yield mock
 
 
@@ -301,6 +308,76 @@ class TestBypassMode:
 
         response = client.get("/api/v1/user/me")
         assert response.status_code == 200
+
+
+class TestIdentityProviderClaims:
+    """A valid signature must not be wasted on claims the gateway does not use."""
+
+    @pytest.fixture(autouse=True)
+    def known_key(self) -> None:
+        _jwks_cache.update({"keys": [PUBLIC_JWK]})
+
+    def me(self, client: TestClient, **claims: object) -> Response:
+        """Ask who the user of a token with these claims is."""
+        token = create_test_token(**claims)
+        return client.get("/api/v1/user/me", headers={CF_ACCESS_JWT_HEADER: token})
+
+    def test_custom_claims_of_any_type_are_accepted(self, client: TestClient) -> None:
+        custom = {"department": ["eng", "ops"], "level": 3, "manager": None}
+        response = self.me(client, custom=custom)
+        assert response.status_code == 200
+        assert response.json()["email"] == "test@example.com"
+
+    @pytest.mark.parametrize(
+        ("groups", "shown"),
+        [
+            (["eng", {"id": "1", "name": "ops"}, 7], ["eng"]),
+            ("eng", []),
+            (None, []),
+        ],
+    )
+    def test_only_group_names_are_kept(
+        self, client: TestClient, groups: object, shown: list[str]
+    ) -> None:
+        response = self.me(client, groups=groups)
+        assert response.status_code == 200
+        assert response.json()["groups"] == shown
+
+    def test_service_token_gets_a_clear_403(self, client: TestClient) -> None:
+        response = self.me(client, email=None, sub="", common_name="abc123.access")
+        assert response.status_code == 403
+        assert response.json() == {
+            "detail": "Service tokens are not supported; sign in as a user"
+        }
+
+    def test_unusable_claims_are_not_described_to_the_client(
+        self, client: TestClient
+    ) -> None:
+        response = self.me(client, email=None, sub="confidential-subject")
+        assert response.status_code == 401
+        assert response.json() == {"detail": "Invalid authentication token"}
+
+
+class TestSigningKeysUnavailable:
+    """The client learns that the gateway has a problem, but not which one."""
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            {"return_value": httpx.Response(503)},
+            {"side_effect": httpx.ConnectError("no route to internal-host")},
+        ],
+    )
+    def test_answers_503_with_a_fixed_message(
+        self, client: TestClient, failure: dict[str, object]
+    ) -> None:
+        respx.get(f"https://{TEST_TEAM_DOMAIN}/cdn-cgi/access/certs").mock(**failure)
+        response = client.get(
+            "/api/v1/user/me", headers={CF_ACCESS_JWT_HEADER: create_test_token()}
+        )
+        assert response.status_code == 503
+        assert response.json() == {"detail": "Authentication service unavailable"}
 
 
 class TestJWKSCaching:

@@ -9,11 +9,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from rag_processor.websocket.bridge import EventBridge
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+async def _until(condition: Callable[[], bool]) -> None:
+    """Wait for the listener task to reach a state, for at most two seconds."""
+    async with asyncio.timeout(2):
+        while not condition():  # noqa: ASYNC110 - the bridge sets no event
+            await asyncio.sleep(0.005)
 
 
 @pytest.mark.unit
@@ -112,19 +123,63 @@ class TestEventBridgeLifecycle:
     """Tests for graceful start/stop behavior."""
 
     @pytest.mark.asyncio
-    async def test_start_degrades_gracefully_when_redis_unavailable(self) -> None:
-        """If subscribing raises, the bridge stays disabled and does not raise."""
-        with patch("rag_processor.websocket.bridge.aioredis.Redis") as mock_redis_cls:
-            mock_client = mock_redis_cls.return_value
-            mock_client.pubsub.side_effect = OSError("redis down")
-            mock_client.aclose = AsyncMock()
+    async def test_redis_down_at_start_up_is_recovered_from(self) -> None:
+        """The API may start before Redis; live updates begin once it answers."""
+        from fakeredis import FakeServer
+        from fakeredis.aioredis import FakeRedis
 
-            bridge = EventBridge()
+        server = FakeServer()
+        server.connected = False
+
+        with (
+            patch(
+                "rag_processor.websocket.bridge.aioredis.Redis",
+                side_effect=lambda **_: FakeRedis(server=server, decode_responses=True),
+            ),
+            patch(
+                "rag_processor.websocket.bridge.connection_manager.broadcast",
+                new=AsyncMock(return_value=1),
+            ) as mock_broadcast,
+        ):
+            bridge = EventBridge(initial_backoff=0.01, max_backoff=0.01)
             await bridge.start()
+            await asyncio.sleep(0.05)
+            assert bridge.running is True
+            assert bridge.connected is False
+
+            server.connected = True
+            await _until(lambda: bridge.connected)
+
+            publisher = FakeRedis(server=server, decode_responses=True)
+            await publisher.publish(
+                "batch:late:events", json.dumps({"batch_id": "late"})
+            )
+            await _until(lambda: mock_broadcast.await_count == 1)
+            await publisher.aclose()
+            await bridge.stop()
+
+        assert mock_broadcast.await_args.args[0] == "late"
+        assert bridge.connected is False
+
+    @pytest.mark.asyncio
+    async def test_stop_does_not_wait_for_the_backoff(self) -> None:
+        from fakeredis import FakeServer
+        from fakeredis.aioredis import FakeRedis
+
+        server = FakeServer()
+        server.connected = False
+
+        with patch(
+            "rag_processor.websocket.bridge.aioredis.Redis",
+            side_effect=lambda **_: FakeRedis(server=server, decode_responses=True),
+        ):
+            bridge = EventBridge(initial_backoff=60, max_backoff=60)
+            await bridge.start()
+            await asyncio.sleep(0.05)
+            async with asyncio.timeout(1):
+                await bridge.stop()
 
         assert bridge.running is False
-        # stop() on a never-started bridge must be safe.
-        await bridge.stop()
 
     @pytest.mark.asyncio
     async def test_start_listen_relay_stop_end_to_end(self) -> None:
@@ -150,6 +205,7 @@ class TestEventBridgeLifecycle:
             bridge = EventBridge()
             await bridge.start()
             assert bridge.running is True
+            await _until(lambda: bridge.connected)
 
             publisher = FakeRedis(server=server, decode_responses=True)
             await publisher.publish(

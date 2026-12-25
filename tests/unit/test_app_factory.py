@@ -1,42 +1,132 @@
-"""Unit tests for the application factory ``create_app``.
-
-Guards the wiring that ``create_app`` performs, in particular the proxy-aware
-rate-limiting configuration that must be passed through to ``SecurityConfig``.
-"""
+"""Unit tests for the application factory ``create_app`` and its settings."""
 
 from __future__ import annotations
 
-from unittest.mock import patch
+import subprocess
+import sys
 
 import pytest
+from fastapi.testclient import TestClient
 
-import rag_processor.main as main_module
-from rag_processor.core.config import settings
+from rag_processor.core.config import Settings, settings
+from rag_processor.core.exceptions import ConfigurationError
+from rag_processor.main import create_app
 
 
 @pytest.mark.unit
-class TestCreateAppSecurityWiring:
-    """The factory must forward proxy-aware rate-limiting settings."""
+class TestTrustedProxyWiring:
+    """The factory forwards the proxy settings to the rate limiter."""
 
-    def test_create_app_passes_proxy_rate_limit_settings(self) -> None:
-        """``create_app`` wires trust_proxy_headers and client_ip_header.
+    def statuses(self, client_ips: list[str]) -> list[int]:
+        """Request once per forwarded client IP, all through one proxy."""
+        client = TestClient(create_app(), client=("172.25.0.3", 40000))
+        return [
+            client.get("/", headers={"X-Client": ip}).status_code for ip in client_ips
+        ]
 
-        Regression: an earlier app-factory refactor dropped these two kwargs,
-        silently reverting per-IP rate limiting to keying on the proxy IP behind
-        Cloudflare. ``create_app`` must always forward both from settings.
-        """
-        # wraps=... keeps the real SecurityConfig behavior so the rest of
-        # create_app (middleware registration) still runs, while recording the
-        # call so we can assert the proxy kwargs were forwarded.
-        real_security_config = main_module.SecurityConfig
-        with patch.object(
-            main_module,
-            "SecurityConfig",
-            wraps=real_security_config,
-        ) as spy:
-            main_module.create_app()
+    @pytest.fixture(autouse=True)
+    def one_request_per_minute(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(settings, "rate_limiting_enabled", True)
+        monkeypatch.setattr(settings, "rate_limit_rpm", 1)
+        monkeypatch.setattr(settings, "rate_limit_client_ip_header", "X-Client")
 
-        spy.assert_called_once()
-        kwargs = spy.call_args.kwargs
-        assert kwargs["trust_proxy_headers"] == settings.rate_limit_trust_proxy
-        assert kwargs["client_ip_header"] == settings.rate_limit_client_ip_header
+    def test_users_behind_a_trusted_proxy_get_separate_buckets(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        trusted = Settings(rate_limit_trusted_proxies=["172.25.0.0/16"])
+        monkeypatch.setattr(
+            settings, "rate_limit_trusted_proxies", trusted.rate_limit_trusted_proxies
+        )
+        assert self.statuses(["9.9.9.9", "8.8.8.8", "9.9.9.9"]) == [200, 200, 429]
+
+    def test_no_proxy_is_trusted_by_default(self) -> None:
+        assert Settings().rate_limit_trusted_proxies == []
+        assert self.statuses(["9.9.9.9", "8.8.8.8"]) == [200, 429]
+
+
+@pytest.mark.unit
+class TestStartupValidation:
+    """Unusable or unsafe authentication settings stop the app from starting."""
+
+    @pytest.fixture(autouse=True)
+    def complete_settings(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Start from settings that are valid in production."""
+        monkeypatch.setattr(settings, "environment", "production")
+        monkeypatch.setattr(settings, "cloudflare_enabled", True)
+        monkeypatch.setattr(
+            settings, "cloudflare_team_domain", "myteam.cloudflareaccess.com"
+        )
+        monkeypatch.setattr(settings, "cloudflare_audience_tag", "aud-tag")
+
+    def start(self) -> int:
+        """Run the lifespan and one request."""
+        with TestClient(create_app()) as client:
+            return client.get("/health/live").status_code
+
+    def test_complete_settings_start(self) -> None:
+        assert self.start() == 200
+
+    @pytest.mark.parametrize(
+        "team_domain",
+        [
+            "",
+            "myteam",
+            "https://myteam.cloudflareaccess.com",
+            "myteam.cloudflareaccess.com/",
+        ],
+    )
+    def test_unusable_team_domain(
+        self, monkeypatch: pytest.MonkeyPatch, team_domain: str
+    ) -> None:
+        monkeypatch.setattr(settings, "cloudflare_team_domain", team_domain)
+        with pytest.raises(ConfigurationError, match="CLOUDFLARE_TEAM_DOMAIN"):
+            self.start()
+
+    @pytest.mark.parametrize("audience", ["", "  "])
+    def test_missing_audience(
+        self, monkeypatch: pytest.MonkeyPatch, audience: str
+    ) -> None:
+        monkeypatch.setattr(settings, "cloudflare_audience_tag", audience)
+        with pytest.raises(ConfigurationError, match="CLOUDFLARE_AUDIENCE_TAG"):
+            self.start()
+
+    def test_all_problems_are_reported_at_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "cloudflare_team_domain", "")
+        monkeypatch.setattr(settings, "cloudflare_audience_tag", "")
+        with pytest.raises(ConfigurationError, match=r"TEAM_DOMAIN.*AUDIENCE_TAG"):
+            self.start()
+
+    def test_no_authentication_in_production(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "cloudflare_enabled", False)
+        with pytest.raises(ConfigurationError, match="CLOUDFLARE_ENABLED=false"):
+            self.start()
+
+    def test_no_authentication_in_development(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "environment", "development")
+        monkeypatch.setattr(settings, "cloudflare_enabled", False)
+        monkeypatch.setattr(settings, "cloudflare_team_domain", "")
+        assert self.start() == 200
+
+    def test_the_replaced_proxy_setting_is_not_ignored_silently(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setenv("RAG_PROCESSOR_RATE_LIMIT_TRUST_PROXY", "true")
+        assert self.start() == 200
+        assert "RAG_PROCESSOR_RATE_LIMIT_TRUSTED_PROXIES" in caplog.text
+
+    def test_importing_the_app_needs_no_configuration(self) -> None:
+        """Tools such as the OpenAPI export import the app without starting it."""
+        result = subprocess.run(
+            [sys.executable, "-c", "import rag_processor.main"],
+            env={"PATH": "/usr/bin", "RAG_PROCESSOR_ENVIRONMENT": "production"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr

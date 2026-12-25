@@ -63,7 +63,7 @@ def batch_is_owned_by(
 
     Ownership precedence:
     1. If both the batch and the caller have a Cloudflare user_id, that must
-       match. Email is NOT checked as a fallback in this case — a different
+       match. Email is NOT checked as a fallback in this case: a different
        user_id with a coincidentally matching email must not grant access.
     2. Otherwise (legacy batches without user_id, or callers without one),
        fall back to email match.

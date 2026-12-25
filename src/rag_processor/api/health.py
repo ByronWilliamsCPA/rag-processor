@@ -15,13 +15,16 @@ Implements:
 from __future__ import annotations
 
 import asyncio
-import sys
 import time
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from rag_processor.core.config import settings
+from rag_processor.utils.logging import get_logger
+from rag_processor.websocket.bridge import EventBridge
+
+logger = get_logger(__name__)
 
 router = APIRouter(prefix="/health", tags=["health"])
 
@@ -36,7 +39,6 @@ class HealthStatus(BaseModel):
     timestamp: float = Field(default_factory=time.time, description="Unix timestamp")
     uptime_seconds: float = Field(..., description="Application uptime in seconds")
     version: str = Field(default="0.1.0", description="Application version")
-    python_version: str = Field(default_factory=lambda: sys.version.split()[0])
 
 
 class ReadinessCheck(BaseModel):
@@ -79,7 +81,7 @@ async def liveness() -> HealthStatus:
 
     Returns:
         HealthStatus: HealthStatus with current `status`, `uptime_seconds`, and
-        runtime version metadata.
+        application version.
     """
     return HealthStatus(
         status="ok",
@@ -105,16 +107,42 @@ async def check_redis() -> ReadinessCheck:
         pong = await asyncio.to_thread(client.ping)
     except Exception as exc:
         # Readiness must report status, not raise; capture any connectivity error.
+        # The probe is public and the error text names the Redis host and port, so
+        # the detail goes to the log only.
+        logger.warning("Readiness check could not reach Redis", error=str(exc))
         return ReadinessCheck(
             name="redis",
             healthy=False,
-            message=f"Redis unreachable: {exc}",
+            message="Redis unreachable",
         )
     healthy = bool(pong)
     return ReadinessCheck(
         name="redis",
         healthy=healthy,
         message="Redis reachable" if healthy else "Redis PING returned no response",
+    )
+
+
+def check_event_bridge(request: Request) -> ReadinessCheck:
+    """Report whether live batch events reach this process.
+
+    Args:
+        request (Request): The probe request, used to reach the application state.
+
+    Returns:
+        ReadinessCheck: ReadinessCheck that is healthy while the bridge is
+        subscribed to the Redis event channels.
+    """
+    bridge = getattr(request.app.state, "event_bridge", None)
+    healthy = isinstance(bridge, EventBridge) and bridge.connected
+    return ReadinessCheck(
+        name="event_bridge",
+        healthy=healthy,
+        message=(
+            "Receiving live events"
+            if healthy
+            else "Not subscribed; live updates are unavailable"
+        ),
     )
 
 
@@ -128,38 +156,46 @@ async def check_redis() -> ReadinessCheck:
     },
     summary="Readiness probe",
     description=(
-        "Checks whether the application can serve traffic by exercising "
-        "all critical dependencies (database, cache, external services). "
-        "Intended for Kubernetes readiness probes. This endpoint is "
-        "public and does not require authentication."
+        "Reports whether Redis is reachable and whether live batch events "
+        "are being received. Only Redis can fail the probe, and only when "
+        "`RAG_PROCESSOR_READINESS_REQUIRE_REDIS` is true. Intended for "
+        "Kubernetes readiness probes. This endpoint is public and does not "
+        "require authentication."
     ),
 )
-async def readiness() -> ReadinessStatus:
+async def readiness(request: Request) -> ReadinessStatus:
     """Kubernetes readiness probe.
 
-    Runs the configured dependency health checks (database, cache, and
-    optional external services) and aggregates their results. Returns
-    HTTP 503 if any critical dependency is unavailable; if this fails,
-    Kubernetes will stop routing traffic to this pod.
+    Runs the dependency checks (Redis and the live event bridge) and
+    aggregates their results. Returns HTTP 503 if a required dependency is
+    unavailable; if this fails, Kubernetes will stop routing traffic to
+    this pod.
 
     Authentication: Public endpoint, no authentication required.
 
+    Args:
+        request (Request): The probe request.
+
     Returns:
-        ReadinessStatus: ReadinessStatus with overall health and per-dependency check
-        results (latency and error details).
+        ReadinessStatus: ReadinessStatus with overall health and per-dependency
+        check results.
 
     Raises:
-        HTTPException: 503 when one or more critical dependencies fail.
+        HTTPException: 503 when a required dependency check fails.
     """
     # Run all readiness checks. Each check reports its real status; whether a
     # failing check fails the probe is decided below based on configuration.
     checks = [
         await check_redis(),
+        check_event_bridge(request),
     ]
 
     # A check only fails readiness if it is "required". Redis is required only
     # when settings.readiness_require_redis is set, so deployments/CI without a
-    # Redis dependency still report ready while the check stays truthful.
+    # Redis dependency still report ready while the check stays truthful. The
+    # event bridge is never required: without it uploads and status queries work
+    # and it reconnects by itself, so taking the instance out of service would
+    # only make things worse.
     required_names: set[str] = set()
     if settings.readiness_require_redis:
         required_names.add("redis")
@@ -221,6 +257,13 @@ async def startup() -> HealthStatus:
     )
 
 
+# Registered with and without the trailing slash: load balancers count the
+# redirect that FastAPI would send from one to the other as a failure.
+@router.get(
+    "",
+    response_model=HealthStatus,
+    include_in_schema=False,
+)
 @router.get(
     "/",
     response_model=HealthStatus,
