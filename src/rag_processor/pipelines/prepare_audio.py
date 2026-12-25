@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from rag_processor.models.job_errors import JobErrorCode
@@ -174,7 +174,7 @@ def _remote_job_id(body: dict[str, Any]) -> str:
         ) from exc
 
 
-def _require_transcript(body: dict[str, Any]) -> dict[str, Any]:
+def _require_transcript(body: dict[str, Any]) -> dict[str, object]:
     """Reject a result that holds no transcript.
 
     Prepare-Audio reports a job as completed, with `result.transcription` set to
@@ -184,20 +184,20 @@ def _require_transcript(body: dict[str, Any]) -> dict[str, Any]:
         body (dict[str, Any]): Parsed results response.
 
     Returns:
-        dict[str, Any]: The transcription.
+        dict[str, object]: The transcription.
 
     Raises:
         PipelineError: If there is no transcript.
     """
     result = body.get("result")
-    result = result if isinstance(result, dict) else {}
+    result = cast("dict[str, object]", result) if isinstance(result, dict) else {}
     transcription = result.get("transcription")
     if not isinstance(transcription, dict):
         raise PipelineError(
             JobErrorCode.PIPELINE_NOT_CONFIGURED,
             f"completed without a transcript: {result.get('warning')}",
         )
-    return transcription
+    return cast("dict[str, object]", transcription)
 
 
 def _wait_until_done(client: ServiceClient, remote_id: str) -> None:

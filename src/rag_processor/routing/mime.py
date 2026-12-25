@@ -38,8 +38,13 @@ _PDF_HEADER_WINDOW = 1024
 # How a PDF opens: the header line, comment lines, then the first object. White
 # space, a byte order mark or a few bytes of junk may stand in front.
 _PDF_OPENING = re.compile(
-    rb"(?:\xef\xbb\xbf)?\s*(?s:.{0,8}?)%PDF-\d\.\d[^\r\n]*[\r\n]\s*"
-    rb"(?:%[^\r\n]*[\r\n]\s*)*\d+\s+\d+\s+obj\b"
+    rb"""
+    (?:\xef\xbb\xbf)? \s* (?s:.{0,8}?)    # byte order mark, white space, junk
+    %PDF-\d\.\d [^\r\n]* [\r\n] \s*        # header line
+    (?: %[^\r\n]* [\r\n] \s* )*             # comment lines
+    \d+ \s+ \d+ \s+ obj\b                    # first object
+    """,
+    re.VERBOSE,
 )
 # How every complete PDF ends.
 _PDF_ENDING = re.compile(rb"startxref\s+\d+\s+%%EOF\s*\Z")
