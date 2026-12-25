@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, NamedTuple, Self
 
 import httpx
 
@@ -35,6 +35,20 @@ _ERROR_CODE_BY_STATUS = {
     415: JobErrorCode.FILE_REJECTED,
     422: JobErrorCode.PROCESSING_FAILED,
 }
+
+
+class _Failure(NamedTuple):
+    """A request that failed for now.
+
+    Attributes:
+        problem (str): What went wrong, for the logs.
+        may_retry (bool): Whether the request may be sent again.
+        min_wait (float): Seconds the service asked us to wait.
+    """
+
+    problem: str
+    may_retry: bool
+    min_wait: float = 0.0
 
 
 class ServiceClient:
@@ -189,30 +203,17 @@ class ServiceClient:
                 raise PipelineError(
                     JobErrorCode.TIMEOUT, f"{method} {path}: no time left"
                 )
-            wait = min(backoff, retries.max_delay)
-            # #ASSUME: Timing: a request that broke off may still be running in
-            # the service. Prepare-Doc only repeats the work; a second Prepare-Audio
-            # job would be transcribed, and billed, twice.
-            # #VERIFY: callers pass repeatable=False where that matters.
-            try:
-                response = self._send(method, path, file, **kwargs)
-            except httpx.TransportError as exc:
-                problem = f"{type(exc).__name__}: {exc}"
-                may_retry = repeatable or isinstance(exc, _NOT_SENT_ERRORS)
-            else:
-                status = response.status_code
-                if status != 429 and not response.is_server_error:
-                    return self._check(response)
-                problem = _describe(response)
-                may_retry = repeatable or status in _NOT_ACCEPTED_STATUSES
-                # Never sooner than the service asks, even beyond max_delay.
-                wait = max(wait, _retry_after(response))
+            outcome = self._attempt(method, path, file, repeatable=repeatable, **kwargs)
+            if isinstance(outcome, httpx.Response):
+                return outcome
 
-            problem = f"{method} {path}: {problem}"
+            problem = f"{method} {path}: {outcome.problem}"
             if self._remaining() <= 0:
                 raise PipelineError(JobErrorCode.TIMEOUT, problem)
+            # Never sooner than the service asks, even beyond max_delay.
+            wait = max(min(backoff, retries.max_delay), outcome.min_wait)
             if (
-                not may_retry
+                not outcome.may_retry
                 or attempt >= retries.max_attempts
                 or wait >= self._remaining()
             ):
@@ -226,6 +227,48 @@ class ServiceClient:
             )
             time.sleep(wait)
             backoff *= retries.backoff_multiplier
+
+    def _attempt(
+        self,
+        method: str,
+        path: str,
+        file: tuple[Path, str, str] | None,
+        *,
+        repeatable: bool,
+        **kwargs: Any,
+    ) -> httpx.Response | _Failure:
+        """Send a request once and judge whether it may be sent again.
+
+        Args:
+            method (str): HTTP method.
+            path (str): Request path.
+            file (tuple[Path, str, str] | None): File to upload: path, name, type.
+            repeatable (bool): Whether the service may receive the request twice.
+            **kwargs (Any): Further arguments for `httpx.Client.request`.
+
+        Returns:
+            httpx.Response | _Failure: The successful response, or the temporary
+            failure. A permanent error raises a PipelineError from `_check`.
+        """
+        # #ASSUME: Timing: a request that broke off may still be running in the
+        # service. Prepare-Doc only repeats the work; a second Prepare-Audio job
+        # would be transcribed, and billed, twice.
+        # #VERIFY: callers pass repeatable=False where that matters.
+        try:
+            response = self._send(method, path, file, **kwargs)
+        except httpx.TransportError as exc:
+            return _Failure(
+                f"{type(exc).__name__}: {exc}",
+                may_retry=repeatable or isinstance(exc, _NOT_SENT_ERRORS),
+            )
+        status = response.status_code
+        if status != 429 and not response.is_server_error:
+            return self._check(response)
+        return _Failure(
+            _describe(response),
+            may_retry=repeatable or status in _NOT_ACCEPTED_STATUSES,
+            min_wait=_retry_after(response),
+        )
 
     def _send(
         self,
