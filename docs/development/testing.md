@@ -13,73 +13,64 @@ This guide covers the testing strategy and patterns for RAG Processor.
 
 ## Running Tests
 
+Install everything first: `uv sync --all-extras`. The application's framework is an optional extra, so a smaller
+install cannot run the tests.
+
 ### Full Test Suite
 
 ```bash
-# Run all tests with coverage
-uv run pytest -v --cov=src --cov-report=term-missing
+# All tests with the 80% coverage floor, as CI runs them
+uv run pytest --cov-fail-under=80
 
-# Run with nox across Python versions
-nox -s test
+# The same across the supported Python versions, or on one of them
+uv run nox -s test
+uv run nox -s test-3.12
 ```
 
-### Unit Tests Only
+The floor is not applied by default, so that a part of the suite can be run without failing on coverage.
+
+### Parts of the Suite
 
 ```bash
-uv run pytest -m unit -v
+uv run pytest -m unit
+uv run pytest -m integration
+
+# One file (--no-cov skips the coverage table)
+uv run pytest tests/unit/test_routing.py --no-cov
 ```
 
-### Integration Tests
-
-```bash
-uv run pytest -m integration -v
-```
+A `.env` file in the project root does not affect the tests.
 
 ## Test Structure
 
 ```text
 tests/
-├── conftest.py          # Shared fixtures
+├── conftest.py          # Shared fixtures and markers
 ├── unit/                # Unit tests
-│   ├── test_config.py
-│   └── test_logging.py
 └── integration/         # Integration tests
-    └── ...
 ```
 
 ## Coverage Requirements
 
-- **Target**: 80% overall coverage
-- **Unit tests**: 85%+ coverage
-- **Integration tests**: 70%+ coverage
+- **Full suite**: at least 80%, enforced by the "Full Test Suite" job in CI
+- **Unit tests alone**: `uv run nox -s unit` requires 85%
 
 ## Writing Tests
 
 ### Test Markers
 
+`unit` and `integration` come from the directory a test is in, so do not add them by hand. Mark a test that takes long
+as `slow`; `uv run nox -s fast` leaves those out.
+
 ```python
 import pytest
 
-@pytest.mark.unit
-def test_unit_example():
-    """Unit test example."""
-    pass
-
-@pytest.mark.integration
-def test_integration_example():
-    """Integration test example."""
-    pass
 
 @pytest.mark.slow
 def test_slow_example():
-    """Slow test - excluded from fast runs."""
-    pass
+    """A test that the fast loop skips."""
 ```
 
 ## Continuous Integration
 
-Tests run automatically on:
-
-- Pull request creation
-- Push to main/develop branches
-- Scheduled nightly builds
+The tests run on pull requests, on pushes to `main`, `master` and `develop`, and in the merge queue.

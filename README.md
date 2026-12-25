@@ -2,22 +2,22 @@
 
 ## Quality & Security
 
-[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/ByronWilliamsCPA/rag_processor/badge)](https://securityscorecards.dev/viewer/?uri=github.com/ByronWilliamsCPA/rag_processor)
-[![codecov](https://codecov.io/gh/ByronWilliamsCPA/rag_processor/graph/badge.svg)](https://codecov.io/gh/ByronWilliamsCPA/rag_processor)
-[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=ByronWilliamsCPA_rag_processor&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=ByronWilliamsCPA_rag_processor)
-[![Security Rating](https://sonarcloud.io/api/project_badges/measure?project=ByronWilliamsCPA_rag_processor&metric=security_rating)](https://sonarcloud.io/summary/new_code?id=ByronWilliamsCPA_rag_processor)
-[![Maintainability Rating](https://sonarcloud.io/api/project_badges/measure?project=ByronWilliamsCPA_rag_processor&metric=sqale_rating)](https://sonarcloud.io/summary/new_code?id=ByronWilliamsCPA_rag_processor)
-[![REUSE Compliance](https://github.com/ByronWilliamsCPA/rag_processor/actions/workflows/reuse.yml/badge.svg)](https://github.com/ByronWilliamsCPA/rag_processor/actions/workflows/reuse.yml)
+[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/ByronWilliamsCPA/rag-processor/badge)](https://securityscorecards.dev/viewer/?uri=github.com/ByronWilliamsCPA/rag-processor)
+[![codecov](https://codecov.io/gh/ByronWilliamsCPA/rag-processor/graph/badge.svg)](https://codecov.io/gh/ByronWilliamsCPA/rag-processor)
+[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=ByronWilliamsCPA_rag-processor&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=ByronWilliamsCPA_rag-processor)
+[![Security Rating](https://sonarcloud.io/api/project_badges/measure?project=ByronWilliamsCPA_rag-processor&metric=security_rating)](https://sonarcloud.io/summary/new_code?id=ByronWilliamsCPA_rag-processor)
+[![Maintainability Rating](https://sonarcloud.io/api/project_badges/measure?project=ByronWilliamsCPA_rag-processor&metric=sqale_rating)](https://sonarcloud.io/summary/new_code?id=ByronWilliamsCPA_rag-processor)
+[![REUSE Compliance](https://github.com/ByronWilliamsCPA/rag-processor/actions/workflows/reuse.yml/badge.svg)](https://github.com/ByronWilliamsCPA/rag-processor/actions/workflows/reuse.yml)
 
 ## CI/CD Status
 
-[![CI Pipeline](https://github.com/ByronWilliamsCPA/rag_processor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ByronWilliamsCPA/rag_processor/actions/workflows/ci.yml?query=branch%3Amain)
-[![Security Analysis](https://github.com/ByronWilliamsCPA/rag_processor/actions/workflows/security-analysis.yml/badge.svg?branch=main)](https://github.com/ByronWilliamsCPA/rag_processor/actions/workflows/security-analysis.yml?query=branch%3Amain)
-[![Documentation](https://github.com/ByronWilliamsCPA/rag_processor/actions/workflows/docs.yml/badge.svg?branch=main)](https://github.com/ByronWilliamsCPA/rag_processor/actions/workflows/docs.yml?query=branch%3Amain)
-[![SBOM & Security Scan](https://github.com/ByronWilliamsCPA/rag_processor/actions/workflows/sbom.yml/badge.svg?branch=main)](https://github.com/ByronWilliamsCPA/rag_processor/actions/workflows/sbom.yml?query=branch%3Amain)
-[![PR Validation](https://github.com/ByronWilliamsCPA/rag_processor/actions/workflows/pr-validation.yml/badge.svg)](https://github.com/ByronWilliamsCPA/rag_processor/actions/workflows/pr-validation.yml)
-[![Release](https://github.com/ByronWilliamsCPA/rag_processor/actions/workflows/release.yml/badge.svg)](https://github.com/ByronWilliamsCPA/rag_processor/actions/workflows/release.yml)
-[![PyPI Publish](https://github.com/ByronWilliamsCPA/rag_processor/actions/workflows/publish-pypi.yml/badge.svg)](https://github.com/ByronWilliamsCPA/rag_processor/actions/workflows/publish-pypi.yml)
+[![CI Pipeline](https://github.com/ByronWilliamsCPA/rag-processor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ByronWilliamsCPA/rag-processor/actions/workflows/ci.yml?query=branch%3Amain)
+[![Security Analysis](https://github.com/ByronWilliamsCPA/rag-processor/actions/workflows/security-analysis.yml/badge.svg?branch=main)](https://github.com/ByronWilliamsCPA/rag-processor/actions/workflows/security-analysis.yml?query=branch%3Amain)
+[![Documentation](https://github.com/ByronWilliamsCPA/rag-processor/actions/workflows/docs.yml/badge.svg?branch=main)](https://github.com/ByronWilliamsCPA/rag-processor/actions/workflows/docs.yml?query=branch%3Amain)
+[![SBOM & Security Scan](https://github.com/ByronWilliamsCPA/rag-processor/actions/workflows/sbom.yml/badge.svg?branch=main)](https://github.com/ByronWilliamsCPA/rag-processor/actions/workflows/sbom.yml?query=branch%3Amain)
+[![PR Validation](https://github.com/ByronWilliamsCPA/rag-processor/actions/workflows/pr-validation.yml/badge.svg)](https://github.com/ByronWilliamsCPA/rag-processor/actions/workflows/pr-validation.yml)
+[![Release](https://github.com/ByronWilliamsCPA/rag-processor/actions/workflows/release.yml/badge.svg)](https://github.com/ByronWilliamsCPA/rag-processor/actions/workflows/release.yml)
+[![PyPI Publish](https://github.com/ByronWilliamsCPA/rag-processor/actions/workflows/publish-pypi.yml/badge.svg)](https://github.com/ByronWilliamsCPA/rag-processor/actions/workflows/publish-pypi.yml)
 
 ## Project Info
 
@@ -37,8 +37,8 @@
 ## Overview
 
 Ingest gateway for the Foundry RAG pipeline: a FastAPI service with a React upload and status UI that accepts files,
-classifies them, decides which pipeline each belongs to, and tracks job status. The step that hands files to the
-downstream services is not built yet; see the [Level 1 architecture](docs/architecture/diagrams/level-1/index.md).
+classifies them, decides which pipeline each belongs to, hands them to that service, and tracks job status. See the
+[Level 1 architecture](docs/architecture/diagrams/level-1/index.md).
 
 This project provides:
 
@@ -52,7 +52,9 @@ This project provides:
 
 **Ingest** is the pipeline's front door and its only user-facing service. It accepts uploads, checks file types, records a pipeline selection, and reports job status. Scanned PDFs and images select OCR, born-digital PDFs and documents select DOC_PROCESSING, audio and video select TRANSCRIPTION, and unknown classifications select NONE.
 
-In the target pipeline, Ingest hands off to Prepare-Doc or Prepare-Audio, then Unify, then Chunk, and the pipeline ends at chunks. The current worker stops after pipeline selection because pipeline execution is a no-op placeholder; this service does not yet invoke Prepare-Doc, Prepare-Audio, Unify, or Chunk. Embedding,
+In the target pipeline, Ingest hands off to Prepare-Doc or Prepare-Audio, then Unify, then Chunk, and the pipeline ends
+at chunks. The worker sends files to Prepare-Doc or Prepare-Audio and stores what they return; this service does not
+invoke Unify or Chunk. Embedding,
 vector storage, and search belong to the application that consumes the chunks, not to the pipeline. See
 [Pipeline Level 0 architecture](docs/architecture/pipeline-level-0.md) for the full picture.
 
@@ -60,14 +62,15 @@ vector storage, and search belong to the application that consumes the chunks, n
 
 - Multi-file ingest endpoint (`POST /api/v1/ingest`) with MIME and magic-byte file type checks and size limits
 - Scanned vs born-digital PDF classification and a routing decision per file
-- Batch and job status over REST (`GET /api/v1/batch/{batch_id}`, `GET /api/v1/batch/job/{job_id}`)
+- Batch list, batch and job status over REST (`GET /api/v1/batch`, `GET /api/v1/batch/{batch_id}`,
+  `GET /api/v1/batch/job/{job_id}`), result downloads, and retry of failed jobs
 - WebSocket progress events (`/ws/batch/{batch_id}`)
-- Redis and RQ job queue, off by default (`enqueue_enabled`)
+- Redis and RQ job queue, off by default (`RAG_PROCESSOR_ENQUEUE_ENABLED`)
 - Cloudflare Access JWT authentication
 - React upload and status UI
 
-The processing step that calls Prepare-Doc and Prepare-Audio is a placeholder; see
-[Level 1 architecture](docs/architecture/diagrams/level-1/index.md).
+Set `PREPARE_DOC_URL` and `PREPARE_AUDIO_URL` to reach the downstream services; without them jobs fail with
+`pipeline_not_configured`. See the [configuration guide](docs/guides/configuration.md#downstream-services).
 
 ## Quick Start
 
@@ -112,12 +115,12 @@ upload files with `POST /api/v1/ingest` or through the React UI. Interactive API
 
 ## Local Development with Docker
 
-The full stack runs with Docker Compose, including the FastAPI gateway, React frontend, PostgreSQL, Redis, and RQ worker.
+The full stack runs with Docker Compose, including the FastAPI gateway, React frontend, Redis, and RQ worker.
 
 ### Docker Prerequisites
 
 - Docker and Docker Compose
-- Node.js 22.18+ and pnpm (for frontend development without Docker)
+- Node.js 22.18+ and npm (for frontend development without Docker)
 
 ### Quick Start (Docker)
 
@@ -126,7 +129,7 @@ The full stack runs with Docker Compose, including the FastAPI gateway, React fr
 git clone https://github.com/ByronWilliamsCPA/rag-processor.git
 cd rag-processor
 
-# 2. Copy environment template
+# 2. Copy environment template (every value has a default, so this step is optional)
 cp .env.example .env
 
 # 3. Start all services
@@ -152,8 +155,8 @@ docker compose ps
 curl http://localhost:8000/health/live
 # Expected: {"status":"ok","uptime_seconds":...}
 
-# Check Redis
-docker exec rag_processor-redis redis-cli -a redispassword ping
+# Check Redis. The password is REDIS_PASSWORD from .env; without a .env file it is redispassword
+docker compose exec redis redis-cli -a change-me-strong-password ping
 # Expected: PONG
 
 # View worker logs
@@ -171,8 +174,13 @@ docker compose up app
 
 # Option 2: Run locally (faster iteration)
 uv sync --all-extras
-uv run uvicorn rag_processor.main:app --reload --host 0.0.0.0 --port 8000
+export RAG_PROCESSOR_CLOUDFLARE_ENABLED=false RAG_PROCESSOR_UPLOAD_DIR=output/uploads
+uv run uvicorn rag_processor.main:app --reload --port 8000
 ```
+
+Without `RAG_PROCESSOR_CLOUDFLARE_ENABLED=false` every request needs a Cloudflare Access token. Run this way, the API
+validates and stores uploads but does not queue them, and it starts without Redis after a few seconds of retries. The
+settings can also go in `.env`; see the [configuration guide](docs/guides/configuration.md).
 
 **Frontend Development (with hot reload):**
 
@@ -182,8 +190,8 @@ docker compose up frontend
 
 # Option 2: Run locally (faster iteration)
 cd frontend
-pnpm install
-pnpm run dev
+npm ci
+npm run dev
 ```
 
 ### Common Tasks
@@ -229,7 +237,6 @@ the placeholder `0.0.0.dev0`.
 | Port 8000 in use | Change `APP_PORT` in `.env` |
 | Port 3000 in use | Change `FRONTEND_PORT` in `.env` |
 | Redis connection refused | Ensure Redis container is healthy: `docker compose ps` |
-| Database connection error | Wait for PostgreSQL to initialize (check logs) |
 
 ## Frontend Development
 
@@ -239,8 +246,8 @@ The frontend is a React + TypeScript application built with Vite.
 
 ```bash
 cd frontend
-pnpm install
-pnpm run dev
+npm ci
+npm run dev
 ```
 
 Frontend runs at <http://localhost:3000> with hot reload.
@@ -249,26 +256,27 @@ Frontend runs at <http://localhost:3000> with hot reload.
 
 | Command | Description |
 |---------|-------------|
-| `pnpm run dev` | Start dev server with HMR |
-| `pnpm run build` | Build for production |
-| `pnpm run test` | Run tests in watch mode |
-| `pnpm run lint` | Lint code |
-| `pnpm run typecheck` | Run TypeScript type checking |
-| `pnpm run generate-client` | Generate API client from OpenAPI |
+| `npm run dev` | Start dev server with HMR |
+| `npm run build` | Build for production |
+| `npm run test` | Run tests in watch mode |
+| `npm run lint` | Lint code |
+| `npm run typecheck` | Run TypeScript type checking |
+| `npm run generate-client` | Generate API client from OpenAPI |
 
 ### API Client Generation
 
 Generate a type-safe TypeScript client from the FastAPI OpenAPI schema:
 
 ```bash
-# Start backend first
-uv run uvicorn rag_processor.main:app &
-
-# Generate client
-cd frontend && pnpm run generate-client
+# Start the backend first, as described in Development Workflow, then in another terminal:
+cd frontend
+npm run generate-client
 ```
 
 This creates typed API functions in `frontend/src/client/`.
+
+`docs/api/openapi.json` is a copy of the same schema. After changing a route or model, update it with
+`uv run python scripts/export_openapi.py`; a unit test fails while it is out of date.
 
 ### Docker
 
@@ -276,8 +284,8 @@ This creates typed API functions in `frontend/src/client/`.
 # Development (with hot reload)
 docker compose up frontend
 
-# Production build
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up frontend
+# Production image (nginx serving the built files)
+docker build --target production -t rag_processor-frontend ./frontend
 ```
 
 ## Supply Chain Security
@@ -336,7 +344,7 @@ requests = { index = "assured-oss" }
 
 ### Secrets Management with Infisical
 
-Secrets are managed via [Infisical](https://infisical.com/) instead of environment variables or GitHub Secrets.
+Local secrets can be managed with [Infisical](https://infisical.com/).
 
 **Local Development:**
 
@@ -348,35 +356,30 @@ infisical login
 infisical init
 
 # Run commands with secrets injected
-infisical run --env=dev -- uv run python main.py
+infisical run --env=dev -- uv run uvicorn rag_processor.main:app
 
 # Or export secrets to local file
-infisical export --env=dev > .env.local
+infisical export --env=dev > .env
 ```
 
-**CI/CD Integration:**
+**CI/CD:** the workflows read their tokens from GitHub Actions secrets. Only the SBOM workflow uses Infisical, with the
+`INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` secrets.
 
-- GitHub Actions use Infisical's Machine Identity authentication
-- Secrets are injected at runtime, never stored in repositories
-- Environment mapping: `main` → `prod`, `develop` → `staging`, `*` → `dev`
-
-### SBOM & Attestation
-
-Software Bill of Materials (SBOM) is generated on every release:
+### SBOM and Dependency Scanning
 
 ```bash
-# Generate SBOM locally
+# Generate a Software Bill of Materials (SBOM) locally
 uv run cyclonedx-py environment -o sbom.json
 
-# Verify package attestation
-pip-audit --require-hashes
+# Check the installed packages for known vulnerabilities
+uv run pip-audit
 ```
 
-**Automated via CI:**
+pip-audit does not read `[tool.pip-audit]` in `pyproject.toml`, so it also reports the documented exceptions in
+[docs/known-vulnerabilities.md](docs/known-vulnerabilities.md). CI passes each of them as `--ignore-vuln`.
 
-- CycloneDX SBOM generated in JSON and XML formats
-- Attestation attached to GitHub releases
-- Vulnerability scanning with OSV database
+In CI, `.github/workflows/sbom.yml` generates a CycloneDX SBOM and scans it for known vulnerabilities. It runs when
+`pyproject.toml` or `uv.lock` changes and once a week.
 
 ### Setup Instructions
 
@@ -412,9 +415,9 @@ pip-audit --require-hashes
    infisical init
    ```
 
-3. **Configure CI/CD secrets in Infisical:**
+3. **Configure CI/CD secrets in the GitHub repository settings:**
 
-   - `GCP_SA_KEY_BASE64`: Base64-encoded GCP service account key
+   - `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET`: used by the SBOM workflow
    - `CODECOV_TOKEN`: Codecov upload token (if using Codecov)
    - `SONAR_TOKEN`: SonarCloud token (if using SonarCloud)
 
@@ -465,11 +468,8 @@ uv run pre-commit install
 # Install Qlty CLI for unified code quality checks
 curl https://qlty.sh | bash
 
-# Run tests
-uv run pytest -v
-
-# Run with coverage
-uv run pytest --cov=rag_processor --cov-report=html
+# Run tests (also writes a coverage report to htmlcov/)
+uv run pytest
 
 # Run all quality checks (using Qlty)
 qlty check
@@ -512,42 +512,17 @@ This project uses **PyStrict-aligned Ruff rules** for stricter code quality enfo
 
 These rules catch bugs that standard linting misses and enforce production-quality code patterns.
 
-### Claude Code Standards
+### Claude Code Configuration
 
-This project includes standardized Claude Code configuration via git subtree:
-
-**Directory Structure**:
+`CLAUDE.md` holds the project guidelines. `.claude/` holds project commands, skills, agents and context files:
 
 ```text
 .claude/
-├── claude.md          # Project-specific Claude guidelines
-└── standard/          # Standard Claude configuration (git subtree)
-    ├── CLAUDE.md      # Universal development standards
-    ├── commands/      # Custom slash commands
-    ├── skills/        # Reusable skills
-    └── agents/        # Specialized agents
+├── agents/            # Specialized agents
+├── commands/          # Slash commands
+├── context/           # Python and testing conventions
+└── skills/            # Reusable skills
 ```
-
-**Updating Standards**:
-
-```bash
-# Pull latest standards from upstream
-./scripts/update-claude-standards.sh
-
-# Or manually
-git subtree pull --prefix .claude/standard \
-    https://github.com/williaby/.claude.git main --squash
-```
-
-**What's Included**:
-
-- Universal development best practices
-- Response-Aware Development (RAD) system for assumption tagging
-- Agent assignment patterns and workflow
-- Security requirements and pre-commit standards
-- Git workflow and commit conventions
-
-**Project-Specific Overrides**: Edit `.claude/claude.md` for project-specific guidelines. See [`.claude/README.md`](.claude/README.md) for details.
 
 ### Running Tests
 
@@ -555,11 +530,15 @@ git subtree pull --prefix .claude/standard \
 # Run all tests
 uv run pytest -v
 
-# Run specific test file
-uv run pytest tests/unit/test_module.py -v
+# Run a specific test file (--no-cov skips the coverage table)
+uv run pytest tests/unit/test_routing.py -v --no-cov
 
-# Run with coverage report
-uv run pytest --cov=rag_processor --cov-report=term-missing
+# Run only unit or only integration tests
+uv run pytest -m unit
+uv run pytest -m integration
+
+# Run everything with the coverage floor that CI enforces
+uv run pytest --cov-fail-under=80
 
 # Run tests in parallel
 uv run pytest -n auto
@@ -577,7 +556,7 @@ qlty check
 qlty check --filter=diff
 
 # Run specific plugins only
-qlty check --plugin ruff --plugin pyright
+qlty check --filter=ruff --filter=basedpyright
 
 # Auto-format code
 qlty fmt
@@ -586,40 +565,15 @@ qlty fmt
 qlty config show
 ```
 
-**Qlty runs all these tools in a single pass:**
+**Qlty runs these tools in a single pass:**
 
-**Python Quality:**
-
-- Ruff (linting + formatting)
+- Ruff (linting and formatting)
 - BasedPyright (type checking)
 - Bandit (security scanning)
+- Code smells: complexity, nesting, duplication
 
-**Security & Secrets:**
-
-- Gitleaks (secrets detection)
-- TruffleHog (entropy-based secrets detection)
-- OSV Scanner (dependency vulnerabilities)
-- Semgrep (advanced SAST)
-
-**File & Configuration:**
-
-- Markdownlint (markdown linting)
-- Yamllint (YAML linting)
-- Prettier (JSON, YAML, Markdown formatting)
-- Actionlint (GitHub Actions workflows)
-- Shellcheck (shell script linting)
-
-**Container & Infrastructure** (if Docker enabled):
-
-- Hadolint (Dockerfile linting)
-- Trivy (container security scanning)
-- Checkov (infrastructure as code security)
-
-**Code Quality Metrics:**
-
-- Complexity analysis (cyclomatic, cognitive)
-- Code smells detection
-- Maintainability scoring
+Secret detection (TruffleHog), YAML, workflow and docstring checks run as pre-commit hooks instead; see
+[`.pre-commit-config.yaml`](.pre-commit-config.yaml).
 
 ### Individual Tool Commands (if needed)
 
@@ -634,10 +588,13 @@ uv run ruff check --fix src tests
 uv run basedpyright src
 
 # Security scanning
-uv run bandit -r src
+uv run bandit -c pyproject.toml -r src
 
-# Dependency vulnerabilities
-qlty check --plugin osv_scanner
+# Dependency vulnerabilities (also lists the documented exceptions, see above)
+uv run pip-audit
+
+# Unused code (CI also fails on unused functions and classes; see [tool.vulture])
+uv run vulture
 ```
 
 ## Project Structure
@@ -675,24 +632,11 @@ All new functionality must include tests:
 
 - **Unit tests**: Test individual functions/classes
 - **Integration tests**: Test component interactions
-- **Coverage**: Maintain 80%+ coverage
-- **Markers**: Use pytest markers (`@pytest.mark.unit`, `@pytest.mark.integration`)
+- **Coverage**: Maintain 80%+ coverage over the full suite (enforced in CI)
+- **Markers**: `unit` and `integration` are applied by directory, so do not add them by hand
 
-### Test Guidelines
-
-```bash
-# Run all tests
-uv run pytest -v
-
-# Run only unit tests
-uv run pytest -v -m unit
-
-# Run only integration tests
-uv run pytest -v -m integration
-
-# Run with coverage requirements
-uv run pytest --cov=rag_processor --cov-fail-under=80
-```
+See [Running Tests](#running-tests) for the commands and [docs/development/testing.md](docs/development/testing.md) for
+details.
 
 ## Security
 
@@ -736,7 +680,8 @@ This project uses [Semantic Versioning](https://semver.org/):
 - **MINOR** version: Backwards-compatible functionality additions
 - **PATCH** version: Backwards-compatible bug fixes
 
-Current version: **0.1.0**
+The current release is the newest entry on the
+[releases page](https://github.com/ByronWilliamsCPA/rag-processor/releases).
 
 ### Automated Releases with Semantic Release
 
@@ -747,15 +692,14 @@ This project uses [python-semantic-release](https://python-semantic-release.read
 1. **Commit messages determine version bumps:**
    - `fix:` commits trigger a **PATCH** release (1.0.0 → 1.0.1)
    - `feat:` commits trigger a **MINOR** release (1.0.0 → 1.1.0)
-   - `BREAKING CHANGE:` in commit body or `!` after type triggers **MAJOR** release (1.0.0 → 2.0.0)
+   - `BREAKING CHANGE:` in commit body or `!` after type triggers **MAJOR** release (1.0.0 → 2.0.0). While the version is
+     0.x, a breaking change raises the minor number instead.
 
-2. **On merge to main:**
-   - Analyzes commits since last release
-   - Determines appropriate version bump
-   - Updates version in `pyproject.toml`
-   - Generates/updates `CHANGELOG.md`
-   - Creates Git tag and GitHub Release
-   - Publishes to PyPI (if configured)
+2. **After CI succeeds on main**, `.github/workflows/release.yml` reads the commits since the last release and creates
+   the Git tag and GitHub release.
+
+Releases do not write back to the repository: the version in `pyproject.toml` and `CHANGELOG.md` stay as they are.
+Publishing to PyPI is off.
 
 **Commit message examples:**
 
@@ -821,11 +765,10 @@ Files that may need cleanup when features are disabled:
 | `include_api_framework: no` | `src/*/api/`, `src/*/middleware/` |
 | `include_sentry: no` | `src/*/core/sentry.py` |
 | `include_background_jobs: no` | `src/*/jobs/` |
-| `include_caching: no` | `src/*/core/cache.py` |
 | `include_docker: no` | `Dockerfile`, `docker-compose*.yml` |
 | `use_mkdocs: no` | `mkdocs.yml`, `docs/` |
 
-The CI pipeline includes automated checks for orphaned files to prevent this issue.
+CI does not check for orphaned files, so run the script after every template update.
 
 ## License
 
@@ -843,4 +786,4 @@ Thank you to all contributors and the open-source community!
 
 ---
 
-**Made with by [Byron Williams](https://github.com/ByronWilliamsCPA)**
+**Maintained by [Byron Williams](https://github.com/ByronWilliamsCPA)**

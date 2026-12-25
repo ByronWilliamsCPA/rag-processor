@@ -48,28 +48,34 @@ This project uses **org-level reusable workflows** for consistency and maintaina
 ## Workflow Descriptions
 
 ### CI Pipeline (`ci.yml`)
-**Calls**: `ByronWilliamsCPA/.github/.github/workflows/python-ci.yml@main`
+**Calls**: `ByronWilliamsCPA/.github/.github/workflows/python-ci.yml`, pinned to a commit
 
 Comprehensive CI with:
-- Multi-version Python testing (3.12)
+- Testing on Python 3.12
 - UV dependency management
 - Ruff linting and formatting
 - BasedPyright type checking (strict mode)
-- Pytest with 80%+ coverage
 - Codecov integration
 
-**Triggers**: Push/PR to main branches, manual dispatch
+The caller also has jobs of its own:
+
+- **Full Test Suite**: every test, with the 80% coverage floor. The shared workflow skips its test jobs on some pull
+  requests; this job always runs.
+- **Playwright E2E Tests** and **Container Smoke Test**
+- **CI Gate**: fails unless all of the above succeeded
+
+**Triggers**: Push/PR to main branches, merge queue, manual dispatch
 
 ---
 
 ### Security Analysis (`security-analysis.yml`)
-**Calls**: `ByronWilliamsCPA/.github/.github/workflows/python-security-analysis.yml@main`
+**Calls**: `ByronWilliamsCPA/.github/.github/workflows/python-security-analysis.yml`, pinned to a commit
 
-Comprehensive security scanning with:
+Security scanning with:
 - Bandit static security analysis
-- Safety dependency CVE scanning
-- OSV Scanner
-- OWASP dependency check
+
+OSV-Scanner is switched off (`run-osv: false`; the reason is in the workflow file). Dependencies are audited with
+pip-audit in `pr-validation.yml`.
 
 > **Note (2026-09):** CodeQL advanced analysis and the dependency-review
 > action no longer function; GitHub now bills Advanced Security / Code
@@ -84,7 +90,7 @@ Comprehensive security scanning with:
 ---
 
 ### Documentation (`docs.yml`)
-**Calls**: `ByronWilliamsCPA/.github/.github/workflows/python-docs.yml@main`
+**Calls**: `ByronWilliamsCPA/.github/.github/workflows/python-docs.yml`, pinned to a commit
 
 Documentation build and deployment:
 - MkDocs build with Material theme
@@ -94,8 +100,19 @@ Documentation build and deployment:
 **Triggers**: Push/PR affecting docs, manual dispatch
 ---
 
+### PR Validation (`pr-validation.yml`)
+
+Jobs defined in this repository:
+- Dead code check with Vulture; any finding fails
+- Documentation links: a broken link between files fails; broken external links are only reported
+- Lock file check and pip-audit
+
+**Triggers**: PR to main branches, merge queue
+
+---
+
 ### Publish to PyPI (`publish-pypi.yml`)
-**Calls**: `ByronWilliamsCPA/.github/.github/workflows/python-publish-pypi.yml@main`
+**Calls**: `ByronWilliamsCPA/.github/.github/workflows/python-publish-pypi.yml`, pinned to a commit
 
 Package publishing with:
 - OIDC trusted publishing (no API tokens needed)
@@ -108,26 +125,22 @@ Package publishing with:
 ---
 
 ### Release (`release.yml`)
-**Calls**: `ByronWilliamsCPA/.github/.github/workflows/python-release.yml@main`
+**Calls**: `ByronWilliamsCPA/.github/.github/workflows/python-release.yml`, pinned to a commit
 
-Release automation with:
-- SLSA provenance generation
-- Signed artifacts
-- Comprehensive changelog
-- Asset upload
+Reads the commits since the last release and creates the tag and GitHub release. Publishing to PyPI is off
+(`publish-to-pypi: false`). Provenance and signing are separate workflows, `slsa-provenance.yml` and `release-sign.yml`.
 
-**Triggers**: Version tags (v*.*.*), manual dispatch
+**Triggers**: After CI succeeds on main, manual dispatch
 
 ---
 
 ### SBOM & Security Scan (`sbom.yml`)
-**Calls**: `ByronWilliamsCPA/.github/.github/workflows/python-sbom.yml@main`
+**Calls**: `ByronWilliamsCPA/.github/.github/workflows/python-sbom.yml`, pinned to a commit
 
 Software Bill of Materials and vulnerability scanning:
 - CycloneDX SBOM generation
-- Trivy vulnerability scanning
+- Vulnerability scanning of the dependencies
 - License compliance checking
-- SARIF upload to GitHub Security tab
 
 **Triggers**: Push/PR affecting pyproject.toml or uv.lock, weekly schedule, manual dispatch
 
@@ -140,16 +153,14 @@ All projects use the same tested CI/CD pipeline configuration.
 
 ### ✅ **Maintainability**
 - Update workflows once at org level
-- All projects inherit improvements automatically
-- No need to update hundreds of project workflows
+- A project picks up the change when it moves its pin
 
 ### ✅ **Reduced Duplication**
-- Caller workflows are ~50 lines vs ~300+ for embedded workflows
-- 85% reduction in workflow code per project
+- The shared steps are not copied into each repository
 
 ### ✅ **Version Control**
-- Workflows versioned at `@main` (or pin to specific version/SHA)
-- Easy rollback if needed
+- Each call is pinned to a commit SHA
+- Rolling back means moving the pin back
 
 ### ✅ **Security**
 - Centralized security updates
@@ -167,7 +178,7 @@ jobs:
   ci:
     uses: ByronWilliamsCPA/.github/.github/workflows/python-ci.yml@main
     with:
-      python-versions: '["3.10", "3.11", "3.12"]'  # Test multiple versions
+      python-versions: '["3.11", "3.12", "3.13"]'  # Test multiple versions
       coverage-threshold: 85                        # Higher threshold
       basedpyright-strict: true                      # Strict type checking
 ```

@@ -41,7 +41,7 @@ uv run basedpyright src/
 Security linting:
 
 ```bash
-uv run bandit -r src/
+uv run bandit -c pyproject.toml -r src/
 ```
 
 ## Pre-commit Hooks

@@ -10,18 +10,17 @@ tags:
   - quality
 ---
 
-This project follows [OpenSSF (Open Source Security Foundation)](https://openssf.org/) security best practices, achieving high scores on the [Scorecard](https://github.com/ossf/scorecard) and [Best Practices Badge](https://www.bestpractices.dev/).
+This project follows [OpenSSF (Open Source Security Foundation)](https://openssf.org/) security best practices, guided by the [Scorecard](https://github.com/ossf/scorecard) and [Best Practices Badge](https://www.bestpractices.dev/) criteria.
 
 ## Overview
 
-**Estimated Scorecard Score**: 9.0/10 (Excellent)
-**Best Practices Compliance**: 95%+ (Passing)
+The measured score is published by `.github/workflows/scorecard.yml`; see the
+[Scorecard viewer](https://securityscorecards.dev/viewer/?uri=github.com/ByronWilliamsCPA/rag-processor).
 
-This template implements full security controls including:
+The repository has these security controls:
 
 - ✅ Signed releases with Sigstore/Cosign
 - ✅ SLSA Level 3 provenance attestations
-- ✅ Continuous fuzzing with ClusterFuzzLite
 - ✅ Branch protection with scoped permissions
 - ✅ Automated dependency updates
 - ✅ Comprehensive security scanning
@@ -51,15 +50,15 @@ brew install cosign  # macOS
 # or download from https://github.com/sigstore/cosign/releases
 
 # Download release artifacts
-wget https://github.com/ByronWilliamsCPA/rag_processor/releases/download/v1.0.0/package.whl
-wget https://github.com/ByronWilliamsCPA/rag_processor/releases/download/v1.0.0/package.whl.sig
-wget https://github.com/ByronWilliamsCPA/rag_processor/releases/download/v1.0.0/package.whl.pem
+wget https://github.com/ByronWilliamsCPA/rag-processor/releases/download/v1.0.0/package.whl
+wget https://github.com/ByronWilliamsCPA/rag-processor/releases/download/v1.0.0/package.whl.sig
+wget https://github.com/ByronWilliamsCPA/rag-processor/releases/download/v1.0.0/package.whl.pem
 
 # Verify signature
 cosign verify-blob \
   --certificate package.whl.pem \
   --signature package.whl.sig \
-  --certificate-identity-regexp="https://github.com/ByronWilliamsCPA/rag_processor" \
+  --certificate-identity-regexp="https://github.com/ByronWilliamsCPA/rag-processor" \
   --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
   package.whl
 ```
@@ -81,44 +80,28 @@ cosign verify-blob \
 
 ```bash
 # Download provenance file
-wget https://github.com/ByronWilliamsCPA/rag_processor/releases/download/v1.0.0/attestation.intoto.jsonl
+wget https://github.com/ByronWilliamsCPA/rag-processor/releases/download/v1.0.0/attestation.intoto.jsonl
 
 # Verify with slsa-verifier
 slsa-verifier verify-artifact package.whl \
   --provenance-path attestation.intoto.jsonl \
-  --source-uri github.com/ByronWilliamsCPA/rag_processor
+  --source-uri github.com/ByronWilliamsCPA/rag-processor
 ```
 
-### 3. Continuous Fuzzing 🐛
+### 3. Fuzzing 🐛
 
-Automated fuzzing with [ClusterFuzzLite](https://google.github.io/clusterfuzzlite/) discovers security vulnerabilities.
+[Atheris](https://github.com/google/atheris) harnesses for file type detection, PDF classification and token
+validation are in the `fuzz/` directory.
 
-**What it provides:**
-
-- Discovery of crashes and hangs
-- Memory safety violations (via AddressSanitizer)
-- Edge case detection
-- Security vulnerability identification
-
-**Workflow**: not currently wired (the prior `cifuzzy.yml` was removed
-2026-05-24 because of an unrendered cookiecutter literal). Replacement workflow
-tracked in the project backlog. Run harnesses manually until then.
-**Fuzz Harnesses**: `fuzz/` directory
+**Workflow**: none. No fuzzing runs in CI (the earlier `cifuzzy.yml` was removed 2026-05-24 because of an unrendered
+cookiecutter literal), so run the harnesses by hand.
 
 **How to run locally**:
 
 ```bash
-# Install Atheris
-uv pip install atheris
-
-# Run input validation fuzzer (60 seconds)
-python fuzz/fuzz_input_validation.py -max_total_time=60
+# Run the file type detector fuzzer for 60 seconds
+uv run --with atheris python fuzz/fuzz_file_detector.py -max_total_time=60
 ```
-
-**View fuzzing results**:
-
-- GitHub Security tab → Code scanning alerts
-- Workflow artifacts (crash samples)
 
 ### 4. Branch Protection 🛡️
 
@@ -148,7 +131,7 @@ python scripts/setup_github_protection.py
 
 **Manual setup**:
 
-1. Go to: `https://github.com/ByronWilliamsCPA/rag_processor/settings/branches`
+1. Go to: `https://github.com/ByronWilliamsCPA/rag-processor/settings/branches`
 2. Click "Add branch protection rule"
 3. Apply protection pattern: `main`
 4. Enable all recommended protections
@@ -181,14 +164,13 @@ Automated dependency updates and vulnerability scanning.
 **Tools**:
 
 - **Renovate**: Automated dependency updates
-- **Safety**: Python dependency CVE scanning
-- **OSV-Scanner**: Multi-ecosystem vulnerability detection
+- **pip-audit**: Python dependency vulnerability scanning on every pull request
 - **Google Assured OSS**: Vetted, secure packages
 
 **Configuration**:
 
 - `renovate.json` - Update automation
-- `osv-scanner.toml` - Vulnerability exceptions
+- `[tool.pip-audit]` in `pyproject.toml` and `osv-scanner.toml` - Vulnerability exceptions
 - `.env.example` - Assured OSS configuration
 
 ### 7. Security Scanning (SAST) 🔍
@@ -236,26 +218,8 @@ mutmut show
 
 ## OpenSSF Scorecard Compliance
 
-### Current Score: 9.0/10 ⭐
-
-| Check | Score | Status |
-|-------|-------|--------|
-| Security-Policy | 10/10 | ✅ Org-level policy |
-| Code-Review | 10/10 | ✅ PR workflow + CODEOWNERS |
-| Signed-Releases | 10/10 | ✅ Cosign + SLSA |
-| Branch-Protection | 10/10 | ✅ Setup script provided |
-| Token-Permissions | 10/10 | ✅ Scoped permissions |
-| SAST | 10/10 | ✅ Ruff + Bandit + BasedPyright |
-| Fuzzing | 10/10 | ✅ ClusterFuzzLite |
-| Vulnerabilities | 9/10 | ✅ Safety + OSV-Scanner |
-| Dependency-Update | 10/10 | ✅ Renovate |
-| Pinned-Dependencies | 7/10 | ⚠️ UV lock file (acceptable) |
-| Maintained | 10/10 | ✅ Active development |
-| License | 10/10 | ✅ REUSE compliant |
-| CII-Best-Practices | 8/10 | ⚠️ Register for badge |
-| Dangerous-Workflow | 8/10 | ✅ Input validation |
-| Binary-Artifacts | 10/10 | ✅ None in repo |
-| Packaging | 8/10 | ✅ PyPI publishing |
+Scores change with the repository and its settings, so they are not copied here. The current result of each check is in
+the [Scorecard viewer](https://securityscorecards.dev/viewer/?uri=github.com/ByronWilliamsCPA/rag-processor).
 
 ### Remaining Improvements
 
@@ -264,7 +228,10 @@ mutmut show
    - Answer ~60 questions about your project
    - Add badge to README
 
-2. **Enhanced Dependency Pinning** (Optional)
+2. **Fuzzing in CI**
+   - Run the harnesses in `fuzz/` on a schedule
+
+3. **Enhanced Dependency Pinning** (Optional)
    - Current: UV lock file (good enough for most projects)
    - Alternative: Pin all dependencies in pyproject.toml
 
@@ -358,7 +325,7 @@ The template meets 44/46 passing-level criteria:
 ### Monthly Security Tasks
 
 - [ ] Review Renovate dependency updates
-- [ ] Check fuzzing results in Security tab
+- [ ] Run the fuzz harnesses
 - [ ] Review SBOM for new vulnerabilities
 - [ ] Update branch protection rules if needed
 - [ ] Check OpenSSF Scorecard for changes
@@ -384,10 +351,10 @@ The template meets 44/46 passing-level criteria:
 
 ### Tools
 
-- [ClusterFuzzLite](https://google.github.io/clusterfuzzlite/)
+- [Atheris](https://github.com/google/atheris)
 - [Cosign](https://github.com/sigstore/cosign)
 - [Renovate](https://docs.renovatebot.com/)
-- [Safety](https://pyup.io/safety/)
+- [pip-audit](https://github.com/pypa/pip-audit)
 
 ### Guides
 
