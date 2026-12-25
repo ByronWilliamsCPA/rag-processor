@@ -90,7 +90,7 @@ listed. Requests without an `Origin` header, such as from `curl`, are not affect
 | `RAG_PROCESSOR_RESULT_DIR` | Where the worker writes what the downstream services return. Must be writable | `/data/results` |
 | `RAG_PROCESSOR_MAX_FILE_SIZE_MB` | Largest accepted file, 1 to 500 | `100` |
 | `RAG_PROCESSOR_MAX_FILES_PER_UPLOAD` | Most files in one upload, at least 1 | `100` |
-| `RAG_PROCESSOR_MAX_UPLOAD_TOTAL_MB` | Largest combined size of the files in one upload, at least 1 | `500` |
+| `RAG_PROCESSOR_MAX_UPLOAD_TOTAL_MB` | Largest combined size of the files in one upload, at least 1. A request more than 1 MB over it is refused before it is received | `500` |
 | `RAG_PROCESSOR_ALLOWED_MIME_TYPES` | Accepted file types | PDF, images, audio, video, Office, text |
 
 ### PDF classification

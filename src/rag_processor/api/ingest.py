@@ -31,6 +31,11 @@ from rag_processor.api.idempotency import IdempotencyKey, run_once
 from rag_processor.auth.dependencies import get_current_user
 from rag_processor.auth.models import CloudflareUser
 from rag_processor.core.config import settings
+from rag_processor.middleware.upload_limit import (
+    UploadLimitRoute,
+    total_size_problem,
+    upload_too_large,
+)
 from rag_processor.models.batch import Batch, BatchStatus
 from rag_processor.models.job import (
     FileClassification,
@@ -52,7 +57,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-router = APIRouter(prefix="/ingest", tags=["ingest"])
+router = APIRouter(prefix="/ingest", tags=["ingest"], route_class=UploadLimitRoute)
 
 # How much of an upload is held in memory at a time.
 UPLOAD_CHUNK_BYTES = 1024 * 1024
@@ -410,10 +415,8 @@ def _check_upload_limits(files: list[UploadFile]) -> None:
     Raises:
         HTTPException: 413 if a limit is exceeded.
     """
-    # #ASSUME: External Resources: Starlette has written the whole request to its
-    # own temp files and counted the bytes before this code runs, so this keeps an
-    # upload out of the upload directory but not out of the system temp directory.
-    # #VERIFY: cap the request body in front of the application as well.
+    # UploadLimitRoute has refused what is far over the limit before it was read.
+    # This counts the files themselves.
     problem: str | None = None
     if len(files) > settings.max_files_per_upload:
         problem = (
@@ -421,14 +424,9 @@ def _check_upload_limits(files: list[UploadFile]) -> None:
             f"the maximum is {settings.max_files_per_upload}"
         )
     elif sum(file.size or 0 for file in files) > settings.max_upload_total_bytes:
-        problem = (
-            f"Upload exceeds the maximum total size of {settings.max_upload_total_mb}MB"
-        )
+        problem = total_size_problem(settings.max_upload_total_mb)
     if problem:
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail={"message": "Upload is too large", "errors": [problem]},
-        )
+        raise upload_too_large(problem)
 
 
 async def _persist_and_enqueue(
