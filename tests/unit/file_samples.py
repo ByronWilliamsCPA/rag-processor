@@ -134,9 +134,25 @@ def legacy_doc() -> bytes:
     OLE2 allows the directory anywhere, and Word and LibreOffice write it after
     the text stream, so nothing near the start of the file says "Word".
     """
+    return legacy_office("WordDocument")
+
+
+def legacy_office(stream_name: str, application: str | None = None) -> bytes:
+    """Return a legacy (OLE2) Office file with one main stream.
+
+    Args:
+        stream_name: Name of the main stream, which tells the applications apart.
+        application: Creating application to record in a SummaryInformation
+            stream, as Office and LibreOffice do. libmagic needs it to recognise
+            PowerPoint.
+    """
     end_of_chain, free, fat_sector = 0xFFFFFFFE, 0xFFFFFFFF, 0xFFFFFFFD
     stream_start, stream_sectors = 2, 200
     directory_sector = stream_start + stream_sectors
+    # A stream under 4096 bytes would have to go into the mini stream.
+    summary_sectors = 8 if application else 0
+    main_sectors = stream_sectors - summary_sectors
+    summary_start = stream_start + main_sectors
 
     header = struct.pack(
         "<8s16sHHHHH6sIIIIIIIII",
@@ -164,8 +180,12 @@ def legacy_doc() -> bytes:
     fat += list(range(stream_start + 1, directory_sector))
     fat += [end_of_chain, end_of_chain]
     fat += [free] * (256 - len(fat))
+    if application:
+        fat[summary_start - 1] = end_of_chain
 
-    def entry(name: str, kind: int, child: int, start: int, size: int) -> bytes:
+    def entry(
+        name: str, kind: int, child: int, start: int, size: int, right: int = free
+    ) -> bytes:
         encoded = name.encode("utf-16-le")
         return struct.pack(
             "<64sHBBIII16sIQQIQ",
@@ -174,7 +194,7 @@ def legacy_doc() -> bytes:
             kind,
             1,
             free,
-            free,
+            right,
             child,
             b"\0" * 16,
             0,
@@ -185,10 +205,40 @@ def legacy_doc() -> bytes:
         )
 
     directory = entry("Root Entry", 5, 1, end_of_chain, 0)
-    directory += entry("WordDocument", 2, free, stream_start, stream_sectors * 512)
-    directory += b"\0" * 256
+    directory += entry(
+        stream_name,
+        2,
+        free,
+        stream_start,
+        main_sectors * 512,
+        right=2 if application else free,
+    )
+    body = b"\0" * (main_sectors * 512)
+    if application:
+        directory += entry(
+            "\x05SummaryInformation", 2, free, summary_start, summary_sectors * 512
+        )
+        body += _summary_information(application).ljust(summary_sectors * 512, b"\0")
+        directory += b"\0" * 128
+    else:
+        directory += b"\0" * 256
+    return header + struct.pack("<256I", *fat) + body + directory
+
+
+def _summary_information(application: str) -> bytes:
+    """Return a property set stream that names the creating application."""
+    name = application.encode("ascii") + b"\0"
+    value = struct.pack("<II", 0x1E, len(name)) + name.ljust(
+        (len(name) + 3) & ~3, b"\0"
+    )
+    # One property (18, the application name) right after the set's own header.
+    properties = struct.pack("<IIII", 16 + len(value), 1, 18, 16) + value
+    format_id = bytes.fromhex("e0859ff2f94f6810ab9108002b27b3d9")
     return (
-        header + struct.pack("<256I", *fat) + b"\0" * (stream_sectors * 512) + directory
+        struct.pack("<HHI16sI", 0xFFFE, 0, 0x00020006, b"\0" * 16, 1)
+        + format_id
+        + struct.pack("<I", 48)
+        + properties
     )
 
 
