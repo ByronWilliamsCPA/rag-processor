@@ -274,9 +274,15 @@ is the `error_code` in the batch ZIP's `metadata.json`.
 
 - **"The processing service is not available right now."** (`service_unavailable`)
 
-  "What to do: Try again in a few minutes." Click **Retry** later. A damaged recording can
-  also end this way. If one recording keeps failing while other files work, check that it
-  plays, save it again, for example as WAV or MP3, and upload that.
+  "What to do: Try again in a few minutes." Click **Retry** later.
+
+- **"The processing service failed on this file. The file may be damaged, or the service may
+  have a problem."** (`service_error`)
+
+  Shown for a recording when the transcription service answers with an internal error. It does
+  that for audio it cannot read, and also for faults of its own. Check that the recording plays
+  on your computer. If it does not, export it again, for example as WAV or MP3, and upload the
+  new file. If it does, click **Retry** later, and tell your operator if it keeps failing.
 
 - **"The file was read, but processing it failed."** (`processing_failed`)
 

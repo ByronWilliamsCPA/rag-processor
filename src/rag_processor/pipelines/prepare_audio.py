@@ -49,14 +49,7 @@ def run(job: Job, client: ServiceClient, options: Mapping[str, str]) -> AdapterR
     Raises:
         PipelineError: If the recording could not be transcribed.
     """
-    response = client.upload(
-        "/api/v1/process",
-        Path(job.file_path),
-        job.filename,
-        job.file_type,
-        data=options,
-        repeatable=False,
-    )
+    response = _submit(job, client, options)
     remote_id = _remote_job_id(json_object(response))
     logger.info("Transcription queued", remote_job_id=remote_id)
 
@@ -93,6 +86,45 @@ def run(job: Job, client: ServiceClient, options: Mapping[str, str]) -> AdapterR
     body["gateway_warnings"] = [warning.model_dump(exclude_none=True)]
     files["result.json"] = json.dumps(body, indent=2, ensure_ascii=False).encode()
     return AdapterResult(files, (warning,))
+
+
+def _submit(
+    job: Job, client: ServiceClient, options: Mapping[str, str]
+) -> httpx.Response:
+    """Send a recording to Prepare-Audio.
+
+    Args:
+        job (Job): The job to run.
+        client (ServiceClient): Client for the service.
+        options (Mapping[str, str]): Extra form fields.
+
+    Returns:
+        httpx.Response: The answer that accepts the recording.
+
+    Raises:
+        PipelineError: If it was not accepted.
+    """
+    try:
+        return client.upload(
+            "/api/v1/process",
+            Path(job.file_path),
+            job.filename,
+            job.file_type,
+            data=options,
+            repeatable=False,
+        )
+    except PipelineError as exc:
+        # #ASSUME: External Resources: Prepare-Audio answers 500, not a 4xx, for a
+        # recording that FFprobe cannot read (services/audio_converter.py raises
+        # AudioProcessorError; api/routes.py turns it into a 500). It answers 500
+        # for faults of its own too, so the user is told of both. Any other
+        # failure says nothing about the file.
+        # #VERIFY: test_pipelines.py and the end-to-end test.
+        if exc.status != 500:
+            raise
+        raise PipelineError(
+            JobErrorCode.SERVICE_ERROR, exc.detail, status=exc.status
+        ) from exc
 
 
 def _get_accepted_job(client: ServiceClient, path: str) -> httpx.Response:
