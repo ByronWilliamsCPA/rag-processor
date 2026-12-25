@@ -57,8 +57,9 @@ flowchart LR
 5. An RQ worker (`queue/`) sends the file to the service that `config/pipelines.yaml` names for its pipeline
    (`pipelines/`), stores what comes back under `{result_dir}/{trace_id}/`, and only then marks the job completed. A
    failure is recorded on the job with an error code.
-6. Every change is published to Redis and reaches the web page over `WS /ws/batch/{batch_id}`. The page falls back to
-   the status API, lists earlier batches, retries failed jobs and downloads results.
+6. Every change is published to Redis and pushed to the web page over `WS /ws/batch/{batch_id}`. Delivery is
+   best-effort: an event prompts the page to ask the status API again, and the page also polls that API, which
+   recovers a missed event. The page lists earlier batches, retries failed jobs and downloads results.
 
 ## Interfaces
 

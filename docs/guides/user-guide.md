@@ -210,8 +210,7 @@ fields are set by that service and can change. If pages were left out, the file 
 `gateway_warnings` entry.
 
 **Audio and video files** give a ZIP with `result.json` and, when the transcription service
-provides them, the files below. The page does not warn you if some are missing, so check that the
-ones you need are there.
+provides them, the files below. If some are missing, the page says that the result is incomplete.
 
 | File | Contents |
 | --- | --- |

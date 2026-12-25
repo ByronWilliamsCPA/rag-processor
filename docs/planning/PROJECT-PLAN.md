@@ -30,8 +30,7 @@ Before anyone relies on it:
 - **Routing is 88.0% correct** (81.4% for PDFs) on generated files, below the 95% target. No rate for real files is
   known. See [routing accuracy](../guides/routing-accuracy.md).
 - Office, GIF, text, Markdown and CSV files are accepted, and their jobs then fail: no service takes them.
-- **Known faults**: a recording can show as completed with no transcript and no warning (R5), a job can stay queued
-  after a worker is killed (S8), and a text note that quotes `%PDF-` is refused as a damaged PDF (U6).
+- **Known fault**: a job can stay queued after a worker is killed (S8).
 
 ## Scope
 
@@ -55,7 +54,7 @@ handoff to Prepare-Doc and Prepare-Audio, live status, batch history, and downlo
 | --- | --- | --- |
 | M0: Development environment | `docker compose up` starts a working stack from a clean clone | Met |
 | M1: Sign-in | A request without a valid Access token is refused; users stay signed in | Not met (A6) |
-| M2: Upload and routing | Every supported type is accepted and routed; every refusal says why | Met, except U6 |
+| M2: Upload and routing | Every supported type is accepted and routed; every refusal says why | Met |
 | M3: Live status | A user watches each file go from queued to finished without reloading | Met with stand-ins |
 | M4: Processing handoff | A PDF and an audio file come back processed by the real services | Not met |
 | M5: History and results | A user finds a batch, downloads its results and retries failures | Met with stand-ins |
@@ -90,14 +89,14 @@ worthwhile later.
 | U3 | P1 | Say which files were refused, and why | The response and the page list each one with a reason | Done |
 | U4 | P2 | Limit file count and request size | A too large request stops early with 413, using little memory | Done |
 | U5 | P2 | Damaged or locked PDFs, long names | One bad file never loses the good files sent with it | Done |
-| U6 | P1 | Accept ordinary `.md` and `.txt` files | Any such text file can be uploaded | Partly done: see below |
+| U6 | P1 | Accept ordinary `.md` and `.txt` files | Any such text file can be uploaded | Done |
 | U7 | P2 | Do not store a retried upload twice | A repeat with the same key gives one batch | Done |
 | U8 | P2 | Measure routing accuracy | The rate is written down against the 95% target | Done |
 | U9 | P2 | Refuse files over a service's limit | Refused at upload, with the limit named | Partly done: size only |
 | U10 | P2 | Reach the routing target | Over 95% right on labelled real files | Needs owner: files |
 
-- U6: all 96 `.md` and `.txt` files of this repository upload. A `.md`, `.txt` or `.csv` file that quotes `%PDF-` near
-  its start is taken for a PDF and refused as damaged.
+- U6: a text file that mentions `%PDF-` is read as text. One that opens with a pasted PDF header and object, or ends
+  like a PDF, is still taken for a PDF.
 - U9: size is checked at upload. A recording over Prepare-Audio's length limit (4 hours by default) is accepted and
   then fails. A PDF over Prepare-Doc's page limit is accepted and marked incomplete.
 
@@ -108,9 +107,9 @@ worthwhile later.
 | S1 | P1 | Publish job and batch events | A client receives queued, processing and finished events | Done |
 | S2 | P1 | Count batch progress atomically | No finished batch stays marked as processing | Done |
 | S3 | P1 | Status page with live updates and polling | The M3 exit test, as a browser test | Done |
-| S4 | P1 | Report an upload that will not be processed | Its status is not "queued" | Partly done: API says queued |
+| S4 | P1 | Report an upload that will not be processed | Its status is not "queued" | Done |
 | S5 | P2 | Fail jobs whose worker dies | A worker killed mid-job leaves a failed job | Done |
-| S6 | P2 | Expire old records and events | Records expire after 7 days; memory stays flat | Done |
+| S6 | P2 | Expire old records and events | Records expire after 7 days; memory stays flat | Partly done: memory not measured |
 | S7 | P1 | Never report a batch complete with files gone | Lost job records make it partial or failed | Done |
 | S8 | P2 | Close the gap between taking and claiming a job | A worker killed there leaves no job queued | Not started |
 | S9 | P2 | Keep recordings from blocking documents | Two long recordings do not delay a document | Not started |
@@ -127,21 +126,24 @@ the same.
 | H1 | P1 | Send audio and video to Prepare-Audio | The real service transcribes a file | Partly done: stand-in only |
 | H2 | P1 | Send PDFs and images to Prepare-Doc | The real service processes a PDF | Partly done: stand-in only |
 | H3 | P1 | Fail clearly when a service is not set up | `pipeline_not_configured`, and a retry works later | Done |
-| H4 | P1 | Retry only temporary failures | Three attempts for a timeout, one for a rejected file | Done |
+| H4 | P1 | Retry only temporary failures | Three attempts for a repeatable request, one for a rejected file | Done |
 | H5 | P2 | Delete old files (decision 4) | Disk use stays flat over a month of uploads | Partly done: off by default |
 | H6 | P2 | One handover contract (decision 2) | Checked by a test on both sides | Needs owner |
 | H7 | P2 | Office, GIF, text, CSV (decision 3) | A service takes each accepted type, or it is refused | Needs owner |
 | H8 | P1 | Text from documents (decision 1) | A document's result contains its text | Needs owner |
 | H9 | P2 | No automatic second transcription | Resent by itself only if the service did not take it | Done |
-| H10 | P3 | Say when a recording is unreadable | The job blames the file, not the service | Not started |
+| H10 | P3 | Say when a recording is unreadable | The job blames the file, not the service | Partly done: names both |
 
-Prepare-Doc requests are retried after a timeout. A recording is not (H9).
+Prepare-Doc requests are retried after a timeout. A recording submission is not sent again after a read timeout (H9).
+
+H10: Prepare-Audio answers 500 both for audio it cannot read and for its own faults, so the job says that either may
+be the cause. A 4xx answer for unreadable audio would settle it.
 
 Before the first real run (from reading the services' code, not from running them):
 
 - Prepare-Audio needs `ENQUEUE_ENABLED=true` and `JOB_STORE_BACKEND=redis`, or its jobs stay queued.
 - It ignores `X-Correlation-ID`, and answers 500 for audio it cannot read (H10).
-- It reports success even if it could not build the transcript files (R5).
+- It reports success even if it could not build the transcript files. The gateway marks such a result incomplete.
 - Prepare-Doc reads only the first 100 pages of a PDF. The job then shows an incomplete result.
 
 ### M5: History and results
@@ -152,10 +154,9 @@ Before the first real run (from reading the services' code, not from running the
 | R2 | P2 | Download one result, or a batch as a ZIP | The server sends it without holding it in memory | Done |
 | R3 | P2 | Retry a failed job from the page | A retried job runs again and keeps its history | Done |
 | R4 | P2 | Plain message and action for each failure | No raw status codes or stack traces reach the user | Done |
-| R5 | P2 | Flag incomplete results | Page and `metadata.json` say what is missing | Partly done: documents only |
+| R5 | P2 | Flag incomplete results | Page and `metadata.json` say what is missing | Done |
 
 - R2: the page itself holds a download in memory before it saves it.
-- R5: a recording whose transcript files are missing shows **Completed**, holds `result.json` only and has no warning.
 
 ### M6: Production ready
 
@@ -249,7 +250,7 @@ Python test files are in `tests/unit/`.
 | U1 | `test_pdf_probe.py`, `test_ingest_uploads.py`; run: a 300-page upload |
 | U2, U3, U5 | `test_ingest_uploads.py` |
 | U4 | `test_upload_limit.py`; run: an oversized request |
-| U6 | Later run: all 96 `.md` and `.txt` files, and notes quoting `%PDF-`; `test_mime.py` |
+| U6 | Run: all 96 `.md` and `.txt` files; `test_mime.py` |
 | U7, U9 | `test_idempotency.py`, `test_service_size_limits.py` |
 | U8 | `test_routing_accuracy.py` |
 | S1, S2 | `test_job_lifecycle.py`, `test_worker.py`, `tests/e2e` |
@@ -261,7 +262,6 @@ Python test files are in `tests/unit/`.
 | H4, H9 | `test_pipelines.py`, `test_timeouts.py` |
 | R1, R3 | `test_batch_history.py`, `test_retry_history.py`, `tests/e2e` |
 | R2, R5 | `test_batch_archive.py`, `test_incomplete_results.py`, `BatchStatusPanel.test.tsx` |
-| R5 | Later run: the adapter against a service that has no transcript files |
 | R4 | `test_job_lifecycle.py`, `uploadFlow.test.tsx` |
 | O1, O2 | CI: Container Smoke Test, and the four required checks |
 | O3 | CI: Frontend Checks; run: a planted type error fails the type check; `test_workflow_gates.py` |

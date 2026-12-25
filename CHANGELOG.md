@@ -154,6 +154,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reported as a connection problem.
 - **web**: upload requests stay within the server's file count and total size limits, also when they are lowered
   while the page is open, and the page gives the real reason for splitting an upload.
+- **results**: a recording whose transcript files are missing is reported as an incomplete result, on the page, in
+  `metadata.json` and in `result.json`. With no transcript text either, the message says that no speech may have
+  been heard.
+- **ingest**: a `.txt`, `.md` or `.csv` note that mentions `%PDF-` near its start is no longer refused as a damaged
+  PDF.
 
 ### Security
 
@@ -313,6 +318,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **errors**: the image includes the Sentry SDK, and Compose passes the `SENTRY_` settings to the gateway and the
   workers.
 - **web**: the page header says why your sign-in could not be checked, instead of "Auth Error".
+- **api**: with background processing turned off, `POST /api/v1/ingest` reports the status `stored` instead of
+  `queued`.
+- **pipelines**: when the transcription service answers a recording with an internal error, the job says that the
+  file may be damaged or the service may have a problem (new `error_code` `service_error`), instead of that the
+  service is unavailable.
 
 ### Removed
 
