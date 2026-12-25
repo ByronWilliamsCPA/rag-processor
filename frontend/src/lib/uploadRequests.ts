@@ -2,12 +2,8 @@
  * Divide the selected files over upload requests.
  */
 
-import {
-  MAX_FILES_PER_REQUEST,
-  MAX_REQUEST_SIZE_BYTES,
-  type Priority,
-  type SelectedFile,
-} from '@/types/upload'
+import { maxFilesPerRequest, maxRequestSizeMb, MIB, type UploadLimits } from '@/lib/uploadLimits'
+import type { Priority, SelectedFile } from '@/types/upload'
 
 export interface UploadRequest {
   files: SelectedFile[]
@@ -39,8 +35,11 @@ export function totalSize(files: File[]): number {
 export function planRequests(
   files: SelectedFile[],
   priority: Priority,
-  failedRequests: UploadRequest[]
+  failedRequests: UploadRequest[],
+  limits: UploadLimits | null = null
 ): UploadRequest[] {
+  const maxFiles = maxFilesPerRequest(limits)
+  const maxBytes = maxRequestSizeMb(limits) * MIB
   // #CRITICAL: Data integrity: a request that got no answer may have been stored.
   // #VERIFY: never regroup its files, or they are stored a second time.
   const selected = new Set(files.map((file) => file.id))
@@ -54,8 +53,7 @@ export function planRequests(
   for (const file of files.filter((file) => !repeatedIds.has(file.id))) {
     const group = groups.find(
       (group) =>
-        group.length < MAX_FILES_PER_REQUEST &&
-        totalSize(group) + file.size <= MAX_REQUEST_SIZE_BYTES
+        group.length < maxFiles && totalSize(group) + file.size <= maxBytes
     )
     if (group) group.push(file)
     else groups.push([file])

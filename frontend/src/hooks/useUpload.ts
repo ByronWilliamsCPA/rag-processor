@@ -81,6 +81,7 @@ export function useUpload(): UseUploadReturn {
     error,
     failedRequests,
     priority: defaultPriority,
+    limits,
     startUpload,
     setProgress,
     setError,
@@ -96,7 +97,7 @@ export function useUpload(): UseUploadReturn {
       }
 
       const priority = options?.priority ?? defaultPriority
-      const requests = planRequests(files, priority, failedRequests)
+      const requests = planRequests(files, priority, failedRequests, limits)
       const failures: UploadFailure[] = []
       const uploadSize = totalSize(files)
       let handledSize = 0
@@ -152,6 +153,7 @@ export function useUpload(): UseUploadReturn {
       files,
       failedRequests,
       defaultPriority,
+      limits,
       startUpload,
       setProgress,
       setError,

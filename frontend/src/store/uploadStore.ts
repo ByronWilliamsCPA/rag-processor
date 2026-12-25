@@ -3,6 +3,7 @@
  */
 
 import { create } from 'zustand'
+import type { UploadLimits } from '@/lib/uploadLimits'
 import type { UploadRequest } from '@/lib/uploadRequests'
 import type { IngestResponse, Priority, SelectedFile } from '@/types/upload'
 
@@ -17,6 +18,8 @@ interface UploadStore {
   /** Requests of the last upload that failed, to repeat them as they were */
   failedRequests: UploadRequest[]
   priority: Priority
+  /** The server's limits, or null while they are not known */
+  limits: UploadLimits | null
 
   // Actions
   addFiles: (files: File[]) => void
@@ -28,6 +31,7 @@ interface UploadStore {
   addResponse: (response: IngestResponse, sentFiles: SelectedFile[]) => void
   finishUpload: (failedRequests: UploadRequest[], error: string | null) => void
   setPriority: (priority: Priority) => void
+  setLimits: (limits: UploadLimits) => void
   reset: () => void
 }
 
@@ -39,6 +43,7 @@ const initialState = {
   responses: [],
   failedRequests: [],
   priority: 'normal' as const,
+  limits: null,
 }
 
 let nextFileId = 0
@@ -111,6 +116,8 @@ export const useUploadStore = create<UploadStore>((set) => ({
     set({
       priority,
     }),
+
+  setLimits: (limits) => set({ limits }),
 
   reset: () => set(initialState),
 }))
