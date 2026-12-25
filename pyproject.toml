@@ -3,7 +3,9 @@
 # UV uses standard PEP 621 pyproject.toml format with uv.lock for reproducible builds.
 [project]
 name = "rag-processor"
-version = "0.1.0"
+# A placeholder, not a release number. Releases are tagged without a commit; the
+# release build writes the tag's version here before it builds the package.
+version = "0.0.0.dev0"
 description = "Ingest gateway and router for the Foundry RAG pipeline: FastAPI backend with a React upload and status UI"
 authors = [
     {name = "Byron Williams", email = "byron@williamscpa.dev"}
@@ -142,8 +144,6 @@ api = [
     "uvicorn[standard]>=0.23.0",
     "python-multipart>=0.0.18",
     "starlette>=0.49.1",
-    "sqlalchemy[asyncio]>=2.0.0",  # ORM for database operations
-    "alembic>=1.12.0",  # Database migrations
 ]
 
 
@@ -774,7 +774,10 @@ default = true
 # Packages: https://cloud.google.com/assured-open-source-software/docs/supported-packages
 
 # Semantic Release Configuration
-# Automates versioning and changelog generation based on conventional commits
+# The release workflow runs `semantic-release version --no-commit
+# --no-vcs-release`: it decides the next version from the commits since the last
+# tag, writes it into the file below for the build, and pushes the tag. Nothing is
+# committed, and the GitHub release and its notes are made by the workflow.
 # Reference: https://python-semantic-release.readthedocs.io/
 [tool.semantic_release]
 # Version location in this file
@@ -793,46 +796,11 @@ allow_zero_version = true  # Allow 0.x.x versions
 match = "(main|master)"
 prerelease = false
 
-[tool.semantic_release.branches.develop]
-match = "develop"
-prerelease = true
-prerelease_token = "dev"
-
-[tool.semantic_release.branches.release]
-match = "release/*"
-prerelease = true
-prerelease_token = "rc"
-
-# Changelog configuration
 [tool.semantic_release.changelog]
-template_dir = "templates"
-changelog_file = "CHANGELOG.md"
-exclude_commit_patterns = [
-    "^chore\\(release\\):",
-    "^ci:",
-    "^build:",
-]
-
-[tool.semantic_release.changelog.environment]
-block_start_string = "{%"
-block_end_string = "%}"
-variable_start_string = "{{"
-variable_end_string = "}}"
-comment_start_string = "{#"
-comment_end_string = "#}"
-trim_blocks = true
-lstrip_blocks = true
-keep_trailing_newline = true
-
-# Remote configuration
-[tool.semantic_release.remote]
-type = "github"
-token = { env = "GH_TOKEN" }
-
-# Publishing configuration
-[tool.semantic_release.publish]
-dist_glob_patterns = ["dist/*"]
-upload_to_vcs_release = true
+# CHANGELOG.md is written by hand. In "update" mode it is only added to where an
+# insertion flag stands, and the file has none, so it stays as it is. Do not
+# change to "init", which replaces the file.
+mode = "update"
 
 # pip-audit configuration
 # See docs/known-vulnerabilities.md for documented rationale on each ignored CVE.

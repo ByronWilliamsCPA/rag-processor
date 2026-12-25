@@ -32,7 +32,7 @@ on:
       regression_threshold:
         description: 'Maximum allowed regression percentage'
         required: false
-        default: '10'
+        default: '25'
         type: string
 
 # Cancel in-progress runs for same PR/branch
@@ -65,16 +65,16 @@ jobs:
         id: check
         run: |
           if [ -f "scripts/benchmark.py" ]; then
-            echo "has-benchmarks=true" >> $GITHUB_OUTPUT
+            echo "has-benchmarks=true" >> "$GITHUB_OUTPUT"
             echo "Benchmark script found at scripts/benchmark.py"
           else
-            echo "has-benchmarks=false" >> $GITHUB_OUTPUT
+            echo "has-benchmarks=false" >> "$GITHUB_OUTPUT"
             echo "No benchmark script found. Skipping performance regression testing."
             echo ""
             echo "To enable performance testing:"
             echo "  1. Create scripts/benchmark.py"
             echo "  2. Script should output JSON with metrics like:"
-            echo '     {"p95_ms": 45.2, "p99_ms": 78.5, "throughput_rps": 1200}'
+            echo '     {"score_ms": 45.2}'
           fi
 
   # Run performance regression tests using org workflow
@@ -86,9 +86,13 @@ jobs:
     with:
       benchmark-script: 'scripts/benchmark.py'
       python-version: '3.12'
-      primary-metric: 'p95_ms'
-      regression-threshold: ${{ github.event.inputs.regression_threshold && fromJSON(github.event.inputs.regression_threshold) || 10.0 }}
-      improvement-threshold: 5.0
+      # score_ms combines the fastest samples of the two routing paths. A twofold
+      # slowdown of either path raises it by 41%, and main and the pull request
+      # run one after the other on the same runner, where the median of one run
+      # has moved by about 8% from the other. The threshold sits between the two.
+      primary-metric: 'score_ms'
+      regression-threshold: ${{ github.event.inputs.regression_threshold && fromJSON(github.event.inputs.regression_threshold) || 25.0 }}
+      improvement-threshold: 15.0
       warmup-iterations: 5
       benchmark-iterations: 50
       fail-on-regression: ${{ github.event_name == 'pull_request' }}
@@ -112,11 +116,13 @@ jobs:
 
       - name: Report skipped
         run: |
-          echo "## Performance Regression Testing" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "Skipped: No benchmark script found" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "To enable performance regression testing:" >> $GITHUB_STEP_SUMMARY
-          echo "1. Create \`scripts/benchmark.py\`" >> $GITHUB_STEP_SUMMARY
-          echo "2. Script should output JSON metrics to stdout" >> $GITHUB_STEP_SUMMARY
-          echo "3. Example metrics: \`{\"p95_ms\": 45.2, \"throughput_rps\": 1200}\`" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "## Performance Regression Testing"
+            echo ""
+            echo "Skipped: No benchmark script found"
+            echo ""
+            echo "To enable performance regression testing:"
+            echo "1. Create \`scripts/benchmark.py\`"
+            echo "2. Script should output JSON metrics to stdout"
+            echo "3. Example metrics: \`{\"score_ms\": 45.2}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -113,6 +113,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **frontend**: a refused upload shows the reason given by the server for every status, not only for 400.
 - **frontend**: one file that cannot be uploaded no longer discards the other files chosen with it.
 - **frontend**: batch events that arrive twice or out of order are ignored.
+- **version**: the health endpoints no longer report a hard-coded version 0.1.0.
+- **release**: SLSA provenance generation no longer fails after a release, is skipped when nothing was released, and
+  is attached only to the release that holds the attested files.
 
 ### Security
 
@@ -224,6 +227,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **docker**: the development frontend listens on `127.0.0.1` only and has its own image name,
   `rag_processor-frontend-dev`. After running the old development stack, start the production stack once with
   `--build` so that the old image is not reused.
+- **version**: the service, its OpenAPI document and its start-up log report the released version. Container images
+  take it from the `APP_VERSION` build argument (`RAG_PROCESSOR_VERSION` at run time). The version in
+  `pyproject.toml` is now the placeholder `0.0.0.dev0`.
+- **ci**: the performance regression gate compares a steadier routing score, including a 200-page PDF, with a 25%
+  threshold.
+- **release**: publishing to PyPI is manual only and needs the repository variable `PYPI_PUBLISH_ENABLED=true`.
 
 ### Removed
 
@@ -236,6 +245,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `run-dependency-review: true` to the shared org reusable workflow;
   removing those inputs is a coordinated follow-up so the shared workflow's
   `true` defaults do not silently re-enable a job that cannot succeed.
+- **release**: the `release-sign` workflow, which never ran. Release files are already signed with Sigstore by the
+  release job.
+- **deps**: the unused `sqlalchemy` and `alembic` dependencies of the `api` extra.
 
 ### Removed (BREAKING)
 

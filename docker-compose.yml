@@ -11,6 +11,8 @@ services:
       dockerfile: Dockerfile
       args:
         BUILD_ENV: ${ENVIRONMENT:-development}
+        # The release the checkout is at, for example 1.2.3 or v1.2.3.
+        APP_VERSION: ${APP_VERSION:-}
     image: rag_processor:${VERSION:-latest}
     # Development: restart on changes under the mounted ./src
     command: >
@@ -166,6 +168,8 @@ services:
       dockerfile: Dockerfile
       args:
         BUILD_ENV: ${ENVIRONMENT:-development}
+        # The release the checkout is at, for example 1.2.3 or v1.2.3.
+        APP_VERSION: ${APP_VERSION:-}
     image: rag_processor:${VERSION:-latest}
     container_name: rag_processor-worker
     # Processes the high, default and low priority queues. It connects with the

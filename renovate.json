@@ -135,6 +135,13 @@
       "pinDigests": true
     },
     {
+      "description": "The SLSA generator stops with an error when it is called by commit SHA. Keep its vX.Y.Z tag.",
+      "matchPackageNames": [
+        "slsa-framework/slsa-github-generator"
+      ],
+      "pinDigests": false
+    },
+    {
       "description": "Pydantic v2 - maintain major version",
       "matchPackageNames": [
         "pydantic",

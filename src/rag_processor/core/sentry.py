@@ -99,8 +99,8 @@ def init_sentry() -> bool:
             release=release,
             traces_sample_rate=traces_sample_rate,
             profiles_sample_rate=profiles_sample_rate,
-            # Named explicitly: the automatic list would also load SQLAlchemy, which
-            # is installed but not used.
+            # Named explicitly, so that a library that merely happens to be
+            # installed does not switch on an integration nobody chose.
             auto_enabling_integrations=False,
             integrations=[
                 LoggingIntegration(level=logging.INFO, event_level=logging.ERROR),

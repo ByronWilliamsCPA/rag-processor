@@ -3,7 +3,7 @@
   "info": {
     "title": "RAG Processor Gateway",
     "description": "API Gateway for RAG file ingestion pipeline",
-    "version": "0.1.0"
+    "version": "0.0.0.dev0"
   },
   "paths": {
     "/health/live": {
@@ -781,8 +781,7 @@
           "version": {
             "type": "string",
             "title": "Version",
-            "description": "Application version",
-            "default": "0.1.0"
+            "description": "Application version"
           }
         },
         "type": "object",

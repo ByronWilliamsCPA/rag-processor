@@ -41,7 +41,6 @@ FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf6
 # Metadata labels (OCI standard)
 LABEL org.opencontainers.image.title="RAG Processor"
 LABEL org.opencontainers.image.description="Ingest gateway and router for the Foundry RAG pipeline"
-LABEL org.opencontainers.image.version="0.1.0"
 LABEL org.opencontainers.image.authors="Byron Williams <byron@williamscpa.dev>"
 LABEL org.opencontainers.image.url="https://github.com/ByronWilliamsCPA/rag-processor"
 LABEL org.opencontainers.image.source="https://github.com/ByronWilliamsCPA/rag-processor"
@@ -78,6 +77,14 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PATH="/app/.venv/bin:$PATH" \
     PYTHONPATH=/app/src
+
+# Releases are tagged without a commit, so an image built from a checkout has to
+# be told its version: --build-arg APP_VERSION=1.2.3. Left empty, the application
+# reports the placeholder from pyproject.toml. Declared this late so that a new
+# version does not rebuild the layers above.
+ARG APP_VERSION=""
+ENV RAG_PROCESSOR_VERSION="${APP_VERSION}"
+LABEL org.opencontainers.image.version="${APP_VERSION:-unreleased}"
 
 # Switch to non-root user
 USER appuser

@@ -215,8 +215,12 @@ Cloudflare Access on, publishes only the frontend, and stops with an error if a 
 
 ```bash
 export REDIS_PASSWORD=... CLOUDFLARE_TEAM_DOMAIN=... CLOUDFLARE_AUDIENCE_TAG=...
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+export APP_VERSION=$(git describe --tags --match 'v*')
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 ```
+
+Releases are tags only, so the image is told its version through `APP_VERSION`. Without it the service reports
+the placeholder `0.0.0.dev0`.
 
 ### Troubleshooting
 
