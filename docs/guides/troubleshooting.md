@@ -34,11 +34,17 @@ Sections: [signing in](#signing-in-and-the-top-of-the-page),
 
   The page is asking who you are. If it stays, reload the page.
 
-- **"Auth Error"** with a **Reload page** button
+- **A red message with a Reload page button**
 
-  The page could not find out who you are. This also happens when the server is down, when it
-  cannot check sign-ins, or after [too many requests](#connection-and-server-problems). Wait a
-  minute, then click **Reload page**. If it stays, tell your operator.
+  The page could not find out who you are. The message says why:
+
+  - "Cannot reach the server. Check your connection, then reload the page."
+  - "Too many requests. Wait a minute, then reload the page." See
+    [too many requests](#connection-and-server-problems).
+  - "The server is not available. Reload the page in a few minutes." Tell your operator if it
+    continues.
+  - "You do not have access. Ask your operator."
+  - "Could not check your sign-in. Reload the page." If it stays, tell your operator.
 
 - **"Not authenticated"** with a **Sign in** button
 
@@ -51,8 +57,8 @@ Sections: [signing in](#signing-in-and-the-top-of-the-page),
 
 - **"You are signed out. Reload the page to sign in again."**
 
-  Shown in **Recent batches**, on a batch page or in the status panel. Your sign-in ran out.
-  Reload the page. A download or a **Retry** clicked at that moment says only that it failed.
+  Shown in **Recent batches**, on a batch page or in the status panel, also after you click a
+  download or **Retry** button there. Your sign-in ran out. Reload the page.
 
 ## When you choose files
 
@@ -98,9 +104,10 @@ the repeat and does not store the files twice.
   again."**
 
   The server limits how many requests can come from one network address in a short time.
-  Over the limit, an upload shows that message, but other parts of the page only say that
-  something failed: **Auth Error**, "Could not load your batches", "Could not get the latest
-  status" or "The download failed". Wait a minute, then reload the page or click **Retry**.
+  Over the limit, an upload, a download and **Retry** show that message, and the top of the
+  page shows "Too many requests. Wait a minute, then reload the page." Other parts only say
+  that something failed: "Could not load your batches" or "Could not get the latest status".
+  Wait a minute, then reload the page or click the button again.
 
 - **"The service is not reachable right now. Try again in a few minutes."** or
   **"The backend is not available"**
@@ -111,15 +118,16 @@ the repeat and does not store the files twice.
 
   Try again later. If it continues, tell your operator the time.
 
-- **"Could not check the Idempotency-Key. Please retry."**
+- **"The service is not available right now, so the upload was not started. Try again in a
+  few minutes."**
 
-  The server cannot reach its database. Nothing was uploaded. **Backend API Status** can still
-  show **API Connected**. Try again in a few minutes. Tell your operator if it continues.
+  The server cannot reach its database. **Backend API Status** shows
+  **Uploads Unavailable**. Wait, then click **Retry**. Tell your operator if it continues.
 
-- **"Upload accepted but could not be queued for processing. Please retry."**
+- **"Your upload could not be queued for processing, so the files were not kept. Upload them
+  again in a few minutes."**
 
-  Despite the word "accepted", the server did not keep the files and will not process them.
-  Click **Retry**. Tell your operator if it continues.
+  The files stay selected. Click **Retry** later. Tell your operator if it continues.
 
 - **"Authentication service unavailable"**
 
@@ -136,8 +144,9 @@ the repeat and does not store the files twice.
 - **"Upload is too large: Upload has N files; the maximum is M"** or
   **"Upload is too large: Upload exceeds the maximum total size of NMB"**
 
-  Your operator has set a lower limit than usual, and the page lets you choose more than it
-  allows. Remove some files, then upload again.
+  The page keeps to your operator's limits, so this usually means that they changed after you
+  opened the page, or that the page could not get them. Check **Recent batches** for parts
+  that already arrived, then reload the page, choose the other files and upload them.
 
 - **"The upload is too large"** or **"File(s) too large"**
 
@@ -209,9 +218,12 @@ instead. A refused file is not stored and does not appear in the batch.
   [Why a file was refused](#why-a-file-was-refused).
 
 - **"The files were sent in N parts because of their size. Each part is a batch of its own."**
+  The message can also say "because of their number" or "because of their number and size", or
+  give no reason.
 
-  Nothing is wrong. You get one batch for each part. The same message appears if you chose more
-  than 100 files.
+  Nothing is wrong. You get one batch for each part. One request takes at most 100 files and
+  90 MB, or less if your operator set lower limits. No reason is given when the parts come from
+  sending a failed upload again together with files you added.
 
 - **"The files were stored, but background processing is turned off on this server. They will not
   be processed now."**
@@ -290,9 +302,9 @@ is the `error_code` in the batch ZIP's `metadata.json`.
 
 - **"Something went wrong while processing this file."** (`internal_error`)
 
-  "What to do: Try again. If it keeps failing, contact support and give them the job ID."
-  The web page does not show a job ID. Send the
-  [Batch ID and file name](#what-to-send-your-operator) instead.
+  "What to do: Try again. If it keeps failing, contact support and give them the Batch ID and
+  the file name." Both are on the batch page. See
+  [What to send your operator](#what-to-send-your-operator).
 
 - **"This file could not be processed."**
 
@@ -345,11 +357,13 @@ The status panel is below the upload box after an upload. Each batch also has a 
   The page cannot get an answer from the server. What you see may be out of date. Check your
   connection, or wait and click **Try again**.
 
-- **A file has disappeared from a batch**, for example "2 of 2 finished" with one file listed
+- **"Some files are no longer stored here, so they are not listed. Upload them again if you
+  still need their results."**
 
-  Records expire one by one. This can happen if you retry one file several days after the
-  upload. The missing file is also left out of the batch ZIP, and its result can no longer be
-  downloaded from the web page. Upload it again, or ask your operator.
+  The server has lost its records of some files in this batch. The batch then shows
+  **Partly failed** or **Failed** and counts those files as failed. They are not in the batch
+  ZIP, and their results cannot be downloaded from the web page. Upload them again, or ask
+  your operator.
 
 ## Retry and download
 
@@ -367,8 +381,28 @@ The status panel is below the upload box after an upload. Each batch also has a 
 
 - **"The retry failed. Check your connection and try again."**
 
-  Check your connection, reload the page and click **Retry** again. You also see this if your
-  sign-in ran out; reloading the page shows that.
+  The server did not answer. Check your connection and click **Retry** again.
+
+- **"The server could not retry the file. Try again in a few minutes."**
+
+  Click **Retry** later. Tell your operator if it continues.
+
+- **"This file is no longer stored. Reload the page to see what is left."**
+
+  The file or its batch has expired or was removed. Upload the file again.
+
+- **"The server refused the retry. Reload the page and check who is signed in."**
+
+  Check the email address at the top of the page. If it is yours, tell your operator.
+
+- **"The retry failed. Reload the page and try again."**
+
+  Tell your operator if it happens again.
+
+- **"You are signed out. Reload the page to sign in again."** or
+  **"Too many requests. Wait a minute, then try again."**
+
+  Shown under a **Retry** or download button. Do what the message says.
 
 - **There is no Download result or Download all (ZIP) button**
 
@@ -380,8 +414,17 @@ The status panel is below the upload box after an upload. Each batch also has a 
 
 - **"The download failed. Check your connection and try again."**
 
-  Click the button again. If it fails again, reload the page, because your sign-in may have
-  run out. Very large downloads on a slow connection stop after five minutes.
+  The server did not answer in time. Click the button again. Very large downloads on a slow
+  connection stop after five minutes.
+
+- **"The server could not send the file. Try again in a few minutes."**
+
+  Click the button later. Tell your operator if it continues.
+
+- **"The server refused the download. Reload the page and check who is signed in."** or
+  **"The download failed. Reload the page and try again."**
+
+  Reload the page and check the email address at the top. Tell your operator if it continues.
 
 ## Recent batches
 
@@ -408,12 +451,19 @@ The status panel is below the upload box after an upload. Each batch also has a 
 
 ## Backend API Status box
 
-This box is at the bottom of the Upload page. It only tells you whether the web server answers.
-**API Connected** does not mean that uploads and processing work.
+This box is at the bottom of the Upload page. It tells you whether the server answers and can
+take uploads, and checks again every 30 seconds. **API Connected** does not mean that
+processing works.
 
 - **"Checking API connection..."**
 
   Wait a moment.
+
+- **"Uploads Unavailable"** with **"The server cannot take uploads right now. Try again in a
+  few minutes. If it goes on, tell your operator."**
+
+  The server is running but cannot reach its database. Do not upload until the box shows
+  **API Connected** again.
 
 - **"API Offline"** with **"The server could not be reached. Check your connection."**
 

@@ -47,9 +47,10 @@ you cannot get in.
 Once you are in, your email address and a **Logout** button are at the top of the page. Your
 batches belong to that email address, so sign in with the same one to find them again.
 
-The **Backend API Status** box at the bottom of the Upload page shows **API Connected** or
-**API Offline**. "API Connected" means the web server answered. It does not mean that
-processing is working.
+The **Backend API Status** box at the bottom of the Upload page shows **API Connected**,
+**Uploads Unavailable** or **API Offline**. "API Connected" means the server answered and can
+take uploads. It does not mean that processing is working. "Uploads Unavailable" means an
+upload would be refused at the moment, so wait before you send files.
 
 ## Choose files
 
@@ -90,11 +91,13 @@ These are the limits with the standard settings. Here 1 MB is 1,048,576 bytes.
 - The page limits belong to the processing service. Your operator can change them.
 - You can choose more than 100 files, or more than 90 MB in total. The page sends them in
   several requests, and each request becomes a batch of its own.
+- Your operator can set lower limits for one request. The page then follows them.
 
 ### Files that are refused
 
 The page refuses some files as soon as you choose them: an unsupported ending, more than
-90 MB, or a PDF or image over 50 MB. The reason appears in a red box.
+90 MB, or a PDF or image over 50 MB. The sizes are lower if your operator set lower limits.
+The reason appears in a red box.
 
 The server checks the rest when you upload. It refuses, for example, empty files, PDFs that
 need a password and damaged PDFs. Accepted files are still uploaded, and the others are listed
@@ -129,8 +132,9 @@ does not appear under **Recent batches**. Contact your operator.
 
 After an upload, a status panel appears below the upload box. Its heading is **Batch** and the
 first eight characters of the Batch ID. Each batch also has a page of its own, headed
-**Batch status**. While files are waiting or being processed, both update by themselves and
-say "Updating live." or "Checking for updates every 5 seconds."
+**Batch status**. Both show the Batch ID in full. While files are waiting or being
+processed, both update by themselves and say "Updating live." or "Checking for updates every
+5 seconds."
 
 ### File status
 
@@ -231,9 +235,8 @@ stored copy again, so you do not have to upload it again. Earlier errors are kep
 If there is no **Retry** button, trying again with the same file cannot work. Follow the
 "What to do" text: for example convert the file, split it, or upload it again.
 
-If you retry a file several days after the upload, download the results of the other files in
-that batch first. Their records can expire before the batch does, and they then drop off the
-batch page and out of the ZIP.
+A retry changes the batch, so the time the whole batch is kept starts again, for all of its
+files.
 
 ## How long files are kept
 
