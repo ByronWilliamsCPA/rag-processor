@@ -171,13 +171,16 @@ class LocalAccess:
         key |= {"kid": _KEY_ID, "alg": "RS256", "use": "sig"}
         return json.dumps({"keys": [key]}).encode()
 
-    def token(self, email: str, *, forged: bool = False) -> str:
+    def token(
+        self, email: str, *, forged: bool = False, lifetime_seconds: int = 600
+    ) -> str:
         """Sign an application token as Cloudflare Access does.
 
         Args:
             email (str): The user.
             forged (bool): Sign with a key the gateway does not know, under the
                 real key ID.
+            lifetime_seconds (int): How long the token stays valid.
 
         Returns:
             str: The token for `Cf-Access-Jwt-Assertion`.
@@ -191,18 +194,19 @@ class LocalAccess:
             "type": "app",
             "iat": now,
             "nbf": now,
-            "exp": now + 600,
+            "exp": now + lifetime_seconds,
         }
         key = _new_key() if forged else self._key
         return jwt.encode(claims, key, algorithm="RS256", headers={"kid": _KEY_ID})
 
 
 @contextmanager
-def serve_access(directory: Path) -> Generator[LocalAccess, None, None]:
-    """Run the local Access on a free loopback port while the block runs.
+def serve_access(directory: Path, port: int = 0) -> Generator[LocalAccess, None, None]:
+    """Run the local Access on a loopback port while the block runs.
 
     Args:
         directory (Path): Where to write the certificates.
+        port (int): Port to listen on, or 0 for any free one.
 
     Yields:
         LocalAccess: With `proxy_url` set.
@@ -238,7 +242,7 @@ def serve_access(directory: Path) -> Generator[LocalAccess, None, None]:
                     + body
                 )
 
-    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Proxy) as server:
+    with socketserver.ThreadingTCPServer(("127.0.0.1", port), Proxy) as server:
         server.daemon_threads = True
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

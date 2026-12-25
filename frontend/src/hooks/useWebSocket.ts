@@ -68,6 +68,12 @@ export interface UseWebSocketOptions {
   reconnectBaseDelay?: number
   /** Maximum reconnect delay in ms (default: 30000) */
   maxReconnectDelay?: number
+  /**
+   * Decides when each socket is opened, the first and every reconnection, so
+   * that the caller can pace them (default: at once). Call `open` then. Returns
+   * a function that gives the attempt up.
+   */
+  schedule?: (open: () => void) => () => void
   /** Callback when event received */
   onEvent?: (event: BatchEvent) => void
   /** Callback when connection state changes */
@@ -141,6 +147,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
     onEvent,
     onStateChange,
     onError,
+    schedule,
   } = options
 
   // State
@@ -167,6 +174,8 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
   // The socket in use. Handlers of any other socket are ignored, so replacing or
   // clearing this ref is enough to silence a socket that is still closing.
   const wsRef = useRef<WebSocket | null>(null)
+  // Gives up a connection that is still waiting to be opened
+  const giveUpRef = useRef<(() => void) | null>(null)
   const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const lastEventIdRef = useRef<string | null>(null)
@@ -185,6 +194,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
     onEvent,
     onStateChange,
     onError,
+    schedule,
   })
   useEffect(() => {
     optionsRef.current = {
@@ -195,6 +205,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
       onEvent,
       onStateChange,
       onError,
+      schedule,
     }
   })
 
@@ -238,6 +249,8 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
   const teardown = useCallback(
     (reason: string) => {
       stopPingInterval()
+      giveUpRef.current?.()
+      giveUpRef.current = null
 
       if (reconnectTimeoutRef.current) {
         clearTimeout(reconnectTimeoutRef.current)
@@ -283,12 +296,8 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
     )
   }, [updateAttempt, updateConnectionState])
 
-  // Connect to WebSocket
-  const connect = useCallback(() => {
-    teardown('Replaced by a new connection')
-    setError(null)
-    updateConnectionState('connecting')
-
+  // Open a socket and follow it
+  const open = useCallback(() => {
     let ws: WebSocket
     try {
       ws = new WebSocket(buildWsUrl())
@@ -401,6 +410,17 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
     updateAttempt,
     updateConnectionState,
   ])
+
+  // Connect to WebSocket
+  const connect = useCallback(() => {
+    teardown('Replaced by a new connection')
+    setError(null)
+    updateConnectionState('connecting')
+
+    const { schedule } = optionsRef.current
+    if (schedule) giveUpRef.current = schedule(open)
+    else open()
+  }, [open, teardown, updateConnectionState])
 
   // Disconnect from WebSocket
   const disconnect = useCallback(() => {

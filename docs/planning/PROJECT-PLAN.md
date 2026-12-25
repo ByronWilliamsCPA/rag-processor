@@ -168,7 +168,7 @@ Before the first real run (from reading the services' code, not from running the
 | O6 | P2 | Base-image findings (decision 6) | The image scan is green for reviewed reasons | Needs owner |
 | O7 | P2 | Released version and provenance | Same version; provenance green on release | Done |
 | O8 | P2 | `/metrics` and a dashboard | A dashboard shows queue depth and failure rate | Done |
-| O9 | P2 | Load test: 100 users, 1,000 files | [Targets](./tech-spec.md) met or noted | In progress: results pending |
+| O9 | P2 | Load test: 100 users, 1,000 files | [Targets](./tech-spec.md) met or noted | In progress: full run pending |
 | O10 | P2 | User and troubleshooting guides | A new user gets a result in 15 minutes | Partly done: no user trial |
 | O11 | P2 | Whole-flow test in CI | Real Redis and worker, stand-in services | Done |
 | O12 | P3 | Send errors to Sentry | A planted error appears once, without personal data | Partly done: no real Sentry |
@@ -269,6 +269,7 @@ Python test files are in `tests/unit/`.
 | O7 | CI: SLSA Provenance after the release |
 | O8 | Run: the Grafana dashboard on the stack; `test_monitoring.py` |
 | O16, O17 | `test_monitoring.py`, `tests/e2e/test_worker_roll.py`, `monitoring/alerts.test.yml`; run: a full test disk, killed workers |
+| O9 | `scripts/load_test.py` (not run by CI), its `test_load_test.py`; full run pending |
 | O11 | CI: Pipeline End-to-End Test (`tests/e2e`) |
 | O15 | Run: backup, removal and restore as in the operations guide |
 

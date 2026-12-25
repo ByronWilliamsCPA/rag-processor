@@ -94,16 +94,18 @@ function BatchStatus({ batchId }: { batchId: string }) {
 
       {batch && !isFinished && !error && (
         <p className="batch-status__meta">
-          {isLive ? 'Updating live.' : 'Checking for updates every 5 seconds.'}
+          {isLive ? 'Updating live.' : 'Checking for updates regularly.'}
         </p>
       )}
 
       {error && (
         <div className="batch-status__error" role="alert">
           <p>{error.message}</p>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={refetch}>
-            Try again
-          </button>
+          {!error.isRateLimited && (
+            <button type="button" className="btn btn-secondary btn-sm" onClick={refetch}>
+              Try again
+            </button>
+          )}
         </div>
       )}
 

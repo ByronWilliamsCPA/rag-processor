@@ -28,6 +28,15 @@ Updates the Claude Code standards from the upstream repository.
 
 **Note**: The update uses `git subtree pull --squash` to maintain a clean commit history.
 
+### load_test.py
+
+Load tests the gateway, workers and Redis against the targets in the tech spec, with stand-ins for the services
+downstream. Needs Linux and `redis-server`. See [Load Testing](../docs/guides/load-testing.md).
+
+```bash
+uv run python scripts/load_test.py --report load-test-result.md
+```
+
 ## Adding New Scripts
 
 When adding new scripts to this directory:

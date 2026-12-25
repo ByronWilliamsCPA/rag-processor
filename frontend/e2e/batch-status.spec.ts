@@ -194,7 +194,7 @@ test.describe('Batch status', () => {
     backend.refuseSocketsWith = 4401
     backend.batches = [currentBatch()]
     await page.goto(`/#/batch/${BATCH_ID}`)
-    await expect(page.getByText('Checking for updates every 5 seconds.')).toBeVisible()
+    await expect(page.getByText('Checking for updates regularly.')).toBeVisible()
 
     backend.update('interview.wav', { status: 'completed' })
     await page.clock.runFor(5000)

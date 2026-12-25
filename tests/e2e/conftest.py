@@ -342,7 +342,7 @@ class Stack:
             process.check_running()
 
 
-def _clean_environment() -> dict[str, str]:
+def clean_environment() -> dict[str, str]:
     """Copy the environment without anything that would configure the system.
 
     Returns:
@@ -389,7 +389,7 @@ def stack(
         Stack: The running system.
     """
     root = tmp_path_factory.mktemp("stack")
-    shared = _clean_environment() | {
+    shared = clean_environment() | {
         "RAG_PROCESSOR_REDIS_HOST": redis_address.host,
         "RAG_PROCESSOR_REDIS_PORT": str(redis_address.port),
         "RAG_PROCESSOR_REDIS_PASSWORD": redis_address.password,

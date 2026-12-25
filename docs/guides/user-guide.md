@@ -134,8 +134,9 @@ does not appear under **Recent batches**. Contact your operator.
 After an upload, a status panel appears below the upload box. Its heading is **Batch** and the
 first eight characters of the Batch ID. Each batch also has a page of its own, headed
 **Batch status**. Both show the Batch ID in full. While files are waiting or being
-processed, both update by themselves and say "Updating live." or "Checking for updates every
-5 seconds."
+processed, both update by themselves and say "Updating live." or "Checking for updates
+regularly." With several batches open, each is updated less often, so that the page stays
+within the server's request limit.
 
 ### File status
 

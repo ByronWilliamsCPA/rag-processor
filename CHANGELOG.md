@@ -168,6 +168,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the job was queued.
 - **jobs**: an earlier, given-up run of a file can no longer overwrite or fail its retry.
 - **jobs**: a running file is no longer marked failed because the clocks of the gateway and worker machines differ.
+- **frontend**: with one batch open, status changes now appear within about 1.5 seconds instead of up to about 3.5
+  seconds.
+- **frontend**: opening many batch panels no longer makes the page exceed the server's request limit. The panels
+  share one request pace, and after a "too many requests" answer the page waits as asked (at most 5 minutes) and
+  resumes by itself.
 
 ### Security
 
@@ -286,6 +291,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Grafana panels.
 - **worker**: `python -m rag_processor.queue.roster [--forget-lost]` lists the workers and forgets those that will
   not return.
+- **tests**: a load test for the performance targets (`scripts/load_test.py`), with a guide for running and reading
+  it. No full-size figures have been recorded yet.
 
 ### Changed
 
@@ -345,6 +352,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workers finish files of one batch at once (1,000 files on a local Redis: queueing from about 3.6 s to 0.4 s).
 - **deploy**: Redis must be 6.0.6 or newer and allow `EVAL` and `TIME`. Keep the clocks of worker machines in step.
 - **monitoring**: the `RagProcessorJobLostWorker` alert also covers `not_started` failures.
+- **frontend**: with several batches open, each status panel is updated less often, and batches with news are asked
+  about first. Panel messages now read "Checking for updates regularly." and "Could not get the latest status.
+  Trying again shortly."
 
 ### Removed
 
