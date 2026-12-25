@@ -33,7 +33,7 @@ class TestHealthEndpoints:
         assert data["status"] == "ok"
         assert "uptime_seconds" in data
         assert "version" in data
-        assert "python_version" in data
+        assert "python_version" not in data
 
     def test_health_root_returns_ok(self, client: TestClient) -> None:
         """Test that /health returns 200 (alias for /health/live)."""

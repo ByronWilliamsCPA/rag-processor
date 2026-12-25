@@ -35,7 +35,7 @@
           "health"
         ],
         "summary": "Readiness probe",
-        "description": "Checks whether the application can serve traffic by exercising all critical dependencies (database, cache, external services). Intended for Kubernetes readiness probes. This endpoint is public and does not require authentication.",
+        "description": "Reports whether Redis is reachable and whether live batch events are being received. Only Redis can fail the probe, and only when `RAG_PROCESSOR_READINESS_REQUIRE_REDIS` is true. Intended for Kubernetes readiness probes. This endpoint is public and does not require authentication.",
         "operationId": "readiness_health_ready_get",
         "responses": {
           "200": {
@@ -756,10 +756,6 @@
             "title": "Version",
             "description": "Application version",
             "default": "0.1.0"
-          },
-          "python_version": {
-            "type": "string",
-            "title": "Python Version"
           }
         },
         "type": "object",
