@@ -120,14 +120,13 @@ def _route_template(scope: Scope) -> str:
 
 
 class HttpMetricsMiddleware:
-    """Time every HTTP request and count it by route template and status."""
+    """Time every HTTP request and count it by route template and status.
+
+    Args:
+        app (ASGIApp): The application to wrap.
+    """
 
     def __init__(self, app: ASGIApp) -> None:
-        """Wrap an application.
-
-        Args:
-            app (ASGIApp): The application.
-        """
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -191,7 +190,6 @@ class QueueCollector(Collector):
     """
 
     def __init__(self) -> None:
-        """Start without a Redis connection."""
         self._client: redis.Redis | None = None
 
     def describe(self) -> list[Metric]:
@@ -235,14 +233,13 @@ class QueueCollector(Collector):
 def _read_redis(client: redis.Redis) -> Iterator[Metric]:
     """Turn what Redis holds into metric families.
 
+    A `RedisError` from the client is left to the caller.
+
     Args:
         client (redis.Redis): Client that decodes responses.
 
     Yields:
         Metric: One metric family.
-
-    Raises:
-        RedisError: If Redis cannot be read.
     """
     queue_keys = [f"{Queue.redis_queue_namespace_prefix}{name}" for name in QUEUES]
     with client.pipeline(transaction=False) as pipe:
