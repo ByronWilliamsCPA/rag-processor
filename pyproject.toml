@@ -725,8 +725,6 @@ ignore_names = [
     # Helpers that nothing in src/ calls (yet).
     "clear_jwks_cache",
     "get_optional_user",
-    "init_sentry",
-    "set_user_context",
 ]
 # FastAPI calls these; nothing in the code refers to them by name.
 ignore_decorators = ["@router.*", "@app.*"]

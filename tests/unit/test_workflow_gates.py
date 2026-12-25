@@ -7,6 +7,7 @@ step that swallows an exit code looks the same as one that passes.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -100,6 +101,34 @@ def test_dead_code_step_with_the_real_vulture(
     script = _script("pr-validation.yml", "dead-code", "Run vulture")
 
     assert (_run_step(script, tmp_path) == 0) is passes
+
+
+def test_dead_code_whitelist_has_no_stale_names(tmp_path: Path) -> None:
+    """A name on the list that is used again would stay hidden if it went dead.
+
+    `init_sentry` was listed once: had the call to it been removed, the job would
+    have said nothing.
+    """
+    config = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text())["tool"]
+    # Framework names, and one import that other modules happen to use as well.
+    general = {"visit_*", "setUp", "tearDown", "setUpClass", "tearDownClass", "__*__"}
+    listed = set(config["vulture"]["ignore_names"]) - general - {"Mapping"}
+    empty = tmp_path / "vulture.toml"
+    empty.write_text("[tool.vulture]\n")
+
+    report = subprocess.run(  # noqa: S603 - fixed command, no user input
+        [
+            *(sys.executable, "-m", "vulture", "src", "--config", str(empty)),
+            *("--min-confidence", "60", "--ignore-decorators", "@router.*,@app.*"),
+        ],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+
+    unused = set(re.findall(r": unused \w+ '(\w+)'", report))
+    assert listed <= unused, f"remove from ignore_names: {sorted(listed - unused)}"
 
 
 @pytest.mark.parametrize(
