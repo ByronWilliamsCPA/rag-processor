@@ -154,6 +154,7 @@ def test_simulated_users_ask_as_often_as_the_web_ui(
         ("BURST", load_test.UI_BURST),
         ("MAX_PER_MINUTE", load_test.UI_MAX_PER_MINUTE),
         ("MAX_PER_SECOND", load_test.UI_MAX_PER_SECOND),
+        ("KEPT_FOR_NEWS", load_test.UI_KEPT_FOR_NEWS),
         ("DEFAULT_RETRY_AFTER_SECONDS", load_test.UI_RETRY_AFTER_SECONDS),
     ],
 )
@@ -409,14 +410,12 @@ def _unpaced(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(load_test, "UI_MAX_PER_MINUTE", 1000)
 
 
-def _turns(
-    pacer: Any, count: int, *, urgent: bool, start: float = 100.0
-) -> list[float]:
+def _turns(pacer: Any, count: int, urgency: Any, start: float = 100.0) -> list[float]:
     """Take turns as early as the pacer allows, and say when."""
     now = start
     taken = []
     for _ in range(count):
-        while (wait := pacer.delay(now, urgent=urgent)) > 1e-6:
+        while (wait := pacer.delay(now, urgency)) > 1e-6:
             now += wait
         pacer.take(now)
         taken.append(now - start)
@@ -424,18 +423,29 @@ def _turns(
 
 
 def test_turns_come_in_a_burst_and_are_then_spread_out() -> None:
-    taken = _turns(load_test.Pacer(), 7, urgent=False)
+    taken = _turns(load_test.Pacer(), 7, load_test.Urgency.ROUTINE)
 
     assert taken == pytest.approx([0, 0, 0, 0, 1.5, 3.0, 4.5])
 
 
 def test_what_a_user_waits_for_is_limited_but_not_spread_out() -> None:
-    taken = _turns(load_test.Pacer(), 50, urgent=True)
+    taken = _turns(load_test.Pacer(), 50, load_test.Urgency.NOW)
 
     assert taken[:12] == pytest.approx([0] * 5 + [1] * 5 + [2] * 2)
     # No more than 45 in a minute, whoever waits.
     assert taken[44] < 60
     assert taken[45] == pytest.approx(60)
+
+
+def test_routine_checks_leave_turns_of_each_minute_for_news() -> None:
+    routine = _turns(load_test.Pacer(), 41, load_test.Urgency.ROUTINE)
+
+    assert routine[39] < 59
+    assert routine[40] == pytest.approx(60)
+
+    pacer = load_test.Pacer()
+    _turns(pacer, 40, load_test.Urgency.ROUTINE)
+    assert pacer.delay(159.0, load_test.Urgency.NEWS) == 0
 
 
 @pytest.mark.parametrize(("headers", "seconds"), [({"Retry-After": "7"}, 7), ({}, 60)])
@@ -448,9 +458,10 @@ def test_a_429_stops_every_turn_for_as_long_as_it_says(
     now = pacer.paused_until
 
     assert now - before == pytest.approx(seconds, abs=0.5)
-    assert pacer.delay(now - 1, urgent=True) == pytest.approx(1)
+    assert pacer.delay(now - 1, load_test.Urgency.NOW) == pytest.approx(1)
     # One at a time afterwards, not a burst.
-    assert _turns(pacer, 3, urgent=False, start=now) == pytest.approx([0, 1.5, 3])
+    routine = _turns(pacer, 3, load_test.Urgency.ROUTINE, start=now)
+    assert routine == pytest.approx([0, 1.5, 3])
 
 
 def test_other_answers_stop_nothing() -> None:
@@ -461,32 +472,41 @@ def test_other_answers_stop_nothing() -> None:
     assert pacer.paused_until == 0
 
 
-def test_turns_go_first_to_what_a_user_waits_for(
+def test_turns_go_in_the_order_of_the_web_ui(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(load_test, "UI_PACE_SECONDS", 0.05)
+    monkeypatch.setattr(load_test, "UI_PACE_SECONDS", 0.02)
     order: list[str] = []
+    routine, news = load_test.Urgency.ROUTINE, load_test.Urgency.NEWS
 
     async def run() -> None:
         pacer = load_test.Pacer()
 
-        async def ask(name: str, *, urgent: bool = False) -> None:
-            await pacer.turn(urgent=urgent)
+        async def wait(name: str, turn: Any) -> None:
+            await pacer.wait(turn)
             order.append(name)
 
         for _ in range(load_test.UI_BURST):
             await pacer.turn()
-        given_up = asyncio.create_task(ask("given up"))
-        paced = asyncio.create_task(ask("paced"))
+        turns = {
+            name: pacer.join(routine)
+            for name in ("given up", "check 1", "check 2", "heard 2nd", "heard 1st")
+        }
+        tasks = {
+            name: asyncio.create_task(wait(name, turn)) for name, turn in turns.items()
+        }
         await asyncio.sleep(0)
-        given_up.cancel()
-        urgent = asyncio.create_task(ask("urgent", urgent=True))
-        await asyncio.wait_for(asyncio.gather(paced, urgent), 5)
-        assert len(pacer.taken_at) == load_test.UI_BURST + 2
+        tasks.pop("given up").cancel()
+        pacer.hurry(turns["heard 1st"], news)
+        pacer.hurry(turns["heard 2nd"], news)
+        urgent = wait("user", pacer.join(load_test.Urgency.NOW))
+        await asyncio.wait_for(asyncio.gather(urgent, *tasks.values()), 5)
+        assert len(pacer.taken_at) == load_test.UI_BURST + 5
 
     asyncio.run(run())
 
-    assert order == ["urgent", "paced"]
+    # News goes in the order it came, and takes turns with the checks.
+    assert order == ["user", "heard 1st", "check 1", "heard 2nd", "check 2"]
 
 
 # --- The simulated page -------------------------------------------------------

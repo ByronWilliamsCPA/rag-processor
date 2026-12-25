@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import enum
 import io
 import json
 import math
@@ -78,6 +79,7 @@ UI_PACE_SECONDS = 1.5
 UI_BURST = 4
 UI_MAX_PER_MINUTE = 45
 UI_MAX_PER_SECOND = 5
+UI_KEPT_FOR_NEWS = 5
 UI_RETRY_AFTER_SECONDS = 60.0
 UI_PING_SECONDS = 25.0
 # axios in frontend/src/hooks/useUpload.ts and lib/batchApi.ts
@@ -1292,38 +1294,66 @@ class Sampler(threading.Thread):
 # --- Simulated users ----------------------------------------------------------
 
 
+class Urgency(enum.IntEnum):
+    """Why a page wants a turn, as in frontend/src/lib/pacing.ts."""
+
+    ROUTINE = 0  # a poll or a new socket, which only checks
+    NEWS = 1  # there has been a change
+    NOW = 2  # a user is waiting for it
+
+
+@dataclass(eq=False)
+class Turn:
+    """One request that waits for its turn.
+
+    Attributes:
+        urgency (Urgency): Why it is wanted.
+        taken (asyncio.Future[None]): Done once the turn has come.
+    """
+
+    urgency: Urgency
+    taken: asyncio.Future[None]
+
+
 class Pacer:
     """The turns of one user's page, as frontend/src/lib/pacing.ts hands them out.
 
     Every status request and every new socket of the page waits for a turn:
     at most UI_MAX_PER_MINUTE in any 60 s and UI_MAX_PER_SECOND in any second,
-    UI_BURST at once and then one every UI_PACE_SECONDS. An urgent one is not
-    spread out, only limited, and goes first. A 429 stops them all.
+    UI_BURST at once and then one every UI_PACE_SECONDS. What a user waits for
+    goes first and is not spread out, only limited. News and routine checks take
+    turns while both wait, and checks leave UI_KEPT_FOR_NEWS turns of each
+    minute unused. A 429 stops them all.
     """
 
     def __init__(self) -> None:
-        self.waiting: list[tuple[bool, asyncio.Future[None]]] = []
+        self.waiting: list[Turn] = []
         self.taken_at: list[float] = []
         self.pace_at = 0.0
         self.paused_until = 0.0
+        self.check_due = False
         self._timer: asyncio.TimerHandle | None = None
 
-    def delay(self, now: float, *, urgent: bool) -> float:
+    def delay(self, now: float, urgency: Urgency) -> float:
         """Return how long a turn has to wait.
 
         Args:
             now (float): The time on a monotonic clock.
-            urgent (bool): Whether a user is waiting for it.
+            urgency (Urgency): Why it is wanted.
 
         Returns:
             float: Seconds, 0 if it can be taken now.
         """
         self.taken_at = [at for at in self.taken_at if now - at < 60]
+        kept = UI_KEPT_FOR_NEWS if urgency is Urgency.ROUTINE else 0
         delays = [self.paused_until - now]
-        for limit, window in ((UI_MAX_PER_MINUTE, 60), (UI_MAX_PER_SECOND, 1)):
+        for limit, window in (
+            (UI_MAX_PER_MINUTE - kept, 60),
+            (UI_MAX_PER_SECOND, 1),
+        ):
             if len(self.taken_at) >= limit:
                 delays.append(self.taken_at[-limit] + window - now)
-        if not urgent:
+        if urgency is not Urgency.NOW:
             delays.append(self.pace_at - (UI_BURST - 1) * UI_PACE_SECONDS - now)
         return max(0.0, *delays)
 
@@ -1364,37 +1394,82 @@ class Pacer:
         if self.waiting:
             self._hand_out()
 
-    async def turn(self, *, urgent: bool = False) -> None:
+    def join(self, urgency: Urgency) -> Turn:
+        """Start waiting for a turn, which may come at once.
+
+        Args:
+            urgency (Urgency): Why it is wanted.
+
+        Returns:
+            Turn: To pass to `wait`.
+        """
+        turn = Turn(urgency, asyncio.get_running_loop().create_future())
+        self.waiting.append(turn)
+        self._hand_out()
+        return turn
+
+    def hurry(self, turn: Turn, urgency: Urgency) -> None:
+        """Move a waiting turn up, to the back of those it joins.
+
+        Args:
+            turn (Turn): From `join`; nothing happens once it has been taken.
+            urgency (Urgency): Why it is wanted now.
+        """
+        if urgency <= turn.urgency or turn not in self.waiting:
+            return
+        self.waiting.remove(turn)
+        turn.urgency = urgency
+        self.waiting.append(turn)
+        self._hand_out()
+
+    async def wait(self, turn: Turn) -> None:
+        """Wait until the turn has come, or give it up when cancelled.
+
+        Args:
+            turn (Turn): From `join`.
+        """
+        try:
+            await turn.taken
+        finally:
+            if turn in self.waiting:
+                self.waiting.remove(turn)
+
+    async def turn(self, urgency: Urgency = Urgency.ROUTINE) -> None:
         """Wait until it is this request's turn.
 
         Args:
-            urgent (bool): Whether a user is waiting for it.
+            urgency (Urgency): Why it is wanted.
         """
-        entry = (urgent, asyncio.get_running_loop().create_future())
-        self.waiting.append(entry)
-        self._hand_out()
-        try:
-            await entry[1]
-        finally:
-            if entry in self.waiting:
-                self.waiting.remove(entry)
+        await self.wait(self.join(urgency))
+
+    def _place(self, turn: Turn) -> int:
+        if turn.urgency is Urgency.NOW:
+            return 0
+        return 1 if (turn.urgency is Urgency.ROUTINE) == self.check_due else 2
 
     def _hand_out(self) -> None:
-        while self.waiting:
-            entry = next((e for e in self.waiting if e[0]), self.waiting[0])
-            now = time.monotonic()
-            delay = self.delay(now, urgent=entry[0])
-            if self._timer is not None:
-                self._timer.cancel()
-            if delay > 0:
-                loop = asyncio.get_running_loop()
-                self._timer = loop.call_later(delay, self._hand_out)
-                return
-            self.waiting.remove(entry)
+        if self._timer is not None:
+            self._timer.cancel()
+        while True:
             # A request that was given up takes no turn.
-            if not entry[1].done():
-                self.take(now)
-                entry[1].set_result(None)
+            self.waiting = [t for t in self.waiting if not t.taken.done()]
+            if not self.waiting:
+                return
+            now = time.monotonic()
+            # The sort is stable: within each place, in the order they came.
+            ordered = sorted(self.waiting, key=self._place)
+            delays = [self.delay(now, t.urgency) for t in ordered]
+            if 0.0 not in delays:
+                loop = asyncio.get_running_loop()
+                self._timer = loop.call_later(min(delays), self._hand_out)
+                return
+            turn = ordered[delays.index(0.0)]
+            self.waiting.remove(turn)
+            self.take(now)
+            if turn.urgency is not Urgency.NOW:
+                others = any(t.urgency is Urgency.ROUTINE for t in self.waiting)
+                self.check_due = turn.urgency is Urgency.NEWS and others
+            turn.taken.set_result(None)
 
 
 class Load:
@@ -1630,20 +1705,36 @@ class Load:
         timer = Interval()
         socket_task: asyncio.Task[None] | None = None
 
-        async def ask(*, urgent: bool = False) -> None:
-            await pacer.turn(urgent=urgent)
+        wanted = Urgency.ROUTINE
+        queued: Turn | None = None
+
+        def ask_again(urgency: Urgency) -> None:
+            nonlocal wanted
+            wanted = max(wanted, urgency)
+            wake.set()
+            if queued is not None:
+                pacer.hurry(queued, urgency)
+
+        async def ask(urgency: Urgency = Urgency.ROUTINE) -> None:
+            nonlocal wanted, queued
+            queued = pacer.join(max(urgency, wanted))
+            try:
+                await pacer.wait(queued)
+            finally:
+                queued = None
             # Sent now, so it serves all that asked while it waited.
             wake.clear()
+            wanted = Urgency.ROUTINE
             await self._status(view, client)
             # A poll that fell due meanwhile is left out, as the panel does.
             timer.tick(time.monotonic())
 
         try:
-            await ask(urgent=True)
+            await ask(Urgency.NOW)
             while not view.finished and not view.stopped:
                 # The page connects only once it has had an answer.
                 if view.live and view.answered and socket_task is None:
-                    listen = self._listen(view, headers, link, wake, pacer)
+                    listen = self._listen(view, headers, link, ask_again, pacer)
                     socket_task = asyncio.create_task(listen)
                 slow = link.connected and not view.failed
                 period = UI_LIVE_POLL_SECONDS if slow else UI_POLL_SECONDS
@@ -1672,7 +1763,7 @@ class Load:
         view: BatchView,
         headers: dict[str, str],
         link: Link,
-        wake: asyncio.Event,
+        ask_again: Callable[[Urgency], None],
         pacer: Pacer,
     ) -> None:
         """Hold the panel's socket until it closes or the panel is done with it."""
@@ -1686,7 +1777,7 @@ class Load:
             nonlocal pending
             await asyncio.sleep(UI_EVENT_DELAY_SECONDS)
             pending = None
-            wake.set()
+            ask_again(Urgency.NEWS)
 
         async def ping(socket_: Any) -> None:
             while True:
@@ -1706,7 +1797,7 @@ class Load:
                         message = json.loads(raw)
                         if message.get("type") == "connected":
                             link.connected, link.connected_at = True, arrived
-                            wake.set()
+                            ask_again(Urgency.ROUTINE)
                         if message.get("type") == "ping":
                             await socket_.send(json.dumps({"type": "pong"}))
                         event = message.get("event_type")
@@ -1738,7 +1829,7 @@ class Load:
         finally:
             # The panel polls every 5 s again if the connection is lost.
             link.connected = False
-            wake.set()
+            ask_again(Urgency.ROUTINE)
 
 
 @dataclass

@@ -82,8 +82,9 @@ Prepare-Audio about it after 2 s.
   is not or after a request failed. It stops when the batch has finished, or on HTTP 401, 403, 404 or 422.
 - **Turns.** All panels of one user share them, as in the web UI (`frontend/src/lib/pacing.ts`). Every status request
   and every new socket waits for one: at most 45 in any 60 s and 5 in any second, up to 4 at once and then one every
-  1.5 s. The first request of a panel does not wait to be spread out, only for the two limits. After a 429 on any
-  request there is no turn for as long as `Retry-After` says.
+  1.5 s. The first request of a panel does not wait to be spread out, only for the two limits. A request caused by an
+  event takes turns with the polls and new sockets that are waiting, rather than queueing behind them, and those leave
+  5 turns of each minute unused. After a 429 on any request there is no turn for as long as `Retry-After` says.
 - **Where the simulation is simpler.** A user follows every batch to its end, as if all their uploads were parts of one;
   the web UI shows only the panels of the latest upload, so it has fewer of them to share its turns. A lost socket is
   not reconnected (it counts as an error). An upload refused with HTTP 429 is sent again after the wait the server asks
