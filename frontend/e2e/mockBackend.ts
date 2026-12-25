@@ -7,6 +7,15 @@ import type { Page, Route, WebSocketRoute } from '@playwright/test'
 
 const USER = { email: 'dev@localhost', user_id: 'dev-bypass', groups: [] }
 
+const UPLOAD_LIMITS = {
+  max_file_size_mb: 100,
+  max_files_per_upload: 100,
+  max_upload_total_mb: 500,
+  type_limits: [
+    { label: 'PDF and image files', extensions: ['.pdf', '.png'], max_file_size_mb: 50 },
+  ],
+}
+
 export interface MockJob {
   job_id: string
   filename: string
@@ -84,6 +93,9 @@ export class MockBackend {
     const backend = new MockBackend()
     await page.route(/\/api\/v1\/user\/me$/, (route) => route.fulfill({ json: USER }))
     await page.route(/\/health\/live$/, (route) => route.fulfill({ json: { status: 'ok' } }))
+    await page.route(/\/api\/v1\/ingest\/limits$/, (route) =>
+      route.fulfill({ json: UPLOAD_LIMITS })
+    )
     await page.route(/\/api\/v1\/ingest$/, async (route) => {
       backend.uploads.push({
         idempotencyKey: await route.request().headerValue('idempotency-key'),
