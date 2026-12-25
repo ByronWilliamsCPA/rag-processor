@@ -145,8 +145,9 @@ the repeat and does not store the files twice.
   **"Upload is too large: Upload exceeds the maximum total size of NMB"**
 
   The page keeps to your operator's limits, so this usually means that they changed after you
-  opened the page, or that the page could not get them. Check **Recent batches** for parts
-  that already arrived, then reload the page, choose the other files and upload them.
+  opened the page, or that the page could not get them. The page now reads them again, so click
+  **Retry**: the files are divided to fit. If it is refused again, check **Recent batches** for
+  parts that already arrived, then reload the page, choose the other files and upload them.
 
 - **"The upload is too large"** or **"File(s) too large"**
 

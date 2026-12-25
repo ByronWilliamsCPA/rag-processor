@@ -10,6 +10,10 @@ export interface UploadRequest {
   priority: Priority
   /** Lets the server recognize a repeated request and not store it twice */
   idempotencyKey: string
+  /** The last attempt was refused as too large */
+  tooLarge?: boolean
+  /** An attempt ended without saying whether the files were stored */
+  mayBeStored?: boolean
 }
 
 /** A request that failed, and why. */
@@ -26,6 +30,15 @@ export interface SplitReason {
 
 /** Longest list of file names in a message. */
 const MAX_NAMES = 3
+
+/**
+ * Whether the files of a failed request may be stored all the same. The server
+ * answers 4xx or 503 before it keeps anything; 409 means that an earlier attempt
+ * is still running.
+ */
+export function mayHaveStored(status: number | undefined): boolean {
+  return status === undefined || status === 409 || (status >= 500 && status !== 503)
+}
 
 export function totalSize(files: File[]): number {
   return files.reduce((total, file) => total + file.size, 0)
@@ -47,7 +60,8 @@ export function splitReason(files: SelectedFile[], limits: UploadLimits | null):
  *
  * A request that failed is sent again as it was, with its key, as long as all of
  * its files are still selected with the same priority. Files added since then go
- * into requests of their own.
+ * into requests of their own. One that was refused as too large, and cannot have
+ * stored anything, is divided again, because the limits may have changed.
  */
 export function planRequests(
   files: SelectedFile[],
@@ -62,7 +76,9 @@ export function planRequests(
   const selected = new Set(files.map((file) => file.id))
   const repeated = failedRequests.filter(
     (request) =>
-      request.priority === priority && request.files.every((file) => selected.has(file.id))
+      !(request.tooLarge && !request.mayBeStored) &&
+      request.priority === priority &&
+      request.files.every((file) => selected.has(file.id))
   )
   const repeatedIds = new Set(repeated.flatMap((request) => request.files.map((file) => file.id)))
 

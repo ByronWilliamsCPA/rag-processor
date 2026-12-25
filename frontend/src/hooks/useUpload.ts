@@ -5,8 +5,10 @@
 import { useCallback } from 'react'
 import { apiUrl } from '@/lib/api'
 import axios, { type AxiosProgressEvent } from 'axios'
+import { loadUploadLimits } from '@/hooks/useUploadLimits'
 import {
   describeFailures,
+  mayHaveStored,
   planRequests,
   splitReason,
   totalSize,
@@ -138,17 +140,26 @@ export function useUpload(): UseUploadReturn {
           addResponse(response.data, request.files)
         } catch (err) {
           const message = describeError(err)
-          if (axios.isAxiosError(err) && err.response?.status === 401) {
+          const status = axios.isAxiosError(err) ? err.response?.status : undefined
+          if (status === 401) {
             // The remaining requests would be refused as well
             failures.push(...requests.slice(index).map((request) => ({ request, message })))
             break
           }
-          failures.push({ request, message })
+          const mayBeStored = request.mayBeStored === true || mayHaveStored(status)
+          failures.push({
+            request: { ...request, tooLarge: status === 413, mayBeStored },
+            message,
+          })
         }
 
         handledSize += requestSize
         showProgress(handledSize)
       }
+
+      // The server's limits may be lower than when the page read them. Read them
+      // before "Retry" is offered, which divides the refused files by them.
+      if (failures.some(({ request }) => request.tooLarge)) await loadUploadLimits()
 
       finishUpload(
         failures.map(({ request }) => request),
