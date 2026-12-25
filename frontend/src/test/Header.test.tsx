@@ -41,7 +41,7 @@ describe('Header', () => {
     expect(screen.getByText('Loading...')).toBeInTheDocument()
   })
 
-  it('shows error indicator when there is an auth error', () => {
+  it('shows what an auth error says', () => {
     ;(useAuthModule.useAuth as Mock).mockReturnValue({
       user: null,
       isLoading: false,
@@ -51,7 +51,7 @@ describe('Header', () => {
     })
 
     render(<Header />)
-    expect(screen.getByText('Auth Error')).toBeInTheDocument()
+    expect(screen.getByText('Auth failed')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Reload page' }))
     expect(reloadPage).toHaveBeenCalledTimes(1)

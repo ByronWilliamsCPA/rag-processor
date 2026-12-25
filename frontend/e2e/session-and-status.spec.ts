@@ -53,8 +53,23 @@ test('is neither signed in nor connected when the server answers with HTML', asy
   await page.goto('/');
 
   await expect(page.locator('.api-status--error')).toContainText('API Offline');
-  await expect(page.getByText('Auth Error')).toBeVisible();
+  await expect(page.getByText('Could not check your sign-in. Reload the page.')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Logout' })).toHaveCount(0);
+});
+
+test('says why the user could not be loaded, also on a narrow screen', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await mockApi(page, '/api/v1/user/me', { detail: 'Rate limit exceeded' }, 429);
+  await page.goto('/');
+
+  await expect(
+    page.getByText('Too many requests. Wait a minute, then reload the page.')
+  ).toBeInViewport({ ratio: 1 });
+  await expect(page.getByRole('button', { name: 'Reload page' })).toBeInViewport({ ratio: 1 });
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth
+  );
+  expect(overflow).toBe(0);
 });
 
 test('signs in again by loading the page', async ({ page }) => {

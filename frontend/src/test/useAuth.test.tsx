@@ -6,6 +6,7 @@ import { useAuth } from '@/hooks/useAuth'
 import { useAuthStore } from '@/store/authStore'
 
 const USER = { email: 'ada@example.com', user_id: 'user-1', groups: ['staff'] }
+const UNREADABLE = 'Could not check your sign-in. Reload the page.'
 
 function httpError(status: number): AxiosError {
   return new AxiosError(`status ${status}`, undefined, undefined, undefined, {
@@ -51,7 +52,7 @@ describe('useAuth', () => {
     await waitFor(() => expect(result.current.isLoading).toBe(false))
     expect(result.current.isAuthenticated).toBe(false)
     expect(result.current.user).toBeNull()
-    expect(result.current.error).toBe('The server did not return a user')
+    expect(result.current.error).toBe(UNREADABLE)
   })
 
   it('drops a signed-in user when a later answer is an HTML page', async () => {
@@ -72,18 +73,44 @@ describe('useAuth', () => {
     expect(result.current.error).toBeNull()
   })
 
-  it('reports other failures as an error', async () => {
-    get.mockRejectedValue(httpError(502))
-    const { result } = renderHook(() => useAuth())
+  it.each([
+    [
+      'there is no answer',
+      new AxiosError('Network Error'),
+      'Cannot reach the server. Check your connection, then reload the page.',
+    ],
+    [
+      'there were too many requests',
+      httpError(429),
+      'Too many requests. Wait a minute, then reload the page.',
+    ],
+    [
+      'the gateway is down',
+      httpError(502),
+      'The server is not available. Reload the page in a few minutes.',
+    ],
+    [
+      'the sign-in service is down',
+      httpError(503),
+      'The server is not available. Reload the page in a few minutes.',
+    ],
+    ['access is refused', httpError(403), 'You do not have access. Ask your operator.'],
+    ['the address is wrong', httpError(404), UNREADABLE],
+    ['something else breaks', new Error('boom'), UNREADABLE],
+  ])('says what to do when %s', async (_name, failure, message) => {
+    get.mockRejectedValue(failure)
+    render(<Header />)
 
-    await waitFor(() => expect(result.current.error).toBe('status 502'))
+    expect(await screen.findByText(message)).toBeInTheDocument()
+    expect(screen.queryByText(/status|Network Error|boom|Auth Error/)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Reload page' })).toBeInTheDocument()
   })
 
   it('leaves no Logout button in the header for an HTML answer', async () => {
     get.mockResolvedValue({ data: '<!doctype html>' })
     render(<Header />)
 
-    expect(await screen.findByText('Auth Error')).toBeInTheDocument()
+    expect(await screen.findByText(UNREADABLE)).toBeInTheDocument()
     expect(screen.queryByText('Logout')).not.toBeInTheDocument()
   })
 })
