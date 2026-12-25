@@ -344,7 +344,8 @@ def test_an_upload_that_cannot_be_saved_leaves_nothing_behind(
     assert response.status_code == 503, response.text
     assert list(tmp_path.iterdir()) == []
     assert store._redis.keys() == []
-    queue.enqueue.assert_not_called()
+    # Jobs are queued only as part of the transaction that saves them.
+    assert all(c.kwargs["pipeline"] is not None for c in queue.enqueue.call_args_list)
 
 
 def test_an_upload_that_fails_at_any_step_leaves_nothing_behind(

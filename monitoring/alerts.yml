@@ -81,12 +81,13 @@ groups:
 
       - alert: RagProcessorJobLostWorker
         expr: >
-          max(increase(rag_processor_jobs_finished_total{error_code="worker_lost"}[15m]))
+          max(increase(
+          rag_processor_jobs_finished_total{error_code=~"worker_lost|not_started"}[15m]))
           > 0
         labels:
           severity: warning
         annotations:
-          summary: A job failed because its worker stopped or was killed.
+          summary: A job was lost because a worker stopped or it dropped out of the queue.
 
       - alert: RagProcessorPipelineNotConfigured
         expr: >

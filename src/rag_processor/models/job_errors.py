@@ -18,6 +18,7 @@ class JobErrorCode(StrEnum):
         INTERNAL_ERROR: Unexpected error inside this service.
         TIMEOUT: The job ran longer than its time limit.
         WORKER_LOST: The worker stopped before it could record a result.
+        NOT_STARTED: The job left the queue without any worker starting it.
         PIPELINE_NOT_CONFIGURED: No usable connection settings for the service: no
             URL, a wrong URL, or a refused API key.
         UNSUPPORTED_FILE_TYPE: No service can process this type of file.
@@ -33,6 +34,7 @@ class JobErrorCode(StrEnum):
     INTERNAL_ERROR = "internal_error"
     TIMEOUT = "timeout"
     WORKER_LOST = "worker_lost"
+    NOT_STARTED = "not_started"
     PIPELINE_NOT_CONFIGURED = "pipeline_not_configured"
     UNSUPPORTED_FILE_TYPE = "unsupported_file_type"
     FILE_MISSING = "file_missing"
@@ -73,6 +75,10 @@ _CATALOG: dict[JobErrorCode, JobErrorInfo] = {
     ),
     JobErrorCode.WORKER_LOST: JobErrorInfo(
         message="Processing was interrupted before it finished.",
+        suggested_action="Try again. Your file is still stored.",
+    ),
+    JobErrorCode.NOT_STARTED: JobErrorInfo(
+        message="Processing never started: the file dropped out of the queue.",
         suggested_action="Try again. Your file is still stored.",
     ),
     JobErrorCode.PIPELINE_NOT_CONFIGURED: JobErrorInfo(

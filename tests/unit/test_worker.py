@@ -305,7 +305,7 @@ def test_killed_job_is_failed_at_once() -> None:
             None,
         )
 
-    fail.assert_called_once_with("job-1")
+    fail.assert_called_once_with("job-1", None)
 
 
 class TestSeveralWorkers:
