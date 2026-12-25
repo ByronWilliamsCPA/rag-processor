@@ -437,7 +437,8 @@ async def verify_cloudflare_token(token: str) -> dict[str, Any]:
         token (str): JWT token string.
 
     Returns:
-        dict[str, Any]: Dictionary with user info (email, user_id).
+        dict[str, Any]: Dictionary with user info (email, user_id) and when the
+        token expires (expires_at, seconds since the epoch, or None).
     """
     # Reuse the exact same JWKS loading, key resolution, and decode logic as
     # the HTTP middleware so HTTP and WebSocket auth accept identical tokens
@@ -450,4 +451,5 @@ async def verify_cloudflare_token(token: str) -> dict[str, Any]:
     return {
         "email": payload.get("email"),
         "user_id": payload.get("sub"),
+        "expires_at": payload.get("exp"),
     }

@@ -320,7 +320,6 @@ class TestWebSocketEndpoint:
         mock_batch_status = AsyncMock(return_value=(mock_batch, []))
 
         mock_cm = MagicMock()
-        mock_cm.connect = AsyncMock()
         mock_cm.send_personal = AsyncMock()
         mock_cm.disconnect = MagicMock()
 
@@ -341,7 +340,7 @@ class TestWebSocketEndpoint:
         # Closes with the same code as "not found" so existence is not leaked.
         mock_websocket.close.assert_called_once_with(code=4404)
         # Never registered for the batch's events.
-        mock_cm.connect.assert_not_called()
+        mock_cm.track.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_websocket_rejects_matching_email_with_different_user_id(
@@ -370,7 +369,6 @@ class TestWebSocketEndpoint:
         mock_batch_status = AsyncMock(return_value=(mock_batch, []))
 
         mock_cm = MagicMock()
-        mock_cm.connect = AsyncMock()
         mock_cm.send_personal = AsyncMock()
         mock_cm.disconnect = MagicMock()
 
@@ -389,7 +387,7 @@ class TestWebSocketEndpoint:
             )
 
         mock_websocket.close.assert_called_once_with(code=4404)
-        mock_cm.connect.assert_not_called()
+        mock_cm.track.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_websocket_accepts_valid_connection(
@@ -405,7 +403,6 @@ class TestWebSocketEndpoint:
         mock_batch.created_by_email = "user@example.com"
 
         mock_cm = MagicMock()
-        mock_cm.connect = AsyncMock()
         mock_cm.send_personal = AsyncMock()
 
         with (
@@ -431,7 +428,7 @@ class TestWebSocketEndpoint:
                 mock_websocket, batch_id, cf_access_token="valid-token"
             )
 
-        mock_cm.connect.assert_awaited_once_with(mock_websocket, batch_id)
+        mock_cm.track.assert_called_once_with(mock_websocket, batch_id)
         greeting = mock_cm.send_personal.await_args_list[0].args[1]
         assert greeting["type"] == "connected"
         assert greeting["batch_id"] == str(batch_id)
@@ -460,7 +457,6 @@ class TestWebSocketEndpoint:
         mock_batch_status = AsyncMock(return_value=(mock_batch, []))
 
         mock_cm = MagicMock()
-        mock_cm.connect = AsyncMock()
         mock_cm.send_personal = AsyncMock()
         mock_cm.disconnect = MagicMock()
 

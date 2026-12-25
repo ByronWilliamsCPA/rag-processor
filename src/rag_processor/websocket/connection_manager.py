@@ -8,7 +8,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from fastapi import WebSocketDisconnect
-from starlette.websockets import WebSocketState
 
 from rag_processor.utils.logging import get_logger
 
@@ -58,16 +57,22 @@ class ConnectionManager:
         self._held: dict[WebSocket, list[dict[str, Any]]] = {}
 
     async def connect(self, websocket: WebSocket, batch_id: UUID | str) -> None:
-        """Track a WebSocket connection for the batch.
-
-        Accepts the connection first if the caller has not done so.
+        """Accept a WebSocket connection and track it for the batch.
 
         Args:
-            websocket (WebSocket): WebSocket connection to track.
+            websocket (WebSocket): WebSocket connection to accept.
             batch_id (UUID | str): Batch identifier.
         """
-        if websocket.application_state is not WebSocketState.CONNECTED:
-            await websocket.accept()
+        await websocket.accept()
+        self.track(websocket, batch_id)
+
+    def track(self, websocket: WebSocket, batch_id: UUID | str) -> None:
+        """Track a connection that has already been accepted.
+
+        Args:
+            websocket (WebSocket): Accepted WebSocket connection.
+            batch_id (UUID | str): Batch identifier.
+        """
         batch_key = str(batch_id)
         # setdefault + add are synchronous, so they are atomic with respect to
         # other coroutines on the single-threaded event loop.
@@ -82,7 +87,7 @@ class ConnectionManager:
     def hold(self, websocket: WebSocket) -> None:
         """Keep broadcasts to a connection back until ``release`` is called.
 
-        Lets the caller send older events first. Call it before ``connect``.
+        Lets the caller send older events first. Call it before ``track``.
 
         Args:
             websocket (WebSocket): WebSocket connection to hold.

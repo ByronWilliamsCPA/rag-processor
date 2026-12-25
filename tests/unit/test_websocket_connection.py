@@ -152,12 +152,17 @@ class TestIdentity:
         find_batch.assert_not_called()
 
     def test_closed_when_the_token_expires(
-        self, client: TestClient, batch: Batch
+        self, client: TestClient, batch: Batch, verify_token: AsyncMock
     ) -> None:
         """A connection must not outlive the login it was opened with."""
-        token = jwt.encode({"exp": time.time() + 1}, "x" * 32)
+        verify_token.side_effect = None
+        verify_token.return_value = {
+            "email": "user@example.com",
+            "user_id": "user-123",
+            "expires_at": time.time() + 1,
+        }
 
-        with client.websocket_connect(_url(batch), headers={HEADER: token}) as socket:
+        with client.websocket_connect(_url(batch), headers={HEADER: "good"}) as socket:
             assert socket.receive_json()["type"] == "connected"
             with pytest.raises(WebSocketDisconnect) as closed:
                 socket.receive_json()

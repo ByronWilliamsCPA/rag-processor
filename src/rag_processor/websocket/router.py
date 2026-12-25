@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Annotated, cast
+from typing import Annotated, Any, cast
 from urllib.parse import urlsplit
 from uuid import UUID  # noqa: TC003 - Used at runtime by FastAPI
 
@@ -79,35 +79,28 @@ def _origin_is_allowed(origin: str | None, host: str | None) -> bool:
     return page_address == service_address
 
 
-def _seconds_until_expiry(token: str | None) -> float | None:
-    """Return how long a verified token remains valid.
+def _seconds_until_expiry(user: dict[str, Any]) -> float | None:
+    """Return how long the login behind a connection remains valid.
 
     Args:
-        token (str | None): Token that ``verify_ws_token`` has accepted.
+        user (dict[str, Any]): What ``verify_ws_token`` returned.
 
     Returns:
-        float | None: Seconds left, or None if authentication is off or the token
-        has no expiry.
+        float | None: Seconds left, or None if the login does not expire, which
+        is the case when authentication is off.
     """
-    if token is None or not settings.cloudflare_enabled:
-        return None
-    try:
-        # The signature was checked a moment ago. This only reads one more claim.
-        claims = jwt.decode(token, options={"verify_signature": False})
-    except jwt.InvalidTokenError:
-        return None
-    expires_at = claims.get("exp")
+    expires_at = user.get("expires_at")
     return None if expires_at is None else float(expires_at) - time.time()
 
 
-async def verify_ws_token(token: str | None) -> dict[str, str] | None:
+async def verify_ws_token(token: str | None) -> dict[str, Any] | None:
     """Verify WebSocket authentication token.
 
     Args:
         token (str | None): Cloudflare Access JWT sent with the handshake.
 
     Returns:
-        dict[str, str] | None: User info dict if valid, None otherwise.
+        dict[str, Any] | None: User info dict if valid, None otherwise.
     """
     if not settings.cloudflare_enabled:
         # Bypass mode. The returned identity MUST match
@@ -350,7 +343,7 @@ async def websocket_batch_status(
     # are held until the replay is done, because clients skip lower numbers.
     if last_event_id:
         connection_manager.hold(websocket)
-    await connection_manager.connect(websocket, batch_id)
+    connection_manager.track(websocket, batch_id)
 
     logger.info(
         "WebSocket connection established",
@@ -359,7 +352,7 @@ async def websocket_batch_status(
     )
 
     try:
-        async with asyncio.timeout(_seconds_until_expiry(token)):
+        async with asyncio.timeout(_seconds_until_expiry(user)):
             await _stream_events(websocket, batch_id, last_event_id)
 
     except WebSocketDisconnect:

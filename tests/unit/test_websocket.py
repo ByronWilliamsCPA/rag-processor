@@ -56,6 +56,16 @@ class TestConnectionManager:
 
         mock_websocket.accept.assert_called_once()
 
+    def test_track_leaves_accepting_to_the_caller(
+        self, manager: ConnectionManager, mock_websocket: MagicMock
+    ) -> None:
+        """The endpoint accepts first, so that it can close with a reason."""
+        batch_id = uuid4()
+        manager.track(mock_websocket, batch_id)
+
+        mock_websocket.accept.assert_not_called()
+        assert manager.get_connection_count(batch_id) == 1
+
     @pytest.mark.asyncio
     async def test_connect_tracks_connection(
         self, manager: ConnectionManager, mock_websocket: MagicMock

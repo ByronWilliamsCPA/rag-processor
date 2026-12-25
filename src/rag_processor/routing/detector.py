@@ -106,7 +106,7 @@ class FileTypeDetector:
         Returns:
             DetectionResult: DetectionResult with detected type and confidence.
         """
-        return self._describe(self._detect_magic(content, filename), filename)
+        return self._to_result(self._detect_magic(content, filename), filename)
 
     def detect_from_path(
         self,
@@ -125,9 +125,9 @@ class FileTypeDetector:
         """
         path = Path(file_path)
         name = filename or path.name
-        return self._describe(detect_mime_from_path(path, name), name)
+        return self._to_result(detect_mime_from_path(path, name), name)
 
-    def _describe(self, magic_mime: str, filename: str | None) -> DetectionResult:
+    def _to_result(self, magic_mime: str, filename: str | None) -> DetectionResult:
         """Compare a detected MIME type with the file extension.
 
         Args:
