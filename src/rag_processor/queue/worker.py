@@ -34,7 +34,7 @@ from rag_processor.utils.logging import get_logger, setup_logging
 
 if TYPE_CHECKING:
     from resource import struct_rusage
-    from types import TracebackType
+    from types import FrameType, TracebackType
 
     from redis.client import Pipeline
     from rq.job import Job as RQJob
@@ -202,22 +202,33 @@ class PipelineWorker(Worker):
         if self._on_roll:
             roster.drop_predecessors(self.connection, self._member)
 
-    def handle_warm_shutdown_request(self) -> None:
-        """Sign off as soon as the worker is told to stop.
+    def request_stop(self, signum: int, frame: FrameType | None) -> None:
+        """Stop after the current job, and sign off at once.
 
         # #CRITICAL: Timing: a busy worker may be killed before it exits, for
-        # example by Docker after its grace period, and must not count as lost.
-        # #VERIFY: signed off here, in the signal handler, not on the way out;
-        # tests/e2e/test_worker_roll.py stops real workers.
+        # example by Docker after its grace period, and must not count as lost,
+        # so it signs off here, in the signal handler.
+        # #CRITICAL: Concurrency: only after RQ has noted the request. Signing
+        # off retries while Redis is away, and the timer of RQ's job monitor can
+        # raise inside that wait, which would lose the request: the worker would
+        # carry on and take more jobs.
+        # #VERIFY: tests/unit/test_roster.py; tests/e2e/test_worker_roll.py
+        # stops real workers.
+
+        Args:
+            signum (int): The signal.
+            frame (FrameType | None): Where it arrived, unused.
         """
-        super().handle_warm_shutdown_request()
         self._told_to_stop = True
-        if not self._on_roll:
-            return
         try:
-            roster.sign_off(self.connection, self._member.entry)
-        except RedisError:
-            logger.warning("Could not take this worker off the roll")
+            super().request_stop(signum, frame)
+        finally:
+            # An idle worker leaves the call above with StopRequested.
+            if self._on_roll:
+                try:
+                    roster.sign_off(self.connection, self._member.entry)
+                except RedisError:
+                    logger.warning("Could not take this worker off the roll")
 
     def get_heartbeat_ttl(self, job: RQJob) -> int:
         """Give a running job longer before it counts as abandoned.

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
@@ -14,6 +16,8 @@ import pytest
 from fastapi.testclient import TestClient
 from prometheus_client.parser import text_string_to_metric_families
 from redis.exceptions import ConnectionError as RedisConnectionError
+from rq.exceptions import StopRequested
+from rq.timeouts import HorseMonitorTimeoutException
 
 from rag_processor import metrics
 from rag_processor.core.config import settings
@@ -75,6 +79,19 @@ def _start(
     return runner
 
 
+def _tell_to_stop(runner: worker.PipelineWorker) -> None:
+    """Do what SIGTERM does to a worker, without stopping the test run."""
+    signals = (signal.SIGINT, signal.SIGTERM)
+    handlers = [signal.getsignal(number) for number in signals]
+    try:
+        # How an idle worker leaves its loop.
+        with suppress(StopRequested):
+            runner.request_stop(signal.SIGTERM, None)
+    finally:
+        for number, handler in zip(signals, handlers, strict=True):
+            signal.signal(number, handler)
+
+
 def _roll(text: fakeredis.FakeRedis) -> list[str]:
     return text.zrange(roster.ROSTER_KEY, 0, -1)
 
@@ -115,7 +132,7 @@ class TestSigningOnAndOff:
         runner = _start(server, "box", GENERAL)
         runner.set_state(state)
 
-        runner.handle_warm_shutdown_request()
+        _tell_to_stop(runner)
 
         assert _roll(text) == []
         # The heartbeats sent while its job finishes do not sign it on again.
@@ -131,7 +148,7 @@ class TestSigningOnAndOff:
         runner = _start(server, "box", GENERAL)
         with runner.connection.pipeline() as pipe:
             runner.heartbeat(90, pipeline=pipe)
-            runner.handle_warm_shutdown_request()
+            _tell_to_stop(runner)
             pipe.execute()
         assert _roll(text) == ["high,default,low@box:1"]
 
@@ -163,7 +180,25 @@ class TestSigningOnAndOff:
         runner = _start(server, "box", GENERAL)
 
         with patch.object(roster, "sign_off", side_effect=RedisConnectionError):
-            runner.handle_warm_shutdown_request()
+            _tell_to_stop(runner)
+
+    def test_the_stop_is_noted_even_if_signing_off_is_interrupted(
+        self, server: fakeredis.FakeServer
+    ) -> None:
+        """While Redis is away, RQ's job monitor timer goes off inside it."""
+        runner = _start(server, "box", GENERAL)
+        runner.set_state("busy")
+
+        with (
+            patch.object(
+                roster, "sign_off", side_effect=HorseMonitorTimeoutException("late")
+            ),
+            pytest.raises(HorseMonitorTimeoutException),
+        ):
+            _tell_to_stop(runner)
+
+        # What ends the work loop once the job is done.
+        assert runner._stop_requested
 
     def test_a_restarted_container_takes_its_old_place(
         self, server: fakeredis.FakeServer, text: fakeredis.FakeRedis
@@ -241,7 +276,7 @@ class TestTheMetric:
     ) -> None:
         runners = [_start(server, host, GENERAL) for host in "abc"]
         for runner in runners[1:]:
-            runner.handle_warm_shutdown_request()
+            _tell_to_stop(runner)
         for entry in _roll(text):
             _fall_silent(text, entry, 30)
 
