@@ -32,6 +32,9 @@ finishes. High priority jobs still run on `worker-priority`, unless it is itself
 Recordings have no queue of their own, so if several are often processed at once, raise `WORKER_REPLICAS`. An idle or
 waiting worker used 55 to 90 MB of memory; the production override limits each to 512 MB and one CPU.
 
+The gateway, not the workers, fails lost jobs on a timer and deletes expired files, so the number of workers does not
+change either. A cleanup run while two workers held jobs left those jobs' files alone.
+
 `python -m rag_processor.queue.worker --queues high` starts a worker for chosen queues without Compose.
 
 ## Restarts and failures
