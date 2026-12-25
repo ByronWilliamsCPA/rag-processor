@@ -173,6 +173,7 @@ nav:
       - Usage: guides/usage.md
       - Routing Accuracy: guides/routing-accuracy.md
       - Operations: guides/operations.md
+      - Load Testing: guides/load-testing.md
 
   - API Reference:
       - Overview: api-reference.md
