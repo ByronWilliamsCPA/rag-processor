@@ -14,7 +14,6 @@ import asyncio
 import json
 import time
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
@@ -129,12 +128,8 @@ class System:
 @pytest.fixture
 def system(monkeypatch: pytest.MonkeyPatch) -> Iterator[System]:
     system = System()
-    # Only the job functions' clock moves: the records must not expire with it.
-    monkeypatch.setattr(
-        jobs_module,
-        "time",
-        SimpleNamespace(time=lambda: time.time() + system.ahead),
-    )
+    # Only the clock the sweeper reads moves: the records must not expire with it.
+    monkeypatch.setattr(system.store, "server_time", lambda: time.time() + system.ahead)
     with (
         patch.object(jobs_module, "get_redis_store", return_value=system.store),
         patch.object(jobs_module, "get_queue_client", return_value=system.client),

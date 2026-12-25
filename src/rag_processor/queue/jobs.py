@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import shutil
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -439,7 +438,9 @@ def process_job_task(job_id: str) -> dict[str, str]:
     # #VERIFY: claim the job with a compare-and-set, which fails if it is gone, no
     # longer queued or at another run. The deadline is recorded first, so a worker
     # that dies right after claiming is still found by fail_stale_jobs().
-    store.mark_active(job_id, time.time() + _job_timeout(job) + LOST_JOB_GRACE_SECONDS)
+    store.mark_active(
+        job_id, store.server_time() + _job_timeout(job) + LOST_JOB_GRACE_SECONDS
+    )
     claimed = store.update_job_status(
         job_id,
         status=JobStatus.PROCESSING.value,
@@ -521,8 +522,9 @@ def process_job_task(job_id: str) -> dict[str, str]:
         warnings=dump_warnings(list(outcome.warnings)),
         completed_at=datetime.now(tz=UTC).isoformat(),
         expected_status=(JobStatus.PROCESSING,),
+        # This run may have been given up and the job queued again since.
+        expected_trace_id=job.trace_id,
     )
-    store.clear_active(job_id)
     if not completed:
         # Nothing refers to these results, so nothing would ever remove them.
         shutil.rmtree(
@@ -551,6 +553,9 @@ def process_job_task(job_id: str) -> dict[str, str]:
         )
     )
     update_batch_progress(job.batch_id)
+    # After the recount: a process that dies before it leaves the deadline, and
+    # the sweeper then recounts.
+    store.clear_active(job_id, job.trace_id)
     logger.info("Job completed", job_id=job_id, batch_id=str(job.batch_id))
 
     return {"status": "completed", "job_id": job_id}
@@ -614,7 +619,7 @@ def _fail_job(
     # Recount even if the job was already failed: an earlier attempt may have
     # been interrupted between the two writes.
     update_batch_progress(job.batch_id)
-    store.clear_active(job.job_id)
+    store.clear_active(job.job_id, job.trace_id)
     store.forget_waiting(run_id(job.job_id, job.trace_id))
     return failed
 
@@ -680,11 +685,15 @@ def fail_stale_jobs() -> int:
     Returns:
         int: Number of jobs marked failed.
     """
-    overdue = get_redis_store().get_overdue_jobs(time.time())
-    return sum(fail_lost_job(job_id) for job_id in overdue)
+    store = get_redis_store()
+    now = store.server_time()
+    overdue = store.get_overdue_jobs(now)
+    return sum(fail_lost_job(job_id, overdue_at=now) for job_id in overdue)
 
 
-def fail_lost_job(job_id: str, run: str | None = None) -> bool:
+def fail_lost_job(
+    job_id: str, run: str | None = None, *, overdue_at: float | None = None
+) -> bool:
     """Fail a job whose worker is gone.
 
     Does nothing to a job that has finished, so it is safe to call twice.
@@ -694,6 +703,8 @@ def fail_lost_job(job_id: str, run: str | None = None) -> bool:
         run (str | None): Run that was lost, if it is known. A job that has been
             retried since is left alone: RQ notices an abandoned run late, also
             after the user has queued the job again.
+        overdue_at (float | None): Set when the job is failed because its deadline
+            had passed at this time. It is then left alone if that no longer holds.
 
     Returns:
         bool: True if this call marked the job failed.
@@ -710,6 +721,13 @@ def fail_lost_job(job_id: str, run: str | None = None) -> bool:
         store.clear_active(job_id)
         return False
     if run is not None and run != str(job.trace_id):
+        return False
+    # #CRITICAL: Concurrency: the overdue list was read a while ago. Since then
+    # another gateway may have failed the job, and the user may have retried it.
+    # #VERIFY: look at the deadline again, after reading the job. A worker records
+    # the deadline of a new run before it claims it, so either that shows here, or
+    # the compare-and-set on the run read above fails.
+    if overdue_at is not None and not store.is_overdue(job_id, overdue_at):
         return False
     failed = _fail_job(store, job, JobErrorCode.WORKER_LOST)
     if failed:
@@ -742,7 +760,9 @@ def fail_unstarted_jobs() -> int:
     # A first, rough look, so that only a run that seems to be missing (or did the
     # last time) is examined one by one.
     held = {entry.split(":", 1)[0] for entry in store.get_queue_entries(keys)}
-    now = time.time()
+    # One clock for all gateways: one of them notes when a run went missing, and
+    # another may be the one that finds the grace period over.
+    now = store.server_time()
     return sum(
         _fail_if_unstarted(store, keys, run, now)
         for run, missing_since in waiting.items()
@@ -767,7 +787,7 @@ def _fail_if_unstarted(
         store (RedisStore): Redis store.
         keys (HoldingKeys): Where the queues keep their jobs.
         run (str): The run.
-        now (float): Current time in epoch seconds.
+        now (float): Current time, from the Redis server.
 
     Returns:
         bool: True if this call marked the job failed.

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import islice
 from typing import TYPE_CHECKING, Any, TypeVar, cast
-from uuid import UUID  # noqa: TC003 - Used at runtime in function signatures
+from uuid import UUID, uuid4
 
 import redis
 
@@ -129,6 +129,21 @@ if ARGV[2] ~= '' then
     for _, key in ipairs(KEYS) do redis.call('EXPIRE', key, ARGV[2]) end
 end
 return {status, batch[1], completed, failed, total}
+"""
+
+
+# Drops a job's deadline unless the job has moved on to a later run. A script,
+# because Redis out of memory refuses a transaction, but still runs a ZREM.
+#
+# KEYS: the job, the deadlines. ARGV: job ID, the run that stopped.
+_CLEAR_DEADLINE_SCRIPT = """
+if redis.call('EXISTS', KEYS[1]) == 1 then
+    local run = redis.call('HGET', KEYS[1], 'trace_id')
+    -- Jobs written before runs had a trace ID used their own
+    if not run or run == '' then run = ARGV[1] end
+    if run ~= ARGV[2] then return 0 end
+end
+return redis.call('ZREM', KEYS[2], ARGV[1])
 """
 
 
@@ -729,11 +744,24 @@ class RedisStore:
         if not updates:
             return False
         updates["updated_at"] = datetime.now(tz=UTC).isoformat()
+        # Names this write, so that it can be recognised if its reply is lost.
+        write_id = uuid4().hex
+        updates["write_id"] = write_id
 
         def _compare_and_set(pipe: Any) -> bool:
-            current, trace_id = cast(
-                "list[str | None]", pipe.hmget(key, ["status", "trace_id"])
+            current, trace_id, last_write = cast(
+                "list[str | None]",
+                pipe.hmget(key, ["status", "trace_id", "write_id"]),
             )
+            # #CRITICAL: External Resources: a connection lost after Redis ran the
+            # transaction looks like a concurrent change, so this runs again. To
+            # refuse its own write would leave a claimed job that nobody runs, or
+            # delete the results of a job that reads "completed".
+            # #VERIFY: a write that is already there counts as made. See
+            # test_lost_replies.py.
+            if last_write == write_id:
+                pipe.multi()
+                return True
             allowed = current is not None and (
                 expected_status is None or JobStatus(current) in expected_status
             )
@@ -770,23 +798,68 @@ class RedisStore:
 
         Args:
             job_id (UUID | str): Job identifier.
-            deadline (float): Epoch seconds after which the job cannot still run.
+            deadline (float): Epoch seconds, by `server_time`, after which the job
+                cannot still run.
         """
         self._redis.zadd(ACTIVE_JOBS_KEY, {str(job_id): deadline})
 
-    def clear_active(self, job_id: UUID | str) -> None:
+    def clear_active(
+        self, job_id: UUID | str, trace_id: UUID | str | None = None
+    ) -> None:
         """Forget that a job is running.
 
         Args:
             job_id (UUID | str): Job identifier.
+            trace_id (UUID | str | None): The run that stopped. The deadline of a
+                later run is left alone. None to forget it whatever the run.
         """
-        self._redis.zrem(ACTIVE_JOBS_KEY, str(job_id))
+        if trace_id is None:
+            self._redis.zrem(ACTIVE_JOBS_KEY, str(job_id))
+            return
+        self._redis.eval(
+            _CLEAR_DEADLINE_SCRIPT,
+            2,
+            f"{JOB_KEY_PREFIX}{job_id}",
+            ACTIVE_JOBS_KEY,
+            str(job_id),
+            str(trace_id),
+        )
+
+    def server_time(self) -> float:
+        """Read the clock of the Redis server.
+
+        # #CRITICAL: Timing Dependencies: a deadline is written by one machine and
+        # judged on another. With their own clocks, a gateway that is ahead fails
+        # jobs that are running.
+        # #VERIFY: every time that one process stores and another compares comes
+        # from here.
+
+        Returns:
+            float: Epoch seconds.
+        """
+        seconds, microseconds = cast("tuple[int, int]", self._redis.time())
+        return seconds + microseconds / 1_000_000
+
+    def is_overdue(self, job_id: UUID | str, now: float) -> bool:
+        """Tell whether a job is still past its deadline.
+
+        Args:
+            job_id (UUID | str): Job identifier.
+            now (float): Time to compare with, from `server_time`.
+
+        Returns:
+            bool: False also if the job has no deadline any more.
+        """
+        deadline = cast(
+            "float | None", self._redis.zscore(ACTIVE_JOBS_KEY, str(job_id))
+        )
+        return deadline is not None and deadline <= now
 
     def get_overdue_jobs(self, now: float) -> list[str]:
         """List jobs that should have finished by now but never reported back.
 
         Args:
-            now (float): Current time in epoch seconds.
+            now (float): Current time, from `server_time`.
 
         Returns:
             list[str]: Job IDs, most overdue first.
@@ -1064,6 +1137,11 @@ class RedisStore:
         key = f"{JOB_KEY_PREFIX}{job_id}"
 
         def _reset(pipe: Any) -> bool:
+            # The trace ID is new with this call, so a job that has it was reset by
+            # it: only the reply was lost (see `update_job_status`).
+            if pipe.hget(key, "trace_id") == str(trace_id):
+                pipe.multi()
+                return True
             if pipe.hget(key, "status") != JobStatus.FAILED.value:
                 pipe.multi()
                 return False

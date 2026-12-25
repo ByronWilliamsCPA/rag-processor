@@ -389,7 +389,7 @@ class TestStaleJobs:
         assert jobs_module.fail_stale_jobs() == 0, "deadline has not passed"
         limit = jobs_module._job_timeout(job) + jobs_module.LOST_JOB_GRACE_SECONDS
         later = time.time() + limit + 1
-        with patch.object(jobs_module.time, "time", return_value=later):
+        with patch.object(store, "server_time", return_value=later):
             assert jobs_module.fail_stale_jobs() == 1
             assert jobs_module.fail_stale_jobs() == 0, "already handled"
 
