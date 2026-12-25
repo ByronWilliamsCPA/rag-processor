@@ -178,6 +178,33 @@
         ]
       }
     },
+    "/api/v1/ingest/limits": {
+      "get": {
+        "tags": [
+          "ingest"
+        ],
+        "summary": "Get the upload limits",
+        "description": "The largest file and upload that are accepted, including the smaller limits of the services that process some file types.",
+        "operationId": "upload_limits_api_v1_ingest_limits_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadLimits"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CloudflareAccessJwt": []
+          }
+        ]
+      }
+    },
     "/api/v1/ingest/health": {
       "get": {
         "tags": [
@@ -1185,6 +1212,64 @@
         ],
         "title": "RejectedFile",
         "description": "A file of an upload that was not accepted.\n\nAttributes:\n    filename (str): Original filename.\n    reason (str): Why the file was refused, in words meant for the user."
+      },
+      "TypeLimit": {
+        "properties": {
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "extensions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Extensions"
+          },
+          "max_file_size_mb": {
+            "type": "integer",
+            "title": "Max File Size Mb"
+          }
+        },
+        "type": "object",
+        "required": [
+          "label",
+          "extensions",
+          "max_file_size_mb"
+        ],
+        "title": "TypeLimit",
+        "description": "A smaller size limit that applies to some file types.\n\nAttributes:\n    label (str): What the user calls these files.\n    extensions (list[str]): Filename endings the limit applies to.\n    max_file_size_mb (int): Largest accepted file, in units of 1024 * 1024 bytes."
+      },
+      "UploadLimits": {
+        "properties": {
+          "max_file_size_mb": {
+            "type": "integer",
+            "title": "Max File Size Mb"
+          },
+          "max_files_per_upload": {
+            "type": "integer",
+            "title": "Max Files Per Upload"
+          },
+          "max_upload_total_mb": {
+            "type": "integer",
+            "title": "Max Upload Total Mb"
+          },
+          "type_limits": {
+            "items": {
+              "$ref": "#/components/schemas/TypeLimit"
+            },
+            "type": "array",
+            "title": "Type Limits"
+          }
+        },
+        "type": "object",
+        "required": [
+          "max_file_size_mb",
+          "max_files_per_upload",
+          "max_upload_total_mb"
+        ],
+        "title": "UploadLimits",
+        "description": "What an upload may contain.\n\nAttributes:\n    max_file_size_mb (int): Largest accepted file of any type.\n    max_files_per_upload (int): Most files in one upload.\n    max_upload_total_mb (int): Largest combined size of one upload.\n    type_limits (list[TypeLimit]): Smaller limits for some file types."
       },
       "UserResponse": {
         "properties": {

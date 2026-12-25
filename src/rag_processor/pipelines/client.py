@@ -31,7 +31,7 @@ _NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 # answered, or that it does not know us: wrong URL, login redirect, bad key.
 _ERROR_CODE_BY_STATUS = {
     400: JobErrorCode.FILE_REJECTED,
-    413: JobErrorCode.FILE_REJECTED,
+    413: JobErrorCode.FILE_TOO_LARGE,
     415: JobErrorCode.FILE_REJECTED,
     422: JobErrorCode.PROCESSING_FAILED,
 }
@@ -321,6 +321,8 @@ class ServiceClient:
         code = _ERROR_CODE_BY_STATUS.get(
             response.status_code, JobErrorCode.PIPELINE_NOT_CONFIGURED
         )
+        if response.status_code == 400 and _says_too_large(response):
+            code = JobErrorCode.FILE_TOO_LARGE
         raise PipelineError(code, _describe(response), status=response.status_code)
 
 
@@ -359,6 +361,25 @@ def _describe(response: httpx.Response) -> str:
         str: Status and the start of the body.
     """
     return f"HTTP {response.status_code}: {response.text[:_MAX_LOGGED_BODY]}"
+
+
+def _says_too_large(response: httpx.Response) -> bool:
+    """Tell whether a 400 is about the size of the file.
+
+    Prepare-Doc answers 400, not 413, for a file over its limit.
+
+    Args:
+        response (httpx.Response): A 400 response.
+
+    Returns:
+        bool: True if the body's error code is `file_too_large`.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    error = body.get("error") if isinstance(body, dict) else None
+    return isinstance(error, dict) and error.get("error") == "file_too_large"
 
 
 def _retry_after(response: httpx.Response) -> float:

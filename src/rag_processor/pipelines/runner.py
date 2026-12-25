@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -35,6 +36,73 @@ _ADAPTERS: dict[Pipeline, tuple[Adapter, str, Collection[str] | None]] = {
     Pipeline.DOC_PROCESSING: _DOCUMENTS,
     Pipeline.TRANSCRIPTION: (prepare_audio.run, "02-transcribed", None),
 }
+
+
+# What the user calls the files of each service, and the pipelines that use it.
+_FAMILIES = (
+    ("PDF and image files", (Pipeline.OCR, Pipeline.DOC_PROCESSING)),
+    ("Audio and video files", (Pipeline.TRANSCRIPTION,)),
+)
+
+
+@dataclass(frozen=True)
+class SizeLimit:
+    """Largest file a service accepts.
+
+    Attributes:
+        label (str): What the user calls the files of this service.
+        max_file_size_mb (int): The limit, in units of 1024 * 1024 bytes.
+    """
+
+    label: str
+    max_file_size_mb: int
+
+
+def size_limit(pipeline: Pipeline, mime_type: str) -> SizeLimit | None:
+    """Return the size limit of the service that would process a file.
+
+    Args:
+        pipeline (Pipeline): Pipeline the file is routed to.
+        mime_type (str): MIME type of the file.
+
+    Returns:
+        SizeLimit | None: The limit, or None if no service takes the file or the
+            service has no limit of its own.
+    """
+    adapter, _, accepted = _ADAPTERS.get(pipeline, (None, "", None))
+    if adapter is None or (accepted is not None and mime_type not in accepted):
+        return None
+    config = get_pipeline_config().pipelines.get(pipeline)
+    if config is None or config.max_file_size_mb is None:
+        return None
+    label = next(label for label, members in _FAMILIES if pipeline in members)
+    return SizeLimit(label, config.max_file_size_mb)
+
+
+def size_limits(mime_types: Collection[str]) -> list[tuple[SizeLimit, list[str]]]:
+    """List the services' size limits and the file types each applies to.
+
+    Args:
+        mime_types (Collection[str]): Types that can be uploaded.
+
+    Returns:
+        list[tuple[SizeLimit, list[str]]]: Each limit with its MIME types. Where
+            two pipelines of one service are configured differently, the larger
+            limit is given; `size_limit` is exact.
+    """
+    documents = [t for t in mime_types if t in prepare_doc.EXTENSION_BY_MIME_TYPE]
+    media = [t for t in mime_types if t.startswith(("audio/", "video/"))]
+    pipelines = get_pipeline_config().pipelines
+    limits: list[tuple[SizeLimit, list[str]]] = []
+    for (label, members), types in zip(_FAMILIES, (documents, media), strict=True):
+        found = [
+            config.max_file_size_mb
+            for pipeline in members
+            if (config := pipelines.get(pipeline)) and config.max_file_size_mb
+        ]
+        if types and found:
+            limits.append((SizeLimit(label, max(found)), types))
+    return limits
 
 
 def run_pipeline(

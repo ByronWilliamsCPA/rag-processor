@@ -23,6 +23,7 @@ class JobErrorCode(StrEnum):
         UNSUPPORTED_FILE_TYPE: No service can process this type of file.
         FILE_MISSING: The stored upload is gone.
         FILE_REJECTED: The service refused the file itself.
+        FILE_TOO_LARGE: The file is over the service's size limit.
         PROCESSING_FAILED: The service accepted the file but could not process it.
         SERVICE_UNAVAILABLE: The service did not answer, or kept failing.
     """
@@ -34,6 +35,7 @@ class JobErrorCode(StrEnum):
     UNSUPPORTED_FILE_TYPE = "unsupported_file_type"
     FILE_MISSING = "file_missing"
     FILE_REJECTED = "file_rejected"
+    FILE_TOO_LARGE = "file_too_large"
     PROCESSING_FAILED = "processing_failed"
     SERVICE_UNAVAILABLE = "service_unavailable"
 
@@ -85,6 +87,13 @@ _CATALOG: dict[JobErrorCode, JobErrorInfo] = {
         message="The file could not be read. It may be damaged, too large or empty.",
         suggested_action=(
             "Check that the file opens on your computer, then upload it again."
+        ),
+    ),
+    JobErrorCode.FILE_TOO_LARGE: JobErrorInfo(
+        message="The file is larger than the processing service accepts.",
+        suggested_action=(
+            "Split the file into smaller parts and upload them again, or ask your"
+            " administrator to raise the service's size limit."
         ),
     ),
     JobErrorCode.PROCESSING_FAILED: JobErrorInfo(

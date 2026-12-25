@@ -120,8 +120,14 @@ settings, so without Docker the application does not read them from `.env`: expo
 | `PREPARE_DOC_URL`, `PREPARE_DOC_API_KEY` | Prepare-Doc, which processes PDFs and images | empty: not set up |
 | `PREPARE_AUDIO_URL`, `PREPARE_AUDIO_API_KEY` | Prepare-Audio, which transcribes audio and video | empty: not set up |
 | `PREPARE_AUDIO_LANGUAGE` | Language passed to Prepare-Audio | `en` |
+| `PREPARE_DOC_MAX_FILE_SIZE_MB` | Largest file Prepare-Doc accepts, its `IMGPREP_API_MAX_FILE_SIZE_MB` | `50` |
+| `PREPARE_AUDIO_MAX_FILE_SIZE_MB` | Largest file Prepare-Audio accepts, its `AUDIO_MAX_FILE_SIZE_MB` | `500` |
 
 A job for a service without a URL fails with the error code `pipeline_not_configured`.
+
+While background processing is on, an upload over the limit of the service that would process it is refused
+with a reason that names the limit. The API enforces this, so it needs the two size variables as well as the
+worker. `GET /api/v1/ingest/limits` reports the limits in force; the web page uses it.
 
 Prepare-Doc processes only the first 100 pages of a PDF, unless its own setting
 `IMGPREP_API_MAX_PDF_PAGES_PER_REQUEST` says otherwise. The limit cannot be raised per request. A job for a longer

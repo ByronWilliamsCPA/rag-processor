@@ -8,6 +8,9 @@
 #   api_key_env  Name of the environment variable that holds the API key, sent as
 #                `X-API-Key`. Never put the key itself in this file.
 #   timeout      Seconds one job may take in total, including retries and waiting.
+#   max_file_size_mb
+#                Largest file the service accepts. Larger uploads are refused at
+#                once. Keep it equal to the service's own setting.
 #   retries      Only for temporary failures: no connection, HTTP 429 and 5xx. A
 #                recording is sent to Prepare-Audio again only if it cannot have
 #                been taken (no connection, 429 or 503): a second copy would be
@@ -23,6 +26,8 @@ pipelines:
     url: "${PREPARE_DOC_URL:-}"
     api_key_env: "PREPARE_DOC_API_KEY"
     timeout: 900
+    # The service's IMGPREP_API_MAX_FILE_SIZE_MB.
+    max_file_size_mb: "${PREPARE_DOC_MAX_FILE_SIZE_MB:-50}"
     retries:
       max_attempts: 3
       initial_delay: 2.0
@@ -36,6 +41,8 @@ pipelines:
     url: "${PREPARE_AUDIO_URL:-}"
     api_key_env: "PREPARE_AUDIO_API_KEY"
     timeout: 7200
+    # The service's AUDIO_MAX_FILE_SIZE_MB.
+    max_file_size_mb: "${PREPARE_AUDIO_MAX_FILE_SIZE_MB:-500}"
     retries:
       max_attempts: 5
       initial_delay: 2.0
