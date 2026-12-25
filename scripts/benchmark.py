@@ -1,8 +1,10 @@
 #!/usr/bin/env python
 """Performance benchmark script for RAG Processor.
 
-Times the routing code that runs for every upload and prints JSON metrics for
-the performance regression workflow.
+Times file classification and routing and prints JSON metrics for the
+performance regression workflow. It calls the in-process entry point. Uploads go
+through ``route_from_path``, which runs the same PDF text measurement in a child
+process; the cost of starting that process is not measured here.
 
 Usage:
     uv run python scripts/benchmark.py

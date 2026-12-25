@@ -208,9 +208,7 @@ class TestReleaseTag:
             (tmp_path / "dist" / name).write_bytes(content)
 
     @classmethod
-    def release(
-        cls, tag: str, files: dict[str, bytes] | None = None
-    ) -> dict[str, Any]:
+    def release(cls, tag: str, files: dict[str, bytes] | None = None) -> dict[str, Any]:
         published = cls.FILES if files is None else files
         assets = [
             {"name": name, "digest": f"sha256:{hashlib.sha256(content).hexdigest()}"}
@@ -300,6 +298,21 @@ def test_the_generator_is_called_by_a_full_version_tag() -> None:
         r"generator_generic_slsa3\.yml@v\d+\.\d+\.\d+",
         uses,
     )
+
+
+def test_the_dependency_bot_leaves_the_generator_on_its_tag() -> None:
+    config = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))
+    rules = config["packageRules"]
+    pin_all = next(i for i, rule in enumerate(rules) if rule.get("pinDigests"))
+    keep_tag = next(
+        i
+        for i, rule in enumerate(rules)
+        if "slsa-framework/slsa-github-generator" in rule.get("matchPackageNames", [])
+    )
+
+    # Later rules win.
+    assert keep_tag > pin_all
+    assert rules[keep_tag]["pinDigests"] is False
 
 
 def _triggers(name: str) -> set[str]:
