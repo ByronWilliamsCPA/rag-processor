@@ -26,8 +26,8 @@ uv sync --all-extras
 - React upload and status UI
 - Docker support
 
-The step that hands files to Prepare-Doc and Prepare-Audio is not built yet; see the
-[Level 1 architecture](architecture/diagrams/level-1/index.md).
+The worker hands files to Prepare-Doc and Prepare-Audio once their addresses are set; see the
+[configuration guide](guides/configuration.md#downstream-services).
 
 ## Documentation
 

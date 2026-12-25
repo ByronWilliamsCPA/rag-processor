@@ -24,7 +24,7 @@ Thank you for your interest in contributing to RAG Processor!
 ```bash
 # Clone the repository
 git clone https://github.com/ByronWilliamsCPA/rag-processor
-cd rag_processor
+cd rag-processor
 
 # Install dependencies
 uv sync --all-extras

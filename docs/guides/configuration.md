@@ -9,88 +9,173 @@ tags:
   - configuration
 ---
 
-This guide covers all configuration options for RAG Processor.
+The API and the worker read their settings from environment variables that start with `RAG_PROCESSOR_`. The settings
+and their validation are defined in `src/rag_processor/core/config.py`.
 
-## Environment Variables
+## Where values come from
 
-RAG Processor uses environment variables for configuration. This table lists only logging; the full set of
-settings (Redis, queue, upload limits, Cloudflare Access) is defined in `src/rag_processor/core/config.py` and
-`.env.example`.
+1. Environment variables. They always win.
+2. A `.env` file in the directory the process starts in. Copy `.env.example` to `.env` to begin. The environment
+   variable `RAG_PROCESSOR_ENV_FILE` names a different file; set it to an empty value to read none.
+3. The defaults below.
+
+A name without the prefix, such as `LOG_LEVEL`, has no effect on the application itself. Docker Compose reads those
+names from the same `.env` file and passes them on; see [Docker Compose](#docker-compose). A misspelled
+`RAG_PROCESSOR_` name is ignored without an error, so check it against the tables below.
+
+## Settings
+
+List values are JSON arrays, for example `["https://rag.example.com"]`.
+
+### Logging
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `LOG_LEVEL` | Logging level (DEBUG, INFO, WARNING, ERROR) | `INFO` |
-| `JSON_LOGS` | Enable JSON log format | `false` |
+| `RAG_PROCESSOR_LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL` | `INFO` |
+| `RAG_PROCESSOR_JSON_LOGS` | Write logs as JSON | `false` |
+| `RAG_PROCESSOR_INCLUDE_TIMESTAMP` | Add a timestamp to each log entry | `true` |
 
-## Deployment, authentication and proxies
-
-These settings are read by the API from the environment.
+### Authentication and browser access
 
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `RAG_PROCESSOR_ENVIRONMENT` | `development`, `staging` or `production`. Production refuses to start with authentication off | `development` |
-| `RAG_PROCESSOR_DOCS_ENABLED` | Serve `/openapi.json`, `/docs` and `/redoc`, which need no sign-in | `true` |
+| `RAG_PROCESSOR_CLOUDFLARE_ENABLED` | Require a Cloudflare Access token. Turn off for local development only | `true` |
+| `RAG_PROCESSOR_CLOUDFLARE_TEAM_DOMAIN` | Team domain as a host name, for example `myteam.cloudflareaccess.com` | empty |
+| `RAG_PROCESSOR_CLOUDFLARE_AUDIENCE_TAG` | Audience tag of the Access application | empty |
 | `RAG_PROCESSOR_JWKS_STALE_SECONDS` | How long cached Cloudflare signing keys outlive their one-hour lifetime while the certs endpoint cannot be reached | `86400` |
-| `RAG_PROCESSOR_CORS_ALLOWED_ORIGINS` | JSON array of further origins that may call the API from a browser | `[]` |
-| `RAG_PROCESSOR_RATE_LIMIT_TRUSTED_PROXIES` | JSON array of the networks (CIDR) of the reverse proxies in front of the API | `[]` |
-| `RAG_PROCESSOR_RATE_LIMIT_CLIENT_IP_HEADER` | Header in which a trusted proxy passes the client's address | `CF-Connecting-IP` |
+| `RAG_PROCESSOR_CORS_ALLOWED_ORIGINS` | Further origins that may call the API from a browser. `*` is refused at startup | `[]` |
+| `RAG_PROCESSOR_DOCS_ENABLED` | Serve `/openapi.json`, `/docs` and `/redoc`, which need no sign-in | `true` |
 
 The API does not start when authentication is on and `RAG_PROCESSOR_CLOUDFLARE_TEAM_DOMAIN` (a host name, without
 `https://`) or `RAG_PROCESSOR_CLOUDFLARE_AUDIENCE_TAG` is missing.
 
-### Reverse proxies
+### Rate limiting
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `RAG_PROCESSOR_RATE_LIMITING_ENABLED` | Limit requests per client IP | `true` |
+| `RAG_PROCESSOR_RATE_LIMIT_RPM` | Requests per minute per IP | `60` |
+| `RAG_PROCESSOR_RATE_LIMIT_TRUSTED_PROXIES` | Networks (CIDR) of the reverse proxies in front of the API | `[]` |
+| `RAG_PROCESSOR_RATE_LIMIT_CLIENT_IP_HEADER` | Header in which a trusted proxy passes the client's address | `CF-Connecting-IP` |
 
 Rate limits apply per client address. Behind a proxy every request comes from the proxy, so list its network in
 `RAG_PROCESSOR_RATE_LIMIT_TRUSTED_PROXIES`; the header from anyone else is ignored, because a client can send any value.
-`docker-compose.prod.yml` uses `X-Forwarded-For` and trusts `172.16.0.0/12`, where Docker usually creates its networks
-(override with `RATE_LIMIT_TRUSTED_PROXIES` and `FORWARDED_ALLOW_IPS`).
+`docker-compose.prod.yml` uses `X-Forwarded-For` and trusts `172.16.0.0/12`, where Docker usually creates its networks.
 
 POST, PUT, PATCH and DELETE requests from a web page are accepted only if the page's origin has the same host and port as
 the `Host` header the API receives, or is listed in `RAG_PROCESSOR_CORS_ALLOWED_ORIGINS`. A proxy must therefore pass on
 the browser's `Host` header including the port (nginx: `proxy_set_header Host $http_host`), or the public origin must be
 listed. Requests without an `Origin` header, such as from `curl`, are not affected.
 
+### Queue and Redis
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `RAG_PROCESSOR_ENQUEUE_ENABLED` | Save uploads to Redis and queue them. Needs a running worker | `false` |
+| `RAG_PROCESSOR_REDIS_HOST` | Redis host | `localhost` |
+| `RAG_PROCESSOR_REDIS_PORT` | Redis port | `6379` |
+| `RAG_PROCESSOR_REDIS_PASSWORD` | Redis password | empty |
+| `RAG_PROCESSOR_REDIS_DB` | Redis database number, 0 to 15 | `0` |
+| `RAG_PROCESSOR_JOB_RETENTION_DAYS` | Days Redis keeps batch and job data after its last change. `0` keeps it forever. The API and worker need the same value | `7` |
+| `RAG_PROCESSOR_FILE_RETENTION_DAYS` | Delete the files and results of finished work this many days old, once its records have expired. Deleted files cannot be recovered. `0` keeps them | `0` |
+| `RAG_PROCESSOR_STALE_JOB_SWEEP_INTERVAL_SECONDS` | How often the API marks jobs failed whose worker died. At least `5` | `60` |
+| `RAG_PROCESSOR_READINESS_REQUIRE_REDIS` | Let `/health/ready` return 503 when Redis is down | `false` |
+
+### Uploads
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `RAG_PROCESSOR_UPLOAD_DIR` | Directory for uploaded files. Must be writable | `/data/uploads` |
+| `RAG_PROCESSOR_RESULT_DIR` | Where the worker writes what the downstream services return. Must be writable | `/data/results` |
+| `RAG_PROCESSOR_MAX_FILE_SIZE_MB` | Largest accepted file, 1 to 500 | `100` |
+| `RAG_PROCESSOR_MAX_FILES_PER_UPLOAD` | Most files in one upload, at least 1 | `100` |
+| `RAG_PROCESSOR_MAX_UPLOAD_TOTAL_MB` | Largest combined size of the files in one upload, at least 1 | `500` |
+| `RAG_PROCESSOR_ALLOWED_MIME_TYPES` | Accepted file types | PDF, images, audio, video, Office, text |
+
+### PDF classification
+
+Each PDF is read in a child process, so that a hostile or broken file cannot stall the API.
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `RAG_PROCESSOR_PDF_PROBE_MAX_PAGES` | Pages read to classify a PDF, spread evenly over the document | `10` |
+| `RAG_PROCESSOR_PDF_PROBE_TIMEOUT_SECONDS` | A PDF that takes longer to classify is rejected | `10` |
+| `RAG_PROCESSOR_PDF_PROBE_MEMORY_MB` | A PDF that needs more memory to classify is rejected, at least 256 | `384` |
+| `RAG_PROCESSOR_PDF_SCANNED_CHARS_THRESHOLD` | Fewer characters per page than this means scanned | `50` |
+| `RAG_PROCESSOR_PDF_SCANNED_HIGH_CONFIDENCE_CHARS` | Below this, "scanned" is reported with high confidence | `10` |
+| `RAG_PROCESSOR_PDF_DIGITAL_HIGH_CONFIDENCE_CHARS` | Above this, "born digital" is reported with high confidence | `200` |
+
+### Downstream services
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `RAG_PROCESSOR_PIPELINE_CONFIG_PATH` | YAML file that describes the downstream services | `config/pipelines.yaml` |
+
+`config/pipelines.yaml` takes the addresses and keys from these environment variables. They have no prefix and are not
+settings, so without Docker the application does not read them from `.env`: export them in the worker's shell.
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `PREPARE_DOC_URL`, `PREPARE_DOC_API_KEY` | Prepare-Doc, which processes PDFs and images | empty: not set up |
+| `PREPARE_AUDIO_URL`, `PREPARE_AUDIO_API_KEY` | Prepare-Audio, which transcribes audio and video | empty: not set up |
+| `PREPARE_AUDIO_LANGUAGE` | Language passed to Prepare-Audio | `en` |
+
+A job for a service without a URL fails with the error code `pipeline_not_configured`.
+
 ## Error reporting
 
 Set `SENTRY_DSN` and install the `monitoring` extra to report unhandled errors and error log entries to Sentry.
 `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE`, `SENTRY_TRACES_SAMPLE_RATE` and `SENTRY_PROFILES_SAMPLE_RATE` (both `0.1` by
-default) are optional. Request bodies, query strings, cookies and tokens are not sent.
+default) are optional. These names are read from environment variables only, not from `.env`. Request bodies, query
+strings, cookies and tokens are not sent.
 
-## Configuration File
+## Examples
 
-Create a `.env` file in your project root:
+Local development without Docker, in `.env`:
 
 ```bash
-# Logging
-LOG_LEVEL=INFO
-JSON_LOGS=false
-
-# Add your configuration here
+RAG_PROCESSOR_CLOUDFLARE_ENABLED=false
+RAG_PROCESSOR_UPLOAD_DIR=output/uploads
+RAG_PROCESSOR_LOG_LEVEL=DEBUG
 ```
 
-## Pydantic Settings
+Production, as environment variables:
 
-Configuration is managed via Pydantic Settings for type safety:
+```bash
+RAG_PROCESSOR_JSON_LOGS=true
+RAG_PROCESSOR_CLOUDFLARE_TEAM_DOMAIN=myteam.cloudflareaccess.com
+RAG_PROCESSOR_CLOUDFLARE_AUDIENCE_TAG=your-audience-tag
+RAG_PROCESSOR_ENQUEUE_ENABLED=true
+RAG_PROCESSOR_REDIS_HOST=redis.internal
+RAG_PROCESSOR_REDIS_PASSWORD=your-redis-password
+```
+
+## Docker Compose
+
+`docker-compose.yml` sets the `RAG_PROCESSOR_` variables for the containers. Change them through these names, in `.env`
+or in your shell:
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `LOG_LEVEL` | Log level of the API and worker | `INFO`, `WARNING` in production |
+| `JSON_LOGS` | JSON logs. Always on in production | `false` |
+| `REDIS_PASSWORD` | Redis password. Required in production | `redispassword` |
+| `ENQUEUE_ENABLED` | Queue uploads for the worker | `true` |
+| `RAG_PROCESSOR_FILE_RETENTION_DAYS`, `RAG_PROCESSOR_JOB_RETENTION_DAYS` | Passed on under their own names; see [Queue and Redis](#queue-and-redis) | `0`, `7` |
+| `CLOUDFLARE_ENABLED` | Authentication. Always on in production | `false` |
+| `CLOUDFLARE_TEAM_DOMAIN`, `CLOUDFLARE_AUDIENCE_TAG` | Cloudflare Access. Required in production | empty |
+| `CORS_ALLOWED_ORIGINS` | Trusted origins in production, as a JSON array | `[]` |
+| `RATE_LIMIT_TRUSTED_PROXIES`, `FORWARDED_ALLOW_IPS` | Proxy networks in production; see [Rate limiting](#rate-limiting) | `172.16.0.0/12` |
+| `PREPARE_DOC_*`, `PREPARE_AUDIO_*` | Passed to the worker; see [Downstream services](#downstream-services) | see above |
+| `APP_PORT`, `FRONTEND_PORT`, `REDIS_PORT` | Ports on the host | `8000`, `3000`, `6379` |
+
+"In production" means started with `docker-compose.prod.yml`, where the frontend port defaults to `80`.
+
+## Reading settings in code
 
 ```python
 from rag_processor.core.config import settings
 
-# Access settings
 print(settings.log_level)
-```
-
-## Development vs Production
-
-### Development
-
-```bash
-LOG_LEVEL=DEBUG
-JSON_LOGS=false
-```
-
-### Production
-
-```bash
-LOG_LEVEL=INFO
-JSON_LOGS=true
 ```

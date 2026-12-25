@@ -6,7 +6,7 @@ site_description: "Ingest gateway and router for the Foundry RAG pipeline (FastA
 site_author: Byron Williams
 site_url: https://rag-processor.readthedocs.io
 repo_url: https://github.com/ByronWilliamsCPA/rag-processor
-repo_name: ByronWilliamsCPA/rag_processor
+repo_name: ByronWilliamsCPA/rag-processor
 edit_uri: edit/main/docs/
 
 # Copyright

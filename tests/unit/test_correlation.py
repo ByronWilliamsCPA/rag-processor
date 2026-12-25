@@ -11,6 +11,7 @@ covering:
 """
 
 import uuid
+from contextvars import Context
 from unittest.mock import MagicMock
 
 import pytest
@@ -26,10 +27,8 @@ class TestContextVariableFunctions:
             get_correlation_id,
         )
 
-        # Reset context for clean test
-        result = get_correlation_id()
-        # Note: May be None or have value from previous test context
-        assert result is None or isinstance(result, str)
+        # A new Context has no values set, whatever earlier tests left behind.
+        assert Context().run(get_correlation_id) is None
 
     @pytest.mark.unit
     def test_set_and_get_correlation_id(self) -> None:
@@ -56,24 +55,21 @@ class TestContextVariableFunctions:
             get_request_id,
         )
 
-        result = get_request_id()
-        assert result is None or isinstance(result, str)
+        assert Context().run(get_request_id) is None
 
     @pytest.mark.unit
     def test_get_trace_id_default_none(self) -> None:
         """Verify get_trace_id returns None by default."""
         from rag_processor.middleware.correlation import get_trace_id
 
-        result = get_trace_id()
-        assert result is None or isinstance(result, str)
+        assert Context().run(get_trace_id) is None
 
     @pytest.mark.unit
     def test_get_span_id_default_none(self) -> None:
         """Verify get_span_id returns None by default."""
         from rag_processor.middleware.correlation import get_span_id
 
-        result = get_span_id()
-        assert result is None or isinstance(result, str)
+        assert Context().run(get_span_id) is None
 
 
 class TestCorrelationIdGeneration:

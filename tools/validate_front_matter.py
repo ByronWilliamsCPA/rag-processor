@@ -30,12 +30,21 @@ from pathlib import Path
 from typing import Any
 
 import frontmatter
-from frontmatter_contract.models import DiscriminatedFM
+from frontmatter_contract.models import TAG, DiscriminatedFM
 from pydantic import TypeAdapter, ValidationError
 from ruamel.yaml import YAML
 
 # Regular expression to detect body H1 headings
 H1_RE = re.compile(r"^\s*#\s+(.+?)\s*$", re.MULTILINE)
+
+# Pages this tool neither checks nor changes, relative to the docs root.
+EXCLUDED_PAGES = frozenset(
+    {
+        # Shared word for word by the five Foundry pipeline repositories, so it cannot
+        # follow this repository's schema. Changing it here would break that.
+        "architecture/pipeline-level-0.md",
+    }
+)
 
 # Create type adapter for validating discriminated union
 FM_ADAPTER: TypeAdapter[DiscriminatedFM] = TypeAdapter(DiscriminatedFM)
@@ -97,7 +106,8 @@ def autofix_front_matter(path: Path) -> bool:
     """Automatically fix common front matter issues.
 
     Fixes:
-        - Tags: Normalize to snake_case (replace hyphens/spaces, lowercase)
+        - Tags: Normalize to snake_case (replace hyphens/spaces, lowercase), except
+          tags whose form is valid as it is
         - Purpose: Add terminal punctuation if missing
 
     Args:
@@ -138,6 +148,9 @@ def autofix_front_matter(path: Path) -> bool:
     if "tags" in data and isinstance(data["tags"], list):
         fixed_tags = []
         for tag in data["tags"]:
+            if TAG.fullmatch(str(tag)):
+                fixed_tags.append(tag)
+                continue
             tag_str = str(tag).strip().replace("-", "_").replace(" ", "_")
             tag_str = re.sub(r"__+", "_", tag_str).lower()
             fixed_tags.append(tag_str)
@@ -273,11 +286,13 @@ def main() -> int:
         print("No Markdown files found", file=sys.stderr)
         return 1
 
-    # Find docs root for allow-lists
+    # Find docs root for allow-lists and exclusions
     docroot = next(
         (p for p in map(Path, args.paths) if p.name == "docs"),
         Path("docs"),
     )
+    excluded = {(docroot / page).resolve() for page in EXCLUDED_PAGES}
+    md_files = [p for p in md_files if p.resolve() not in excluded]
 
     # Load allow-lists
     try:

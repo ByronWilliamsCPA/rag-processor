@@ -2,7 +2,8 @@
 
 This module provides:
 - Test fixture paths and directories
-- Pytest markers for test categorization
+- Pytest markers for test categorization, applied by test directory
+- Isolation from a developer's local .env file
 - Shared fixtures for common test resources
 - Temporary directory management
 """
@@ -33,12 +34,19 @@ os.environ.setdefault(
     '"http://127.0.0.1:3000","http://frontend:3000"]',
 )
 
+# #CRITICAL: Data Integrity: Settings reads `.env` from the working directory. A
+# developer's .env must not change what the tests see, here or in the processes
+# the tests start (the PDF probe runs in one).
+# #VERIFY: set before anything imports the app; children inherit the environment.
+os.environ["RAG_PROCESSOR_ENV_FILE"] = ""
+
 # ============================================================================
 # Test Fixture Paths
 # ============================================================================
 
 # Root paths
 PROJECT_ROOT = Path(__file__).parent.parent
+TESTS_DIR = Path(__file__).parent
 FIXTURES_DIR = PROJECT_ROOT / "data" / "test_fixtures"
 BENCHMARKS_DIR = PROJECT_ROOT / "data" / "benchmarks"
 
@@ -96,6 +104,22 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "regression: Regression tests for previously fixed bugs",
     )
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Mark every test with the name of its tier: `unit` or `integration`.
+
+    Runs before pytest applies `-m`, so `-m unit` selects all of tests/unit and not
+    only the tests that carry the marker by hand.
+
+    Args:
+        items (list[pytest.Item]): The collected tests, changed in place.
+    """
+    for item in items:
+        for tier in ("unit", "integration"):
+            if item.path.is_relative_to(TESTS_DIR / tier):
+                item.add_marker(tier)
 
 
 # ============================================================================

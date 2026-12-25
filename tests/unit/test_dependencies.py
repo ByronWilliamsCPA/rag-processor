@@ -6,6 +6,7 @@ import tomllib
 from pathlib import Path
 
 from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -16,6 +17,6 @@ def test_the_api_extra_installs_no_database_libraries() -> None:
     with (ROOT / "pyproject.toml").open("rb") as handle:
         api = tomllib.load(handle)["project"]["optional-dependencies"]["api"]
 
-    names = {Requirement(entry).name for entry in api}
+    names = {canonicalize_name(Requirement(entry).name) for entry in api}
 
     assert names.isdisjoint({"sqlalchemy", "alembic"})

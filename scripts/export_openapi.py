@@ -1,52 +1,48 @@
 """Export the FastAPI OpenAPI schema to ``docs/api/openapi.json``.
 
-Imports the FastAPI ``app`` object and serializes ``app.openapi()`` to a
-formatted JSON file. Does not start an HTTP server.
+Builds the FastAPI application and serializes ``app.openapi()`` to a formatted
+JSON file. Does not start an HTTP server.
 
 Authentication is enforced by ``CloudflareAuthMiddleware`` rather than by
 FastAPI ``Security`` dependencies, so ``app.openapi()`` does not emit a
 ``components.securitySchemes`` block on its own. This script post-processes
 the schema to add the Cloudflare Access JWT scheme and apply it to every
-operation outside the public allowlist (root, health, docs).
+operation the middleware does not let through without a token.
 
 Usage:
-    uv run python scripts/export_openapi.py
+    uv run python scripts/export_openapi.py           # write the file
+    uv run python scripts/export_openapi.py --check   # exit 1 if it is out of date
 """
 
 from __future__ import annotations
 
+import argparse
+import difflib
 import json
 import os
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 ROOT = Path(__file__).resolve().parent.parent
 OUTPUT_PATH = ROOT / "docs" / "api" / "openapi.json"
 
 SECURITY_SCHEME_NAME = "CloudflareAccessJwt"
 
-# Exact paths reachable without a Cloudflare Access token.
-PUBLIC_PATHS = {"/", "/docs", "/redoc", "/openapi.json"}
 
-# Path-segment prefixes whose sub-paths are also public (trailing slash
-# enforces segment boundary so /health-debug is not treated as public).
-PUBLIC_PATH_PREFIXES = ("/health/", "/docs/", "/redoc/")
+def _apply_security(
+    schema: dict[str, object], is_public: Callable[[str], bool]
+) -> None:
+    """Inject the Cloudflare Access JWT security scheme into ``schema``.
 
-
-def _is_public(path: str) -> bool:
-    """Return True if ``path`` is reachable without authentication.
-
-    Uses exact-path matching for leaf endpoints and segment-boundary prefix
-    matching for path families (e.g. ``/health/live``) to avoid false
-    positives such as ``/health-debug`` or ``/openapi.jsonl``.
+    Args:
+        schema (dict[str, object]): The OpenAPI document, changed in place.
+        is_public (Callable[[str], bool]): Tells whether a path is reachable without
+            a token.
     """
-    if path in PUBLIC_PATHS:
-        return True
-    return any(path.startswith(prefix) for prefix in PUBLIC_PATH_PREFIXES)
-
-
-def _apply_security(schema: dict[str, object]) -> None:
-    """Inject the Cloudflare Access JWT security scheme into ``schema``."""
     components = schema.setdefault("components", {})
     if not isinstance(components, dict):
         return
@@ -68,7 +64,7 @@ def _apply_security(schema: dict[str, object]) -> None:
     for path, methods in paths.items():
         if not isinstance(methods, dict):
             continue
-        public = _is_public(str(path))
+        public = is_public(str(path))
         for op in methods.values():
             if not isinstance(op, dict):
                 continue
@@ -78,14 +74,11 @@ def _apply_security(schema: dict[str, object]) -> None:
                 op.setdefault("security", [{SECURITY_SCHEME_NAME: []}])
 
 
-def main() -> int:
-    """Generate and write the OpenAPI schema to ``docs/api/openapi.json``.
+def build_schema() -> dict[str, object]:
+    """Build the OpenAPI document from the current code.
 
     Returns:
-        Process exit code; 0 on success.
-
-    Raises:
-        OSError: If ``docs/api/openapi.json`` cannot be created or written.
+        The document, including the security scheme.
     """
     # #CRITICAL: security: Disable Cloudflare auth + rate limiting so the app
     # object can be imported without secrets for offline OpenAPI export. These
@@ -93,17 +86,67 @@ def main() -> int:
     # #VERIFY: Confirm this script is only invoked from CI / local dev tooling.
     os.environ.setdefault("RAG_PROCESSOR_CLOUDFLARE_ENABLED", "false")
     os.environ.setdefault("RAG_PROCESSOR_RATE_LIMITING_ENABLED", "false")
+    # The committed document must not depend on a developer's .env file.
+    os.environ["RAG_PROCESSOR_ENV_FILE"] = ""
 
-    from rag_processor.main import app  # import after env vars are configured
+    # Import after the environment is configured.
+    from rag_processor.auth.cloudflare import CloudflareAuthMiddleware
+    from rag_processor.main import create_app
+
+    app = create_app()
+    schema = app.openapi()
+    # Ask the middleware itself: a second list of public paths here could say
+    # something different from what the running service does.
+    middleware = CloudflareAuthMiddleware(app)
+    _apply_security(schema, middleware._is_public_path)  # noqa: SLF001
+    return schema
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Write the OpenAPI document, or check the committed one.
+
+    Args:
+        argv (Sequence[str] | None): Command-line arguments; ``sys.argv`` when
+            omitted.
+
+    Returns:
+        Process exit code: 0 on success, 1 when ``--check`` finds a difference.
+
+    Raises:
+        OSError: If the document cannot be created or written.
+    """
+    parser = argparse.ArgumentParser(description="Export the OpenAPI document.")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="compare with the committed document instead of writing it",
+    )
+    args = parser.parse_args(argv)
+
+    schema = build_schema()
+    expected = json.dumps(schema, indent=2) + "\n"
+
+    if args.check:
+        committed = OUTPUT_PATH.read_text() if OUTPUT_PATH.exists() else ""
+        if committed == expected:
+            return 0
+        sys.stdout.writelines(
+            difflib.unified_diff(
+                committed.splitlines(keepends=True),
+                expected.splitlines(keepends=True),
+                fromfile=f"{OUTPUT_PATH.name} (committed)",
+                tofile=f"{OUTPUT_PATH.name} (from the code)",
+            )
+        )
+        sys.stdout.write(
+            f"\n{OUTPUT_PATH} is out of date. "
+            "Run: uv run python scripts/export_openapi.py\n"
+        )
+        return 1
 
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    schema = app.openapi()
-    _apply_security(schema)
-    OUTPUT_PATH.write_text(json.dumps(schema, indent=2, sort_keys=False) + "\n")
-    sys.stdout.write(
-        f"Wrote OpenAPI schema with {len(schema.get('paths', {}))} paths "
-        f"to {OUTPUT_PATH.relative_to(ROOT)}\n",
-    )
+    OUTPUT_PATH.write_text(expected)
+    sys.stdout.write(f"Wrote OpenAPI schema to {OUTPUT_PATH}\n")
     return 0
 
 

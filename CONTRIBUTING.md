@@ -31,29 +31,27 @@ This project adheres to the [ByronWilliamsCPA organization Code of Conduct](http
 ```bash
 # Clone the repository
 git clone https://github.com/ByronWilliamsCPA/rag-processor.git
-cd rag_processor
+cd rag-processor
 
 # Install dependencies with UV
 uv sync --all-extras
 # Setup pre-commit hooks (REQUIRED)
 uv run pre-commit install
 
-# Install Qlty CLI for unified code quality checks (REQUIRED)
-curl https://qlty.sh | bash
-
 # Verify installation
 uv run pytest -v
-qlty check
+uv run ruff check .
 ```
 
 ### Project Structure
 
 ```text
-rag_processor/
+rag-processor/
 ├── src/rag_processor/       # Main package
 │   ├── __init__.py
-│   ├── core.py                           # Core functionality
-│   └── utils/                            # Utility modules
+│   ├── main.py                           # FastAPI application
+│   ├── api/                              # REST routes
+│   └── ...                               # auth, core, queue, routing and more
 ├── tests/                                # Test suite
 │   ├── unit/                             # Unit tests
 │   └── integration/                      # Integration tests
@@ -101,22 +99,18 @@ git checkout -b docs/documentation-update
 Before committing, ensure all quality checks pass:
 
 ```bash
-# Run all quality checks with Qlty (RECOMMENDED - fast and comprehensive)
-qlty check
+# Format, lint, type check and security scan
+uv run ruff format src tests scripts tools fuzz
+uv run ruff check .
+uv run basedpyright src/
+uv run bandit -c pyproject.toml -r src
 
-# Or run checks on only changed files (fastest)
-qlty check --filter=diff
-
-# Auto-format code
-qlty fmt
-# Or run all pre-commit hooks manually
+# Run the pre-commit hooks on all files
 uv run pre-commit run --all-files
 
-# Run tests with coverage
-uv run pytest --cov=rag_processor --cov-report=term-missing
+# Run tests with the coverage floor that CI enforces
+uv run pytest --cov-fail-under=80
 ```
-
-**Note**: Qlty consolidates all quality tools (Ruff, BasedPyright, Bandit, Markdownlint, etc.) into a single fast CLI. See [`.qlty/qlty.toml`](.qlty/qlty.toml) for configuration.
 
 ## Code Quality Standards
 
@@ -149,7 +143,7 @@ All contributions MUST meet these requirements:
 - **No Hardcoded Secrets**: Use environment variables or secure vaults
 - **Input Validation**: Validate all user inputs and file paths
 - **Path Sanitization**: Use `pathlib.Path.resolve()` to prevent directory traversal
-- **Dependency Security**: Run `uv run safety check` before submitting PRs
+- **Dependency Security**: Run `uv run pip-audit` before submitting PRs
 
 ### Dependency Management
 
@@ -172,7 +166,6 @@ uv add --dev package-name
 
 # Verify dependency security
 uv run pip-audit
-uv run safety check
 ```
 
 **Guidelines for Dependencies:**
@@ -246,7 +239,8 @@ All new functionality MUST include corresponding tests:
 - **Unit tests**: Required for all new functions/classes
 - **Integration tests**: Required for new modules/workflows
 - **Coverage**: Must maintain ≥80% overall coverage
-- **Test types**: Use pytest markers (`@pytest.mark.unit`, `@pytest.mark.integration`)
+- **Test types**: Put tests in `tests/unit` or `tests/integration`; the `unit` and `integration` markers follow the
+  directory
 
 ### Test Guidelines
 
@@ -274,12 +268,11 @@ uv run pytest -v -m unit
 # Run only integration tests
 uv run pytest -v -m integration
 
-# Run tests with coverage report
-uv run pytest --cov=rag_processor --cov-report=html
-# Open htmlcov/index.html to view coverage report
+# Run all tests with the coverage floor, then open htmlcov/index.html
+uv run pytest --cov-fail-under=80
 
 # Run specific test file
-uv run pytest tests/unit/test_module.py -v
+uv run pytest tests/unit/test_routing.py -v --no-cov
 ```
 
 ### Writing Tests

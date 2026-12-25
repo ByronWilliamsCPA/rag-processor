@@ -161,6 +161,8 @@ expect_status 101 "$(request /ws/batch/1 --http1.1 \
   --header 'Sec-WebSocket-Version: 13' \
   --header 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' 2>/dev/null)" "/ws"
 expect_header x-seen-url /ws/batch/1 "/ws"
+# The answer to the key above, as given in RFC 6455: it shows that the key arrived.
+expect_header sec-websocket-accept 's3pPLMBiTxaQ9kYGzzhZRbK+xOo=' "/ws"
 
 echo "Query strings stay out of the logs"
 expect_status 200 "$(request '/api/v1/user/me?token=smoke-secret-token')" "a query"

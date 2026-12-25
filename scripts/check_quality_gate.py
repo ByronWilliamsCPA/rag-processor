@@ -260,8 +260,8 @@ def main():
     )
     parser.add_argument(
         "--project-key",
-        default="ByronWilliamsCPA_rag_processor",
-        help="SonarQube project key (default: ByronWilliamsCPA_rag_processor)",
+        default="ByronWilliamsCPA_rag-processor",
+        help="SonarQube project key (default: ByronWilliamsCPA_rag-processor)",
     )
     parser.add_argument(
         "--token",

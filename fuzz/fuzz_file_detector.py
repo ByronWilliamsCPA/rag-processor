@@ -18,7 +18,7 @@ def test_one_input(data: bytes) -> None:
     """Fuzz target for FileTypeDetector.detect_from_bytes().
 
     Args:
-        data: Random byte sequence from the fuzzer.
+        data (bytes): Random byte sequence from the fuzzer.
     """
     # Import inside function to ensure proper coverage tracking
     from rag_processor.routing.detector import FileTypeDetector

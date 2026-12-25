@@ -23,7 +23,7 @@ def test_one_input(data: bytes) -> None:
     """Fuzz target for JWT parsing functions.
 
     Args:
-        data: Random byte sequence from the fuzzer.
+        data (bytes): Random byte sequence from the fuzzer.
     """
     # The application handles InvalidTokenError as "not logged in". Anything else is
     # a finding.

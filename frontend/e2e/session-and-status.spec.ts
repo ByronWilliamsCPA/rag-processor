@@ -102,20 +102,36 @@ test('small text has enough contrast', async ({ page }) => {
 
 /** WCAG contrast ratio of an element's text. Runs in the page. */
 function contrastRatio(element: Element): number {
-  const channels = (color: string) => (color.match(/[\d.]+/g) ?? []).map(Number);
-  const luminance = (color: string) => {
-    const [red, green, blue] = channels(color).map((channel) => {
+  // Red, green, blue and alpha of a computed colour.
+  const parse = (color: string) => {
+    const [red, green, blue, alpha = 1] = (color.match(/[\d.]+/g) ?? []).map(Number);
+    return [red, green, blue, alpha];
+  };
+  // What shows when a translucent colour is painted on an opaque one.
+  const paint = (top: number[], below: number[]) => [
+    ...[0, 1, 2].map((i) => top[i] * top[3] + below[i] * (1 - top[3])),
+    1,
+  ];
+  const luminance = (color: number[]) => {
+    const [red, green, blue] = color.slice(0, 3).map((channel) => {
       const value = channel / 255;
       return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
     });
     return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
   };
 
-  let surface: Element | null = element;
-  while (surface && channels(getComputedStyle(surface).backgroundColor)[3] === 0) {
-    surface = surface.parentElement;
+  // Backgrounds from the element up to the first opaque one, painted back down.
+  const layers: number[][] = [];
+  for (let node: Element | null = element; node; node = node.parentElement) {
+    const layer = parse(getComputedStyle(node).backgroundColor);
+    layers.push(layer);
+    if (layer[3] === 1) {
+      break;
+    }
   }
-  const text = luminance(getComputedStyle(element).color);
-  const background = surface ? luminance(getComputedStyle(surface).backgroundColor) : 1;
-  return (Math.max(text, background) + 0.05) / (Math.min(text, background) + 0.05);
+  const white = [255, 255, 255, 1];
+  const background = layers.reduceRight((below, layer) => paint(layer, below), white);
+  const text = luminance(paint(parse(getComputedStyle(element).color), background));
+  const surface = luminance(background);
+  return (Math.max(text, surface) + 0.05) / (Math.min(text, surface) + 0.05);
 }

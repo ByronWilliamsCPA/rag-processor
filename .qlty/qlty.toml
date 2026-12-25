@@ -35,6 +35,8 @@ test_patterns = [
 # Plugin Configuration
 # ============================================================================
 
+# Qlty ignores this key, so no linter runs through Qlty. Linters are enabled with
+# [[source]] and [[plugin]] entries.
 [plugins]
 enabled = ["ruff", "basedpyright", "bandit"]
 

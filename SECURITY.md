@@ -37,25 +37,31 @@ FastAPI backend and React upload and status UI. Primary security concerns and mi
 | Attack vector | Mitigation |
 | --- | --- |
 | **JWT validation** -- Cloudflare Access tokens verified via JWKS | `pyjwt` with JWKS URI; algorithm allow-list enforced; token claims validated on every request |
-| **File upload handling** -- PDF ingestion via `pdfplumber` and `python-magic` | File-type detection before parsing; size limits enforced; uploads processed in isolated job queue workers |
-| **SSRF in httpx client** -- outbound HTTP calls to user-supplied or config-driven URLs | Allowlist of permitted host patterns; private-network CIDR ranges blocked; redirects disabled by default |
-| **Redis/RQ job queue** -- deserialization of job payloads | Payloads are structured dicts validated by Pydantic before execution; no `pickle` used for job arguments |
+| **File upload handling** -- PDF ingestion via `pdfplumber` and `python-magic` | File type read from the content before parsing; limits on file count and size; each PDF is classified in a child process with time and memory limits |
+| **SSRF** -- request parameters and outbound HTTP calls | URLs in query parameters that point at private addresses or cloud metadata hosts are rejected; outbound calls go only to the services in `config/pipelines.yaml` and do not follow redirects |
+| **Redis/RQ job queue** -- deserialization of job payloads | RQ stores jobs with `pickle`, so write access to Redis means code execution in the worker: Redis needs a password and `docker-compose.prod.yml` does not publish it. The only job argument is a job ID |
 | **Supply-chain posture** | GitHub Actions pinned to full commit SHAs; Renovate for automated dependency updates; Sigstore-signed releases; org-level rulesets enforce required status checks and secret scanning |
 
-Security scanning runs on every pull request and weekly on a schedule. See the
-"Security Scanning" section below for tooling details.
+See the "Security Scanning" section below for what runs, and when.
 
 ## Security Scanning
 
-This project runs automated security checks on every pull request:
+Every pull request to `main`:
 
-- Bandit (Python static analysis)
-- TruffleHog (secret detection)
-- pip-audit / OSV Scanner (dependency vulnerability scanning)
-- Trivy (container image scanning)
+- Bandit (Python static analysis), in `.github/workflows/security-analysis.yml`
+- pip-audit (dependency vulnerabilities), in `.github/workflows/pr-validation.yml`
+
+When the dependencies change, and once a week:
+
+- A vulnerability scan of the SBOM, in `.github/workflows/sbom.yml`
+
+When the Dockerfile, the Compose files or the dependencies change, and once a week:
+
+- Trivy (container image scanning), in `.github/workflows/container-security.yml`
+
+Secret detection with TruffleHog is a local pre-commit hook; no workflow in this repository runs it. OSV-Scanner is
+switched off in `security-analysis.yml`.
 
 CodeQL was removed 2026-09: GitHub now bills Advanced Security / Code
 Security, so CodeQL code scanning and SARIF ingestion into the Security tab
 no longer function. See `CHANGELOG.md`.
-
-See `.github/workflows/security-analysis.yml` for configuration.
