@@ -322,6 +322,32 @@ def _hget_optional(client: Any, key: str, field: str) -> str | None:
     return cast("str | None", client.hget(key, field))
 
 
+def _may_update(
+    current: str | None,
+    run: str,
+    expected_status: Collection[JobStatus] | None,
+    expected_trace_id: UUID | None,
+) -> bool:
+    """Say whether a job is still as a status write expects it.
+
+    Args:
+        current (str | None): The stored status, or None if the job is gone.
+        run (str): The trace ID of the job's current run.
+        expected_status (Collection[JobStatus] | None): States it may be in, or
+            None for any.
+        expected_trace_id (UUID | None): The run it must still be at, or None
+            for any.
+
+    Returns:
+        bool: True if the write may go ahead.
+    """
+    if current is None:
+        return False
+    if expected_status is not None and JobStatus(current) not in expected_status:
+        return False
+    return expected_trace_id is None or run == str(expected_trace_id)
+
+
 class RedisStore:
     """Redis-based storage for batches and jobs.
 
@@ -758,18 +784,14 @@ class RedisStore:
             # refuse its own write would leave a claimed job that nobody runs, or
             # delete the results of a job that reads "completed".
             # #VERIFY: a write that is already there counts as made. See
-            # test_lost_replies.py.
+            # test_store_faults.py.
             if last_write == write_id:
                 pipe.multi()
                 return True
-            allowed = current is not None and (
-                expected_status is None or JobStatus(current) in expected_status
-            )
             # Jobs written before runs had a trace ID used their own
-            if expected_trace_id is not None:
-                allowed = allowed and (trace_id or str(job_id)) == str(
-                    expected_trace_id
-                )
+            allowed = _may_update(
+                current, trace_id or str(job_id), expected_status, expected_trace_id
+            )
             pipe.multi()
             if allowed:
                 pipe.hset(key, mapping=updates)

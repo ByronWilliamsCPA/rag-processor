@@ -163,8 +163,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed (`not_started`) after a few minutes and can be retried.
 - **jobs**: a gateway that stops during an upload or a retry no longer leaves jobs marked queued that were never put
   on a queue, and a failed save no longer leaves a stray batch record.
-- **jobs**: a brief loss of the Redis connection can no longer delete a finished file's results, leave a file or
-  batch stuck in Processing, or report a queued retry as refused.
+- **jobs**: a dropped Redis connection can no longer delete a finished file's results, leave a file or batch stuck in
+  Processing, or report a queued retry as refused. While Redis stays unreachable, a retry can still answer 503 although
+  the job was queued.
 - **jobs**: an earlier, given-up run of a file can no longer overwrite or fail its retry.
 - **jobs**: a running file is no longer marked failed because the clocks of the gateway and worker machines differ.
 
