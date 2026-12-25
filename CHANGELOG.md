@@ -129,6 +129,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   describe what the code and workflows do.
 - **pipelines**: an audio or video job that Prepare-Audio has lost is reported as "service not available, try again"
   instead of "service not set up".
+- **routing**: PDFs with a few scanned pages among text pages, searchable scans (a picture with an invisible OCR
+  text layer), cropped scans and PDFs whose fonts give no characters are now routed to OCR.
+- **routing**: slides, short letters and other documents with little text and nothing else to read are no longer
+  taken for scans.
+- **ingest**: PDFs with white space before their header are no longer refused at upload.
 
 ### Security
 
@@ -162,6 +167,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Frontend dependencies updated to clear all npm advisories, including axios 1.22.0 and Vite 8.4.4.
 - **frontend**: nginx writes request paths to its log without the query string, which can carry an access token on a
   WebSocket URL.
+- **routing**: warnings from the PDF parser no longer write text from uploaded files to the logs.
 
 ### Added
 
@@ -220,6 +226,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **tests**: an end-to-end test of upload, queue, worker, status and result, with the real gateway, worker and Redis
   and local stand-ins for Prepare-Doc, Prepare-Audio and Cloudflare Access (`tests/e2e`). The new `pipeline-e2e` CI
   job runs it and `CI Gate` requires it.
+- **routing**: `scripts/measure_routing.py` measures routing accuracy on a generated labelled set, or on a local
+  folder of files with a labels CSV, and `docs/guides/routing-accuracy.md` records the result: 88.0% on the
+  generated set, short of the 95% target. A test fails when a correctly routed sample regresses.
 
 ### Changed
 

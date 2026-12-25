@@ -102,7 +102,7 @@ Each PDF is read in a child process, so that a hostile or broken file cannot sta
 | `RAG_PROCESSOR_PDF_PROBE_MAX_PAGES` | Pages read to classify a PDF, spread evenly over the document | `10` |
 | `RAG_PROCESSOR_PDF_PROBE_TIMEOUT_SECONDS` | A PDF that takes longer to classify is rejected | `10` |
 | `RAG_PROCESSOR_PDF_PROBE_MEMORY_MB` | A PDF that needs more memory to classify is rejected, at least 256 | `384` |
-| `RAG_PROCESSOR_PDF_SCANNED_CHARS_THRESHOLD` | Fewer characters per page than this means scanned | `50` |
+| `RAG_PROCESSOR_PDF_SCANNED_CHARS_THRESHOLD` | Under this many characters per page, a PDF or page with a picture or no readable text is scanned | `50` |
 | `RAG_PROCESSOR_PDF_SCANNED_HIGH_CONFIDENCE_CHARS` | Below this, "scanned" is reported with high confidence | `10` |
 | `RAG_PROCESSOR_PDF_DIGITAL_HIGH_CONFIDENCE_CHARS` | Above this, "born digital" is reported with high confidence | `200` |
 

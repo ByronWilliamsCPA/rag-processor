@@ -108,7 +108,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """Mark every test with the name of its tier: `unit` or `integration`.
+    """Mark every test with its tier: `unit`, or `integration` (also for e2e).
 
     Runs before pytest applies `-m`, so `-m unit` selects all of tests/unit and not
     only the tests that carry the marker by hand.
@@ -117,8 +117,12 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         items (list[pytest.Item]): The collected tests, changed in place.
     """
     for item in items:
-        for tier in ("unit", "integration"):
-            if item.path.is_relative_to(TESTS_DIR / tier):
+        for directory, tier in (
+            ("unit", "unit"),
+            ("integration", "integration"),
+            ("e2e", "integration"),
+        ):
+            if item.path.is_relative_to(TESTS_DIR / directory):
                 item.add_marker(tier)
 
 
