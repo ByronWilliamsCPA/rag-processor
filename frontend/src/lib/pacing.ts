@@ -18,7 +18,7 @@
  *   take turns, news first, so that neither waits for ever. Checks also leave
  *   KEPT_FOR_NEWS turns of each minute unused;
  * - after a 429 on any request of the page, no turn for as long as the server
- *   asks.
+ *   asks, up to MAX_RETRY_AFTER_SECONDS.
  *
  * Other tabs, and other people behind the same address, count against the same
  * limit without being seen here. The pause after a 429 is what covers them.
@@ -40,6 +40,11 @@ export const BURST = 4
 export const KEPT_FOR_NEWS = 5
 /** Pause after a 429 that does not say how long. The server counts a minute. */
 export const DEFAULT_RETRY_AFTER_SECONDS = 60
+/**
+ * No pause is longer. Something in front of the server could ask for hours, or
+ * for longer than a timer can wait, and the panels would not update again.
+ */
+export const MAX_RETRY_AFTER_SECONDS = 300
 
 export type Urgency = 'now' | 'news' | 'routine'
 
@@ -198,7 +203,7 @@ function retryAfterSeconds(response: AxiosResponse): number {
   // The body repeats the header, which a page on another origin may not read
   const body = response.data as { retry_after?: unknown } | null | undefined
   const seconds = Number(response.headers['retry-after'] ?? body?.retry_after)
-  return seconds > 0 ? seconds : DEFAULT_RETRY_AFTER_SECONDS
+  return seconds > 0 ? Math.min(seconds, MAX_RETRY_AFTER_SECONDS) : DEFAULT_RETRY_AFTER_SECONDS
 }
 
 // The limit is shared, so a refused upload or download slows the panels too

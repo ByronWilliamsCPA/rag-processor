@@ -4,7 +4,8 @@
  * The REST API is the source of truth. WebSocket events only say that something
  * changed, which triggers a new request. The status is also polled: often while
  * there is no WebSocket connection, and now and then while there is one. All of
- * this stops once the batch is finished.
+ * this stops once the batch is finished, except that a request which failed is
+ * repeated until it is answered.
  *
  * Requests and new sockets of all panels take turns, see lib/pacing.ts. With
  * many panels open they therefore come less often than the intervals here.
@@ -84,7 +85,8 @@ export function useBatchStatus(batchId: string): UseBatchStatusReturn {
   const [error, setError] = useState<BatchStatusError | null>(null)
   const requestRef = useRef<ReturnType<typeof pacedTask> | null>(null)
   const eventTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  // Counts retries, to tell apart answers that were asked for before the last one
+  // Counts retries and refreshes, to tell apart answers that were asked for before
+  // the last one
   const revisionRef = useRef(0)
 
   useEffect(() => {
@@ -104,8 +106,9 @@ export function useBatchStatus(batchId: string): UseBatchStatusReturn {
       }
       try {
         const latest = await getBatch(batchId, controller.signal)
-        // #EDGE: Timing: an answer asked for before a retry would undo it, and a
-        // finished batch is not asked for again. The retry has queued a request.
+        // #EDGE: Timing: an answer asked for before a retry or a refresh may show
+        // what they are about to change, and a finished batch is not asked for
+        // again. Both have queued a request.
         // #VERIFY: drop it.
         if (controller.signal.aborted || revision !== revisionRef.current) return
         setBatch(latest)
@@ -128,7 +131,10 @@ export function useBatchStatus(batchId: string): UseBatchStatusReturn {
     }
   }, [batchId])
 
-  const refetch = useCallback(() => requestRef.current?.ask('now'), [])
+  const refetch = useCallback(() => {
+    revisionRef.current += 1
+    requestRef.current?.ask('now')
+  }, [])
 
   const isStopped = error?.isFinal === true || (batch !== null && isBatchFinished(batch.status))
 
@@ -158,11 +164,13 @@ export function useBatchStatus(batchId: string): UseBatchStatusReturn {
   // A failed request must be repeated soon even when connected, because the
   // event that caused it will not come again.
   const pollInterval = !isLive || error !== null ? POLL_INTERVAL_MS : LIVE_POLL_INTERVAL_MS
+  // Also for a finished batch that could not be refreshed: nothing else would ask
+  const isPolling = error ? !error.isFinal : !isStopped
   useEffect(() => {
-    if (isStopped) return
+    if (!isPolling) return
     const timer = setInterval(() => requestRef.current?.poll(), pollInterval)
     return () => clearInterval(timer)
-  }, [isStopped, pollInterval])
+  }, [isPolling, pollInterval])
 
   const applyRetriedJob = useCallback((job: BatchJob) => {
     // Shown until the request below answers. It also resumes the updates, which

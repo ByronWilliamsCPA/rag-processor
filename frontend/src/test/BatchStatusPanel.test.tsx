@@ -781,5 +781,71 @@ describe('BatchStatusPanel', () => {
       expect(row('long.pdf')).toHaveTextContent('Completed')
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     })
+
+    it.each([
+      [429, 'Too many requests. Waiting before trying again.'],
+      [500, 'Could not get the latest status. Trying again shortly.'],
+    ])(
+      'asks until it gets the real state of a finished batch after a %i',
+      async (status, message) => {
+        let isRefused = false
+        const requests = mockApi({
+          [GET_BATCH]: () => (isRefused ? { status } : reply),
+          // Someone else has retried the file, so the panel asks for the batch
+          [RETRY]: () => {
+            isRefused = true
+            return { status: 409 }
+          },
+        })
+        await renderPanel()
+        fireEvent.click(screen.getByRole('button', { name: 'Retry long.pdf' }))
+        await advance(0)
+        expect(screen.getByText(message)).toBeInTheDocument()
+
+        isRefused = false
+        reply = { body: batch([job({ filename: 'long.pdf' }), other]) }
+        // Past the minute that a 429 without a time pauses for, and the next turn
+        await advance(63 * SECOND)
+        expect(screen.queryByText(message)).not.toBeInTheDocument()
+        expect(row('long.pdf')).toHaveTextContent('Queued')
+        expect(FakeWebSocket.live).toHaveLength(1)
+
+        reply = {
+          body: batch([job({ filename: 'long.pdf', status: 'completed' }), other], {
+            status: 'completed',
+          }),
+        }
+        await advance(31 * SECOND)
+        const before = requests.length
+        await advance(60 * SECOND)
+        expect(requests).toHaveLength(before)
+      }
+    )
+
+    it('asks again when the file was not failed and an older answer arrives after that', async () => {
+      const running = job({ job_id: 'job-2', filename: 'other.pdf', status: 'processing' })
+      const failed = failedJob({ filename: 'long.pdf' })
+      const answers: Array<(answer: MockReply) => void> = []
+      mockApi({
+        [GET_BATCH]: () => new Promise<MockReply>((resolve) => answers.push(resolve)),
+        [RETRY]: { status: 409 },
+      })
+      await renderPanel()
+      answers[0]({ body: batch([failed, running]) })
+      await advance(0)
+      act(() => FakeWebSocket.latest.accept()) // asks again, no answer yet
+      await advance(0)
+
+      fireEvent.click(screen.getByRole('button', { name: 'Retry long.pdf' }))
+      await advance(0)
+      // Sent before the other retry: everything finished, this file failed
+      answers[1]({ body: batch([failed, other], { status: 'partial' }) })
+      await advance(2 * SECOND)
+
+      expect(answers).toHaveLength(3)
+      answers[2]({ body: batch([job({ filename: 'long.pdf' }), other]) })
+      await advance(0)
+      expect(row('long.pdf')).toHaveTextContent('Queued')
+    })
   })
 })

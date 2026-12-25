@@ -147,6 +147,19 @@ describe('after a 429', () => {
     expect(routine).toHaveLength(2)
   })
 
+  it.each(['86400', 'Infinity', '1e12'])(
+    'asks again after 5 minutes when told to wait %s seconds',
+    async (seconds) => {
+      await refuse({ headers: { 'retry-after': seconds } })
+      const urgent = ask(1, 'now')
+
+      await advance(5 * 60 * SECOND - 1)
+      expect(urgent).toEqual([])
+      await advance(1)
+      expect(urgent).toHaveLength(1)
+    }
+  )
+
   it('leaves other refusals alone', async () => {
     mockApi({ 'GET /x': { status: 503, headers: { 'retry-after': '7' } } })
     await expect(axios.get('/x')).rejects.toThrow()
