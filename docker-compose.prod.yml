@@ -55,7 +55,7 @@ services:
           cpus: '0.5'
           memory: 256M
 
-  worker:
+  worker: &worker
     volumes: !override
       - upload-data:/data/uploads
       - result-data:/data/results
@@ -65,9 +65,13 @@ services:
       RAG_PROCESSOR_LOG_LEVEL: ${LOG_LEVEL:-WARNING}
     deploy:
       resources:
+        # Per worker process.
         limits:
           cpus: '1.0'
           memory: 512M
+
+  # The worker that takes high priority jobs only needs the same overrides.
+  worker-priority: *worker
 
   redis:
     # Internal only in production.

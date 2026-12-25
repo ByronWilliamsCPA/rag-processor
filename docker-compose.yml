@@ -53,9 +53,13 @@ services:
       PREPARE_DOC_MAX_FILE_SIZE_MB: ${PREPARE_DOC_MAX_FILE_SIZE_MB:-50}
       PREPARE_AUDIO_MAX_FILE_SIZE_MB: ${PREPARE_AUDIO_MAX_FILE_SIZE_MB:-500}
 
-      # Sentry (error tracking)
-      # SENTRY_DSN: ${SENTRY_DSN:-}
-      # SENTRY_ENVIRONMENT: ${ENVIRONMENT:-development}
+      # Error reporting to Sentry: off until SENTRY_DSN is set. Empty values
+      # mean the defaults (see .env.example).
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-}
+      SENTRY_RELEASE: ${SENTRY_RELEASE:-}
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-}
+      SENTRY_PROFILES_SAMPLE_RATE: ${SENTRY_PROFILES_SAMPLE_RATE:-}
 
       # Cloudflare Access (authentication). This development stack turns it off so
       # `docker compose up` works without a Cloudflare account; every request is
@@ -164,9 +168,13 @@ services:
       - rag_processor-network
 
   # =============================================================================
-  # RQ Worker Service (Background Job Processing)
+  # RQ Worker Services (Background Job Processing)
   # =============================================================================
-  worker:
+  # Each worker process handles one job at a time, and one transcription can keep
+  # it busy for up to two hours. So two workers take every priority, and one more
+  # takes high priority jobs only, so that those never wait behind recordings.
+  # WORKER_REPLICAS and PRIORITY_WORKER_REPLICAS change the numbers.
+  worker: &worker
     build:
       context: .
       dockerfile: Dockerfile
@@ -175,9 +183,8 @@ services:
         # The release the checkout is at, for example 1.2.3 or v1.2.3.
         APP_VERSION: ${APP_VERSION:-}
     image: rag_processor:${VERSION:-latest}
-    container_name: rag_processor-worker
-    # Processes the high, default and low priority queues. It connects with the
-    # RAG_PROCESSOR_REDIS_* settings below.
+    # Takes from the high, default and low priority queues, in that order. It
+    # connects with the RAG_PROCESSOR_REDIS_* settings below.
     command: python -m rag_processor.queue.worker
 
     environment:
@@ -203,6 +210,12 @@ services:
       PREPARE_AUDIO_LANGUAGE: ${PREPARE_AUDIO_LANGUAGE:-en}
       PREPARE_DOC_MAX_FILE_SIZE_MB: ${PREPARE_DOC_MAX_FILE_SIZE_MB:-50}
       PREPARE_AUDIO_MAX_FILE_SIZE_MB: ${PREPARE_AUDIO_MAX_FILE_SIZE_MB:-500}
+      # Error reporting, as for the app.
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-}
+      SENTRY_RELEASE: ${SENTRY_RELEASE:-}
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-}
+      SENTRY_PROFILES_SAMPLE_RATE: ${SENTRY_PROFILES_SAMPLE_RATE:-}
 
     volumes:
       # Shared file storage with gateway
@@ -221,9 +234,21 @@ services:
 
     restart: unless-stopped
     user: "1000:1000"
+    # On stop, a worker finishes its job first. A job still running after this
+    # is killed, and another worker marks it failed a few minutes later.
+    stop_grace_period: 60s
+
+    deploy:
+      replicas: ${WORKER_REPLICAS:-2}
 
     networks:
       - rag_processor-network
+
+  worker-priority:
+    <<: *worker
+    command: python -m rag_processor.queue.worker --queues high
+    deploy:
+      replicas: ${PRIORITY_WORKER_REPLICAS:-1}
 
   # =============================================================================
   # Cloudflare Tunnel (Secure Ingress)
