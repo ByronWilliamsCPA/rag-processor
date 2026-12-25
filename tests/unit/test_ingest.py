@@ -302,6 +302,11 @@ class TestIngestEnqueue:
         # Upload directory for the batch must have been cleaned up on rollback.
         batch_dirs = [p for p in Path(temp_upload_dir).iterdir() if p.is_dir()]
         assert batch_dirs == []
+        # So the message must not say that the upload was taken
+        detail = response.json()["detail"]
+        assert "accepted" not in detail
+        assert "the files were not kept" in detail
+        assert "again" in detail
 
 
 class TestIngestHealth:
