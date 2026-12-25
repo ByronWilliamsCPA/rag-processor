@@ -35,6 +35,24 @@ _NOT_A_PAGE_BITS = 0b101
 _OLD_SMALLER_COPY = 2
 
 
+def _number(order: str, code: str, data: bytes, at: int) -> int:
+    """Read one unsigned integer.
+
+    Args:
+        order (str): Byte order, for `struct`.
+        code (str): Its `struct` format: H, I or Q.
+        data (bytes): Where to read.
+        at (int): Where it starts.
+
+    Returns:
+        int: The number.
+    """
+    return int.from_bytes(
+        data[at : at + struct.calcsize(f"={code}")],
+        "little" if order == "<" else "big",
+    )
+
+
 def count_pages(path: Path) -> int | None:
     """Count the pages of a TIFF.
 
@@ -67,14 +85,14 @@ def _count(file: BinaryIO, size: int) -> int | None:
     order = _BYTE_ORDERS.get(header[:2])
     if order is None or len(header) < 8:
         return None
-    (version,) = struct.unpack_from(f"{order}H", header, 2)
+    version = _number(order, "H", header, 2)
     # A directory is a count, that many entries, and where the next one starts
     if version == _CLASSIC:
         count_code, offset_code, entry_size, value_at = "H", "I", 12, 8
-        (offset,) = struct.unpack_from(f"{order}I", header, 4)
+        offset = _number(order, "I", header, 4)
     elif version == _BIG and len(header) == 16:
         count_code, offset_code, entry_size, value_at = "Q", "Q", 20, 12
-        (offset,) = struct.unpack_from(f"{order}Q", header, 8)
+        offset = _number(order, "Q", header, 8)
     else:
         return None
     count_size = struct.calcsize(f"={count_code}")
@@ -91,7 +109,7 @@ def _count(file: BinaryIO, size: int) -> int | None:
         raw = file.read(count_size)
         if len(raw) < count_size:
             break
-        (entries,) = struct.unpack(f"{order}{count_code}", raw)
+        entries = _number(order, count_code, raw, 0)
         if entries > _MAX_ENTRIES:
             break
         table = file.read(entries * entry_size + offset_size)
@@ -101,9 +119,7 @@ def _count(file: BinaryIO, size: int) -> int | None:
             _marks_another_kind(table, start, order, value_at)
             for start in range(0, entries * entry_size, entry_size)
         )
-        (offset,) = struct.unpack_from(
-            f"{order}{offset_code}", table, entries * entry_size
-        )
+        offset = _number(order, offset_code, table, entries * entry_size)
     return pages
 
 
@@ -119,11 +135,11 @@ def _marks_another_kind(table: bytes, start: int, order: str, value_at: int) -> 
     Returns:
         bool: True for a thumbnail or mask.
     """
-    tag, kind = struct.unpack_from(f"{order}HH", table, start)
+    tag = _number(order, "H", table, start)
     if tag not in (_NEW_SUBFILE_TYPE, _OLD_SUBFILE_TYPE):
         return False
-    code = "H" if kind == _SHORT else "I"
-    (value,) = struct.unpack_from(f"{order}{code}", table, start + value_at)
+    code = "H" if _number(order, "H", table, start + 2) == _SHORT else "I"
+    value = _number(order, code, table, start + value_at)
     if tag == _NEW_SUBFILE_TYPE:
         return bool(value & _NOT_A_PAGE_BITS)
     return value == _OLD_SMALLER_COPY
