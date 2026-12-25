@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
@@ -34,6 +35,14 @@ _UNKNOWN = "application/octet-stream"
 _PDF_HEADER = b"%PDF-"
 # How far into a file PDF readers look for the header.
 _PDF_HEADER_WINDOW = 1024
+# How a PDF opens: the header line, comment lines, then the first object. White
+# space, a byte order mark or a few bytes of junk may stand in front.
+_PDF_OPENING = re.compile(
+    rb"(?:\xef\xbb\xbf)?\s*(?s:.{0,8}?)%PDF-\d\.\d[^\r\n]*[\r\n]\s*"
+    rb"(?:%[^\r\n]*[\r\n]\s*)*\d+\s+\d+\s+obj\b"
+)
+# How every complete PDF ends.
+_PDF_ENDING = re.compile(rb"startxref\s+\d+\s+%%EOF\s*\Z")
 
 # Folder that holds the main part of each Office Open XML package type.
 _OFFICE_TYPES: dict[bytes, str] = {
@@ -151,12 +160,39 @@ def _canonical_type(answer: str, stream: BinaryIO, filename: str | None) -> str:
     # calls Markdown with a code sample Python or HTML, notes that start with
     # "From:" an email, and a small JSON or SVG example by that name. The user's
     # extension is better evidence, as long as the content really is text. PDF is
-    # the one other format we accept that can consist of ASCII characters only.
-    # #VERIFY: test_text_extension_does_not_relabel_other_content.
+    # the one other format we accept that can consist of ASCII characters only,
+    # and libmagic calls any text a PDF that mentions "%PDF-" in its first 1024
+    # bytes. So such a file stays a PDF only if it is built like one.
+    # #VERIFY: test_text_extension_does_not_relabel_other_content and
+    # TestTextThatMentionsPdf.
     declared = _TEXT_TYPES_BY_EXTENSION.get(Path(filename or "").suffix.lower())
-    if declared and charset != "binary" and mime_type != _PDF:
+    if not declared or charset == "binary":
+        return mime_type
+    if mime_type != _PDF:
         return declared if _is_text(stream, charset) else _UNKNOWN
+    if _is_text(stream, charset) and not _is_built_like_a_pdf(stream):
+        return declared
     return mime_type
+
+
+def _is_built_like_a_pdf(stream: BinaryIO) -> bool:
+    """Tell a PDF from text that mentions the PDF header.
+
+    A PDF has its header line and first object at the start, or, if more than a
+    few bytes stand in front of the header, at least ends as PDFs do.
+
+    Args:
+        stream (BinaryIO): The file content, seekable.
+
+    Returns:
+        bool: True if the file opens or ends like a PDF.
+    """
+    stream.seek(0)
+    if _PDF_OPENING.match(stream.read(_PDF_HEADER_WINDOW)):
+        return True
+    size = stream.seek(0, os.SEEK_END)
+    stream.seek(max(0, size - _PDF_HEADER_WINDOW))
+    return _PDF_ENDING.search(stream.read()) is not None
 
 
 def _starts_like_zip(stream: BinaryIO) -> bool:

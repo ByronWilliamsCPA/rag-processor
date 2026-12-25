@@ -112,6 +112,9 @@ class TestRealFileTypes:
             ("py.md", samples.MARKDOWN_WITH_PYTHON, "text/markdown", "document"),
             ("js.md", samples.MARKDOWN_WITH_SCRIPT, "text/markdown", "document"),
             ("py.txt", samples.MARKDOWN_WITH_PYTHON, "text/plain", "document"),
+            ("n.md", b"Files start with %PDF-1.7.\n", "text/markdown", "document"),
+            ("n.txt", b"Files start with %PDF-1.7.\n", "text/plain", "document"),
+            ("n.csv", b"header,%PDF-1.4\n", "text/csv", "document"),
         ],
         ids=[
             "wav",
@@ -135,6 +138,9 @@ class TestRealFileTypes:
             "markdown-with-python",
             "markdown-with-js",
             "txt-with-python",
+            "markdown-quoting-pdf",
+            "txt-quoting-pdf",
+            "csv-quoting-pdf",
         ],
     )
     def test_accepted_with_canonical_type(

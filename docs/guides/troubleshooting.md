@@ -189,7 +189,9 @@ instead. A refused file is not stored and does not appear in the batch.
 
 - **"PDF is damaged and cannot be read. Export it again and upload the new file."**
 
-  Make a new PDF from the original document.
+  Make a new PDF from the original document. A `.txt`, `.md` or `.csv` file that only mentions
+  `%PDF-` is read as text. One that holds a PDF itself is treated as a PDF, so give it the ending
+  `.pdf`, or remove the pasted PDF code from your note.
 
 - **"PDF has no pages"**
 
