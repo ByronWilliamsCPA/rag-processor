@@ -181,9 +181,9 @@ paper size the same way up (A4, letter or legal) still covers at least 78% of th
 than a tenth of one. A sideways sheet fitted onto an upright page covers only about 60%. The 50 characters are the
 setting `pdf_scanned_chars_threshold`.
 
-The search for pages outside the sample has limits. It misses a scanned page whose content stream is long, as with an
-OCR text layer, or whose picture is stored inside that stream. When many pages qualify, for example because a tool
-wrapped every page in a form, it reads only 10 of them. In files of more than about 1,000 pages it checks only 1,000.
+The search for pages outside the sample has limits. It misses a scanned page whose content stream, or that of a form
+it draws, is long, as with an OCR text layer, or whose picture is stored inside the stream. When more than 10 pages
+qualify it reads 10 of them, and in files of more than about 1,000 pages it checks only 1,000.
 
 ## What a generated set cannot prove
 
