@@ -90,6 +90,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **logging**: Cloudflare Access tokens in WebSocket query strings are redacted from the API server's log.
 - **frontend**: the UI is served with a content security policy and the security headers on every response.
 - Frontend dependencies updated to clear all npm advisories, including axios 1.22.0 and Vite 8.4.4.
+- **frontend**: nginx writes request paths to its log without the query string, which can carry an access token on a
+  WebSocket URL.
 
 ### Added
 
