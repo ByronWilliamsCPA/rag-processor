@@ -7,9 +7,8 @@
 import { useCallback, useEffect, useRef } from 'react';
 import axios from 'axios';
 import { useAuthStore } from '@/store/authStore';
-import type { User } from '@/types/auth';
-
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+import { apiUrl } from '@/lib/api';
+import { parseUser } from '@/lib/user';
 
 /**
  * Hook to manage authentication state.
@@ -32,12 +31,16 @@ export function useAuth() {
     abortControllerRef.current = new AbortController();
 
     try {
-      const response = await axios.get<User>(`${API_URL}/api/v1/user/me`, {
+      const response = await axios.get<unknown>(apiUrl('/api/v1/user/me'), {
         withCredentials: true,
         signal: abortControllerRef.current.signal,
         timeout: 10000, // 10 second timeout
       });
-      setUser(response.data);
+      const currentUser = parseUser(response.data);
+      setUser(currentUser);
+      if (!currentUser) {
+        setError('The server did not return a user');
+      }
     } catch (err) {
       // Ignore abort errors from cleanup
       if (axios.isCancel(err)) {

@@ -40,12 +40,7 @@ test.describe('Authentication Flow', () => {
     );
 
     // In bypass mode, should show dev@localhost
-    const userEmail = page.locator('.user-email');
-    const isVisible = await userEmail.isVisible().catch(() => false);
-
-    if (isVisible) {
-      await expect(userEmail).toContainText('@');
-    }
+    await expect(page.locator('.user-email')).toHaveText('dev@localhost');
   });
 
   test('should show not authenticated when no user', async ({ page }) => {

@@ -4,6 +4,8 @@
 
 import { defineConfig, devices } from '@playwright/test';
 
+const baseURL = process.env.BASE_URL || 'http://localhost:3000';
+
 export default defineConfig({
   testDir: './e2e',
   fullyParallel: true,
@@ -13,7 +15,7 @@ export default defineConfig({
   reporter: 'html',
 
   use: {
-    baseURL: process.env.BASE_URL || 'http://localhost:3000',
+    baseURL,
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',
   },
@@ -25,10 +27,11 @@ export default defineConfig({
     },
   ],
 
-  // Start the dev server before running tests
+  // Start the dev server before running tests. A server that already answers at
+  // BASE_URL is used as it is, which also covers the production image.
   webServer: {
-    command: 'npm run dev',
-    url: 'http://localhost:3000',
+    command: `npm run dev -- --port ${new URL(baseURL).port || 80} --strictPort`,
+    url: baseURL,
     reuseExistingServer: !process.env.CI,
     timeout: 60 * 1000,
   },
