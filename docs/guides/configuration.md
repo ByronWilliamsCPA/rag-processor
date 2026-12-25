@@ -50,6 +50,12 @@ the `Host` header the API receives, or is listed in `RAG_PROCESSOR_CORS_ALLOWED_
 the browser's `Host` header including the port (nginx: `proxy_set_header Host $http_host`), or the public origin must be
 listed. Requests without an `Origin` header, such as from `curl`, are not affected.
 
+## Error reporting
+
+Set `SENTRY_DSN` and install the `monitoring` extra to report unhandled errors and error log entries to Sentry.
+`SENTRY_ENVIRONMENT`, `SENTRY_RELEASE`, `SENTRY_TRACES_SAMPLE_RATE` and `SENTRY_PROFILES_SAMPLE_RATE` (both `0.1` by
+default) are optional. Request bodies, query strings, cookies and tokens are not sent.
+
 ## Configuration File
 
 Create a `.env` file in your project root:

@@ -8,6 +8,7 @@ configures a fully wired FastAPI application with:
 - CORS middleware for frontend integration (single source of truth)
 - Security middleware (headers, rate limiting, SSRF prevention)
 - Cloudflare Access authentication middleware
+- Optional error reporting to Sentry
 - A Redis pub/sub -> WebSocket bridge for real-time batch events
 - The centralized exception hierarchy mapped to HTTP responses
 
@@ -42,6 +43,7 @@ from rag_processor.core.exceptions import (
 )
 from rag_processor.core.pipeline_config import get_pipeline_config
 from rag_processor.core.redis import close_redis_pools
+from rag_processor.core.sentry import init_sentry
 from rag_processor.middleware import (
     CORRELATION_ID_HEADER,
     REQUEST_ID_HEADER,
@@ -347,6 +349,9 @@ def create_app() -> FastAPI:
     Returns:
         FastAPI: A fully configured FastAPI application.
     """
+    # First, because the Sentry integrations hook into route registration.
+    init_sentry()
+
     app = FastAPI(
         title="RAG Processor Gateway",
         description="API Gateway for RAG file ingestion pipeline",

@@ -257,39 +257,6 @@ class CorrelationMiddleware(BaseHTTPMiddleware):
                 _span_id_ctx.reset(span_token)
 
 
-def configure_sentry_correlation() -> None:
-    """Configure Sentry to include correlation IDs in error reports.
-
-    Call this after initializing Sentry to automatically include
-    correlation context in all error reports.
-
-    Example:
-        >>> import sentry_sdk
-        >>> sentry_sdk.init(dsn="...")
-        >>> configure_sentry_correlation()
-    """
-    import sentry_sdk
-
-    def before_send(event, hint):  # noqa: ARG001
-        """Add correlation IDs to Sentry events."""
-        correlation_id = _correlation_id_ctx.get()
-        request_id = _request_id_ctx.get()
-        trace_id = _trace_id_ctx.get()
-
-        if correlation_id or request_id or trace_id:
-            event.setdefault("tags", {})
-            if correlation_id:
-                event["tags"]["correlation_id"] = correlation_id
-            if request_id:
-                event["tags"]["request_id"] = request_id
-            if trace_id:
-                event["tags"]["trace_id"] = trace_id
-
-        return event
-
-    sentry_sdk.get_current_scope().add_error_processor(before_send)
-
-
 # Export public API
 __all__ = [
     "CORRELATION_ID_HEADER",
@@ -297,7 +264,6 @@ __all__ = [
     "SPAN_ID_HEADER",
     "TRACE_ID_HEADER",
     "CorrelationMiddleware",
-    "configure_sentry_correlation",
     "correlation_context_processor",
     "generate_correlation_id",
     "get_correlation_id",
