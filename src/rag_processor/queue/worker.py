@@ -183,6 +183,9 @@ class PipelineWorker(Worker):
         on_roll (bool): Whether this worker is expected to keep running, so that
             its silence counts as a loss.
         **kwargs (Any): As for `rq.Worker`.
+
+    Attributes:
+        reports_errors (bool): Whether this process sends error reports.
     """
 
     # Set by main(). Reading a job's personal values costs two Redis calls.
