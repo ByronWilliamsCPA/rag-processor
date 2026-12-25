@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
+import ipaddress
 import time
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Response, WebSocket
 from fastapi.testclient import TestClient
+from starlette.requests import HTTPConnection
+from starlette.testclient import WebSocketDenialResponse
+from starlette.websockets import WebSocketDisconnect
 
 from rag_processor.middleware.security import (
     RateLimitMiddleware,
@@ -63,6 +66,20 @@ class TestSecurityHeadersMiddleware:
         response = client.get("/test")
         assert "content-security-policy" in response.headers
         assert "default-src 'self'" in response.headers["content-security-policy"]
+
+    def test_policy_set_by_an_endpoint_is_kept(self) -> None:
+        app = _bare_app()
+
+        @app.get("/own-policy")
+        async def own_policy() -> Response:
+            return Response(headers={"Content-Security-Policy": "script-src blob:"})
+
+        app.add_middleware(SecurityHeadersMiddleware)
+        response = TestClient(app).get("/own-policy")
+        assert response.headers.get_list("content-security-policy") == [
+            "script-src blob:"
+        ]
+        assert response.headers["x-content-type-options"] == "nosniff"
 
     def test_referrer_policy_present(self, client: TestClient) -> None:
         response = client.get("/test")
@@ -196,101 +213,127 @@ class TestRateLimitMiddleware:
         assert "ip-a" in mw.requests
 
 
+PROXY = "172.25.0.3"
+PROXY_NETWORK = ipaddress.ip_network("172.25.0.0/16")
+
+
 class TestRateLimitClientIp:
     """Tests for proxy-aware client IP resolution (rate-limit key)."""
 
-    def _mw(self, **kwargs: object) -> RateLimitMiddleware:
-        return RateLimitMiddleware(FastAPI(), **kwargs)  # type: ignore[arg-type]
-
-    def _req(
+    def _client_ip(
         self,
-        headers: dict[str, str] | None = None,
-        client_host: str | None = "1.2.3.4",
-    ) -> MagicMock:
-        req = MagicMock()
-        req.headers = headers or {}
-        if client_host is None:
-            req.client = None
-        else:
-            req.client = MagicMock()
-            req.client.host = client_host
-        return req
-
-    def test_uses_peer_when_proxy_not_trusted(self) -> None:
-        mw = self._mw(trust_proxy_headers=False)
-        # Header present but must be ignored when proxy is not trusted (anti-spoof).
-        req = self._req(headers={"CF-Connecting-IP": "9.9.9.9"}, client_host="1.2.3.4")
-        assert mw._get_client_ip(req) == "1.2.3.4"
-
-    def test_uses_header_when_proxy_trusted(self) -> None:
-        mw = self._mw(trust_proxy_headers=True)
-        req = self._req(headers={"CF-Connecting-IP": "9.9.9.9"}, client_host="1.2.3.4")
-        assert mw._get_client_ip(req) == "9.9.9.9"
-
-    def test_takes_first_entry_of_forwarded_list(self) -> None:
-        mw = self._mw(trust_proxy_headers=True, client_ip_header="X-Forwarded-For")
-        req = self._req(
-            headers={"X-Forwarded-For": "9.9.9.9, 10.0.0.1"},
-            client_host="1.2.3.4",
+        *header_lines: str,
+        peer: str | None = PROXY,
+        header: str = "X-Forwarded-For",
+    ) -> str:
+        """Resolve the client IP of a request, trusting 172.25.0.0/16."""
+        mw = RateLimitMiddleware(
+            FastAPI(), trusted_proxies=[PROXY_NETWORK], client_ip_header=header
         )
-        assert mw._get_client_ip(req) == "9.9.9.9"
-
-    def test_falls_back_to_peer_when_trusted_header_missing(self) -> None:
-        mw = self._mw(trust_proxy_headers=True)
-        req = self._req(headers={}, client_host="1.2.3.4")
-        assert mw._get_client_ip(req) == "1.2.3.4"
-
-    def test_falls_back_to_peer_when_leading_forwarded_entry_blank(self) -> None:
-        # A blank leading entry must NOT become the rate-limit key ("");
-        # fall back to the peer address instead.
-        mw = self._mw(trust_proxy_headers=True, client_ip_header="X-Forwarded-For")
-        req = self._req(
-            headers={"X-Forwarded-For": ", 10.0.0.1"},
-            client_host="1.2.3.4",
+        connection = HTTPConnection(
+            {
+                "type": "http",
+                "headers": [
+                    (header.lower().encode(), line.encode()) for line in header_lines
+                ],
+                "client": (peer, 40000) if peer else None,
+            }
         )
-        assert mw._get_client_ip(req) == "1.2.3.4"
+        return mw._get_client_ip(connection)
 
-    def test_unknown_when_no_client_and_no_header(self) -> None:
-        mw = self._mw(trust_proxy_headers=False)
-        req = self._req(headers={}, client_host=None)
-        assert mw._get_client_ip(req) == "unknown"
+    def test_header_from_a_trusted_proxy_is_used(self) -> None:
+        assert self._client_ip("9.9.9.9", header="CF-Connecting-IP") == "9.9.9.9"
+
+    def test_header_from_anyone_else_is_ignored(self) -> None:
+        assert self._client_ip("9.9.9.9", peer="1.2.3.4") == "1.2.3.4"
+
+    def test_no_proxy_is_trusted_by_default(self) -> None:
+        mw = RateLimitMiddleware(FastAPI())
+        connection = HTTPConnection(
+            {
+                "type": "http",
+                "headers": [(b"cf-connecting-ip", b"9.9.9.9")],
+                "client": ("127.0.0.1", 40000),
+            }
+        )
+        assert mw._get_client_ip(connection) == "127.0.0.1"
+
+    def test_ipv4_proxy_on_a_dual_stack_socket_is_recognised(self) -> None:
+        assert self._client_ip("9.9.9.9", peer=f"::ffff:{PROXY}") == "9.9.9.9"
+
+    def test_ipv6_client(self) -> None:
+        assert self._client_ip("2001:db8::1") == "2001:db8::1"
+
+    def test_ipv6_proxy_network(self) -> None:
+        mw = RateLimitMiddleware(
+            FastAPI(), trusted_proxies=[ipaddress.ip_network("fd00::/8")]
+        )
+        connection = HTTPConnection(
+            {
+                "type": "http",
+                "headers": [(b"cf-connecting-ip", b"2001:db8::1")],
+                "client": ("fd00::5", 40000),
+            }
+        )
+        assert mw._get_client_ip(connection) == "2001:db8::1"
+
+    @pytest.mark.parametrize(
+        "header_lines",
+        [
+            ("9.9.9.9, 172.25.0.4",),
+            # The client sent its own header; the proxy appended the real address.
+            ("6.6.6.6, 9.9.9.9",),
+            ("6.6.6.6, 9.9.9.9, 172.25.0.4",),
+            ("6.6.6.6", "9.9.9.9"),
+        ],
+    )
+    def test_last_untrusted_hop_of_a_forwarded_list_is_the_client(
+        self, header_lines: tuple[str, ...]
+    ) -> None:
+        assert self._client_ip(*header_lines) == "9.9.9.9"
+
+    def test_request_that_starts_on_a_trusted_host_keeps_its_address(self) -> None:
+        assert self._client_ip("172.25.0.9, 172.25.0.4") == "172.25.0.9"
+
+    @pytest.mark.parametrize(
+        "header_lines",
+        [(), ("",), (", 172.25.0.4",), ("not-an-ip, 172.25.0.4",), ("not-an-ip",)],
+    )
+    def test_unusable_header_falls_back_to_the_peer(
+        self, header_lines: tuple[str, ...]
+    ) -> None:
+        """Arbitrary text must never become a key of the tracking table."""
+        assert self._client_ip(*header_lines) == PROXY
+
+    def test_unknown_when_no_client(self) -> None:
+        assert self._client_ip("9.9.9.9", peer=None) == "unknown"
 
     def test_rate_limit_keys_per_forwarded_ip(self) -> None:
-        """With proxy trust, distinct CF-Connecting-IP values are limited apart."""
+        """Behind a trusted proxy, distinct clients are limited apart."""
         app = _bare_app()
         app.add_middleware(
-            RateLimitMiddleware,
-            requests_per_minute=1,
-            burst_size=100,
-            trust_proxy_headers=True,
-            client_ip_header="CF-Connecting-IP",
+            RateLimitMiddleware, requests_per_minute=1, trusted_proxies=[PROXY_NETWORK]
         )
-        client = TestClient(app)
+        client = TestClient(app, client=(PROXY, 40000))
 
-        # Same forwarded IP twice -> second is limited.
-        assert (
-            client.get("/test", headers={"CF-Connecting-IP": "9.9.9.9"}).status_code
-            == 200
-        )
-        assert (
-            client.get("/test", headers={"CF-Connecting-IP": "9.9.9.9"}).status_code
-            == 429
-        )
-        # A different forwarded IP is tracked independently.
-        assert (
-            client.get("/test", headers={"CF-Connecting-IP": "8.8.8.8"}).status_code
-            == 200
-        )
+        statuses = [
+            client.get("/test", headers={"CF-Connecting-IP": ip}).status_code
+            for ip in ("9.9.9.9", "9.9.9.9", "8.8.8.8")
+        ]
+        assert statuses == [200, 429, 200]
 
-    def test_falls_back_to_peer_when_forwarded_entry_is_not_an_ip(self) -> None:
-        # A non-IP leading entry (e.g. a misconfigured upstream forwarding a
-        # token) must not become the rate-limit key; fall back to the peer.
-        mw = self._mw(trust_proxy_headers=True, client_ip_header="X-Forwarded-For")
-        req = self._req(
-            headers={"X-Forwarded-For": "not-an-ip, 10.0.0.1"},
-            client_host="1.2.3.4",
+    def test_changing_the_header_does_not_evade_the_limit(self) -> None:
+        app = _bare_app()
+        app.add_middleware(
+            RateLimitMiddleware, requests_per_minute=1, trusted_proxies=[PROXY_NETWORK]
         )
-        assert mw._get_client_ip(req) == "1.2.3.4"
+        client = TestClient(app, client=("1.2.3.4", 40000))
+
+        statuses = [
+            client.get("/test", headers={"CF-Connecting-IP": ip}).status_code
+            for ip in ("9.9.9.9", "8.8.8.8")
+        ]
+        assert statuses == [200, 429]
 
     def test_table_bounded_under_distinct_ip_flood(self) -> None:
         """max_tracked_ips is enforced on insert, not only at periodic cleanup.
@@ -299,28 +342,86 @@ class TestRateLimitClientIp:
         IP, so a burst of distinct IPs must not grow the tracking table without
         limit between the time-gated cleanup cycles.
         """
-        mw = self._mw(
-            trust_proxy_headers=True,
-            client_ip_header="CF-Connecting-IP",
+        # Large interval so the periodic cleanup never runs during the test; the
+        # inline cap is the only thing that can bound the table.
+        mw = RateLimitMiddleware(
+            _bare_app(),
+            trusted_proxies=[PROXY_NETWORK],
             max_tracked_ips=5,
-            # Large interval so the periodic cleanup never runs during the test;
-            # the inline cap is the only thing that can bound the table.
             cleanup_interval=10_000,
         )
+        client = TestClient(mw, client=(PROXY, 40000))
+        for i in range(50):
+            client.get("/test", headers={"CF-Connecting-IP": f"10.0.0.{i}"})
 
-        async def _drive() -> None:
-            call_next = AsyncMock(return_value=MagicMock())
-            for i in range(50):
-                req = self._req(
-                    headers={"CF-Connecting-IP": f"10.0.0.{i}"},
-                    client_host="1.2.3.4",
-                )
-                await mw.dispatch(req, call_next)
+        assert set(mw.requests) == {f"10.0.0.{i}" for i in range(45, 50)}
 
-        asyncio.run(_drive())
 
-        # The table never exceeds the configured cap despite 50 distinct IPs.
-        assert len(mw.requests) <= 5
+class TestRateLimitScope:
+    """Which connections count against the limit."""
+
+    @pytest.fixture
+    def app(self) -> FastAPI:
+        app = _bare_app()
+
+        @app.get("/health")
+        @app.get("/health/live")
+        @app.get("/healthcheck")
+        async def probe() -> dict[str, bool]:
+            return {"ok": True}
+
+        @app.websocket("/ws")
+        async def accept(websocket: WebSocket) -> None:
+            await websocket.accept()
+            await websocket.close()
+
+        app.add_middleware(RateLimitMiddleware, requests_per_minute=2)
+        return app
+
+    @pytest.mark.parametrize("path", ["/health", "/health/live"])
+    def test_health_probes_are_never_limited(self, app: FastAPI, path: str) -> None:
+        client = TestClient(app)
+        assert {client.get(path).status_code for _ in range(20)} == {200}
+        # Nor do they use up the budget of other requests from the same address.
+        assert client.get("/test").status_code == 200
+
+    def test_exemption_covers_only_the_health_routes(self, app: FastAPI) -> None:
+        client = TestClient(app)
+        statuses = [client.get("/healthcheck").status_code for _ in range(3)]
+        assert statuses == [200, 200, 429]
+
+    def test_websocket_upgrades_share_the_budget(self, app: FastAPI) -> None:
+        client = TestClient(app)
+        assert client.get("/test").status_code == 200
+        with client.websocket_connect("/ws"):
+            pass
+
+        with (
+            pytest.raises(WebSocketDenialResponse) as denied,
+            client.websocket_connect("/ws"),
+        ):
+            pass
+        assert denied.value.status_code == 429
+        assert denied.value.headers["retry-after"] == "60"
+        assert client.get("/test").status_code == 429
+
+    def test_websocket_is_closed_if_the_server_cannot_send_a_response(
+        self, app: FastAPI
+    ) -> None:
+        async def without_extensions(scope, receive, send) -> None:
+            await app({**scope, "extensions": None}, receive, send)
+
+        client = TestClient(without_extensions)
+        for _ in range(2):
+            with client.websocket_connect("/ws"):
+                pass
+        with (
+            pytest.raises(WebSocketDisconnect) as closed,
+            client.websocket_connect("/ws"),
+        ):
+            pass
+        assert not isinstance(closed.value, WebSocketDenialResponse)
+        assert closed.value.code == 1008
 
 
 # ---------------------------------------------------------------------------
@@ -520,6 +621,18 @@ class TestAddSecurityMiddleware:
         client = TestClient(app)
         response = client.get("/test")
         assert response.status_code == 200
+
+    def test_origins_and_hosts_keep_headers_on_rejections(self) -> None:
+        """Layers that reject a request sit inside the ones that add headers."""
+        app = _bare_app()
+        config = SecurityConfig(
+            allowed_hosts=["api.example"], allowed_origins=["http://ui.example"]
+        )
+        add_security_middleware(app, config)
+        response = TestClient(app).get("/test", headers={"Origin": "http://ui.example"})
+        assert response.status_code == 400
+        assert response.headers["access-control-allow-origin"] == "http://ui.example"
+        assert response.headers["x-content-type-options"] == "nosniff"
 
     def test_with_ssrf_prevention_disabled(self) -> None:
         app = _bare_app()

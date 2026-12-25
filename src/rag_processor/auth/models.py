@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 UTC = timezone.utc  # noqa: UP017
 
@@ -35,6 +35,10 @@ class TokenClaims(BaseModel):
 
     Follows Cloudflare Access JWT structure.
     See: https://developers.cloudflare.com/cloudflare-one/identity/authorization-cookie/validating-json/
+
+    Only claims the gateway uses are declared; others are ignored. In particular
+    ``custom`` holds whatever the identity provider sends (strings, lists,
+    numbers), so validating it here could only lock out valid users.
     """
 
     # Standard JWT claims
@@ -49,10 +53,29 @@ class TokenClaims(BaseModel):
     email: str = Field(..., description="User's email address")
     type: str | None = Field(None, description="Token type (app)")
     identity_nonce: str | None = Field(None, description="Identity nonce")
-    custom: dict[str, str] | None = Field(None, description="Custom SAML attributes")
 
     # Group claims (from identity provider)
     groups: list[str] = Field(default_factory=list, description="User's groups")
+
+    @field_validator("groups", mode="before")
+    @classmethod
+    def keep_group_names(cls, value: object) -> list[str]:
+        """Keep the group names of a claim whose shape the gateway cannot control.
+
+        Some identity providers send objects instead of names. Groups are shown to
+        the user and grant nothing, so entries that are not names are dropped
+        rather than failing the whole token.
+
+        Args:
+            value (object): The raw claim.
+
+        Returns:
+            list[str]: The entries that are strings.
+        """
+        if not isinstance(value, list):
+            return []
+        entries: list[object] = value
+        return [entry for entry in entries if isinstance(entry, str)]
 
     def to_user(self) -> CloudflareUser:
         """Convert token claims to CloudflareUser model.

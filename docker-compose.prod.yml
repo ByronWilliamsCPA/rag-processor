@@ -31,6 +31,19 @@ services:
       RAG_PROCESSOR_CLOUDFLARE_AUDIENCE_TAG: ${CLOUDFLARE_AUDIENCE_TAG:?CLOUDFLARE_AUDIENCE_TAG must be set in production}
       # Same origin behind nginx unless a deployment says otherwise.
       RAG_PROCESSOR_CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-[]}
+      # The app refuses to start if authentication is ever turned off.
+      RAG_PROCESSOR_ENVIRONMENT: production
+      # The API schema and its viewers need no sign-in.
+      RAG_PROCESSOR_DOCS_ENABLED: "false"
+      # Requests arrive from the frontend's nginx, which appends the address it
+      # saw to X-Forwarded-For. Without this, everyone shares one rate limit.
+      # The default is where Docker usually puts its networks; set the variable
+      # if this stack's network is elsewhere.
+      RAG_PROCESSOR_RATE_LIMIT_TRUSTED_PROXIES: ${RATE_LIMIT_TRUSTED_PROXIES:-["172.16.0.0/12"]}
+      RAG_PROCESSOR_RATE_LIMIT_CLIENT_IP_HEADER: X-Forwarded-For
+      # Lets uvicorn take the original scheme from the proxy, for HSTS and
+      # redirects.
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-172.16.0.0/12}
 
     deploy:
       replicas: ${REPLICAS:-2}

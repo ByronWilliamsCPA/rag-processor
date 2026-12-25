@@ -521,7 +521,7 @@
           "root"
         ],
         "summary": "API information",
-        "description": "Returns basic API metadata including the service name, version, and the path to the interactive OpenAPI docs. Requires Cloudflare Access authentication when `CLOUDFLARE_ENABLED=true`.",
+        "description": "Returns basic API metadata including the service name, version, and, if enabled, the path to the interactive OpenAPI docs. Requires Cloudflare Access authentication when `CLOUDFLARE_ENABLED=true`.",
         "operationId": "root__get",
         "responses": {
           "200": {
