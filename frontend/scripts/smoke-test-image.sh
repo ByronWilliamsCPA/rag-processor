@@ -64,8 +64,14 @@ expect_seen() {
   [ "$value" = "$2" ] || fail "backend saw $1 = '${value}', expected '$2'"
 }
 
+# The whole policy: matching parts of it would let a directive that blocks the app,
+# or one that allows inline scripts, pass unnoticed. No browser runs here to tell.
+csp="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; \
+font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; \
+frame-ancestors 'none'"
+
 expect_security_headers() {
-  expect_header content-security-policy "default-src 'self';*frame-ancestors 'none'" "$1"
+  expect_header content-security-policy "$csp" "$1"
   expect_header x-frame-options DENY "$1"
   expect_header x-content-type-options nosniff "$1"
   expect_header referrer-policy strict-origin-when-cross-origin "$1"
