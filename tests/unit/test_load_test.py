@@ -156,6 +156,7 @@ def test_simulated_users_ask_as_often_as_the_web_ui(
         ("MAX_PER_SECOND", load_test.UI_MAX_PER_SECOND),
         ("KEPT_FOR_NEWS", load_test.UI_KEPT_FOR_NEWS),
         ("DEFAULT_RETRY_AFTER_SECONDS", load_test.UI_RETRY_AFTER_SECONDS),
+        ("MAX_RETRY_AFTER_SECONDS", load_test.UI_MAX_RETRY_AFTER_SECONDS),
     ],
 )
 def test_simulated_pages_share_the_limits_of_the_web_ui(
@@ -448,7 +449,16 @@ def test_routine_checks_leave_turns_of_each_minute_for_news() -> None:
     assert pacer.delay(159.0, load_test.Urgency.NEWS) == 0
 
 
-@pytest.mark.parametrize(("headers", "seconds"), [({"Retry-After": "7"}, 7), ({}, 60)])
+@pytest.mark.parametrize(
+    ("headers", "seconds"),
+    [
+        ({"Retry-After": "7"}, 7),
+        ({}, 60),
+        ({"Retry-After": "0"}, 60),
+        ({"Retry-After": "86400"}, 300),
+        ({"Retry-After": "inf"}, 300),
+    ],
+)
 def test_a_429_stops_every_turn_for_as_long_as_it_says(
     headers: dict[str, str], seconds: float
 ) -> None:
@@ -764,6 +774,43 @@ def test_a_panel_asks_soon_after_an_event(monkeypatch: pytest.MonkeyPatch) -> No
 
     # The wait that joins a burst of events, not one for an earlier request.
     assert load_test.UI_EVENT_DELAY_SECONDS <= asked_after[0] < 1.0
+
+
+def test_a_panel_that_loses_its_socket_waits_for_its_next_poll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from websockets.asyncio.server import serve
+
+    closed = 0.0
+    asked_after: list[float] = []
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        if closed:
+            asked_after.append(time.monotonic() - closed)
+        return _status_answer("completed" if closed else "processing")
+
+    async def socket_(connection: Any) -> None:
+        nonlocal closed
+        await connection.send(json.dumps({"type": "connected"}))
+        await asyncio.sleep(0.3)
+        closed = time.monotonic()
+        await connection.close()
+
+    async def run() -> None:
+        async with serve(socket_, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            url = f"http://127.0.0.1:{port}"
+            _unpaced(monkeypatch)
+            load = _load(monkeypatch, handler, url=url, UI_POLL_SECONDS=0.5)
+            view = load_test.BatchView("b1", live=True, uploaded_at=0.0)
+            async with load._client({}) as client:
+                follow = load._follow(client, view, {}, load_test.Pacer())
+                await asyncio.wait_for(follow, 10)
+
+    asyncio.run(run())
+
+    # The panel does not ask because the socket closed: it polls again from then.
+    assert asked_after[0] >= 0.4
 
 
 def test_a_process_that_ended_makes_the_run_unfinished(

@@ -81,6 +81,7 @@ UI_MAX_PER_MINUTE = 45
 UI_MAX_PER_SECOND = 5
 UI_KEPT_FOR_NEWS = 5
 UI_RETRY_AFTER_SECONDS = 60.0
+UI_MAX_RETRY_AFTER_SECONDS = 300.0
 UI_PING_SECONDS = 25.0
 # axios in frontend/src/hooks/useUpload.ts and lib/batchApi.ts
 UI_UPLOAD_TIMEOUT_SECONDS = 300.0
@@ -1389,6 +1390,10 @@ class Pacer:
         try:
             seconds = float(response.headers.get("Retry-After", ""))
         except ValueError:
+            seconds = 0.0
+        if seconds > 0:
+            seconds = min(seconds, UI_MAX_RETRY_AFTER_SECONDS)
+        else:
             seconds = UI_RETRY_AFTER_SECONDS
         self.pause(time.monotonic(), seconds)
         if self.waiting:
@@ -1707,16 +1712,19 @@ class Load:
 
         wanted = Urgency.ROUTINE
         queued: Turn | None = None
+        # Something wants the status now. A lost socket only changes the interval.
+        asking = False
 
         def ask_again(urgency: Urgency) -> None:
-            nonlocal wanted
+            nonlocal wanted, asking
             wanted = max(wanted, urgency)
+            asking = True
             wake.set()
             if queued is not None:
                 pacer.hurry(queued, urgency)
 
         async def ask(urgency: Urgency = Urgency.ROUTINE) -> None:
-            nonlocal wanted, queued
+            nonlocal wanted, queued, asking
             queued = pacer.join(max(urgency, wanted))
             try:
                 await pacer.wait(queued)
@@ -1724,7 +1732,7 @@ class Load:
                 queued = None
             # Sent now, so it serves all that asked while it waited.
             wake.clear()
-            wanted = Urgency.ROUTINE
+            wanted, asking = Urgency.ROUTINE, False
             await self._status(view, client)
             # A poll that fell due meanwhile is left out, as the panel does.
             timer.tick(time.monotonic())
@@ -1734,14 +1742,20 @@ class Load:
             while not view.finished and not view.stopped:
                 # The page connects only once it has had an answer.
                 if view.live and view.answered and socket_task is None:
-                    listen = self._listen(view, headers, link, ask_again, pacer)
+                    listen = self._listen(view, headers, link, ask_again, wake, pacer)
                     socket_task = asyncio.create_task(listen)
                 slow = link.connected and not view.failed
                 period = UI_LIVE_POLL_SECONDS if slow else UI_POLL_SECONDS
-                with contextlib.suppress(TimeoutError):
+                try:
                     await asyncio.wait_for(
                         wake.wait(), timer.wait(period, time.monotonic())
                     )
+                except TimeoutError:
+                    pass
+                else:
+                    if not asking:
+                        wake.clear()
+                        continue
                 await ask()
             if link.connected and view.finished:
                 with contextlib.suppress(TimeoutError):
@@ -1764,6 +1778,7 @@ class Load:
         headers: dict[str, str],
         link: Link,
         ask_again: Callable[[Urgency], None],
+        changed: asyncio.Event,
         pacer: Pacer,
     ) -> None:
         """Hold the panel's socket until it closes or the panel is done with it."""
@@ -1827,9 +1842,10 @@ class Load:
         except (OSError, TimeoutError, WebSocketException) as exc:
             self.errors[f"websocket: {type(exc).__name__}"] += 1
         finally:
-            # The panel polls every 5 s again if the connection is lost.
+            # The panel polls every 5 s again if the connection is lost. It does
+            # not ask at once.
             link.connected = False
-            ask_again(Urgency.ROUTINE)
+            changed.set()
 
 
 @dataclass
