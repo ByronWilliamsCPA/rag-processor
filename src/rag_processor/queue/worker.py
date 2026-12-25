@@ -211,7 +211,10 @@ class PipelineWorker(Worker):
         connection = self.connection if pipeline is None else pipeline
         worker_registration.register(self, pipeline)
         # A record that expired comes back with the heartbeat alone.
-        connection.hsetnx(self.key, "state", self.get_state())
+        if self.birth_date is not None:
+            record = {**self.serialize(), "state": self.get_state()}
+            for field, value in record.items():
+                connection.hsetnx(self.key, field, value)
 
     def perform_job(self, job: RQJob, queue: Queue) -> bool:
         """Run a job, keeping its personal data out of error reports.

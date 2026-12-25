@@ -149,6 +149,9 @@ class TestRedisOutage:
         for key in ("rq:workers", "rq:workers:high", "rq:workers:default"):
             assert connection.smembers(key) == member, key
         assert connection.hget(runner.key, "state") == b"idle"
+        assert connection.hget(runner.key, "queues") == b"high,default"
+        assert connection.hexists(runner.key, "birth")
+        assert connection.hexists(runner.key, "hostname")
         assert connection.ttl(runner.key) > 0
 
     def test_a_running_job_outlasts_an_outage(self) -> None:
