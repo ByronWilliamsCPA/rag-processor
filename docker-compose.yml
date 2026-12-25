@@ -52,6 +52,8 @@ services:
       # upload. Set these to match the services. The worker needs the same values.
       PREPARE_DOC_MAX_FILE_SIZE_MB: ${PREPARE_DOC_MAX_FILE_SIZE_MB:-50}
       PREPARE_AUDIO_MAX_FILE_SIZE_MB: ${PREPARE_AUDIO_MAX_FILE_SIZE_MB:-500}
+      # Prometheus metrics at /metrics, for scrapers inside this network.
+      RAG_PROCESSOR_METRICS_ENABLED: ${RAG_PROCESSOR_METRICS_ENABLED:-true}
 
       # Error reporting to Sentry: off until SENTRY_DSN is set. Empty values
       # mean the defaults (see .env.example).
