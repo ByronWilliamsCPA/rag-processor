@@ -21,26 +21,31 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pdfplumber
+from pdfminer.layout import LTChar, LTContainer, LTCurve, LTImage
 from pdfminer.pdfdevice import PDFTextDevice
 from pdfminer.pdfdocument import PDFEncryptionError, PDFPasswordIncorrect
 from pdfminer.pdfinterp import PDFPageInterpreter
 from pdfminer.pdftypes import dict_value, int_value, stream_value
 from pdfminer.psparser import literal_name
+from pdfplumber.utils.text import chars_to_textmap
 
 from rag_processor.core.exceptions import ValidationError
 from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
     import io
+    from collections.abc import Iterator
     from multiprocessing.connection import Connection
     from multiprocessing.context import ForkServerContext
 
+    from pdfminer.layout import LTComponent
     from pdfminer.pdfcolor import PDFColorSpace
     from pdfminer.pdfdevice import PDFTextSeq
     from pdfminer.pdfinterp import PDFGraphicState, PDFTextState
+    from pdfplumber._typing import T_obj
     from pdfplumber.page import Page
 
 logger = get_logger(__name__)
@@ -348,6 +353,77 @@ def _spread(total: int, limit: int) -> list[int]:
     return [index * (total - 1) // (limit - 1) for index in range(limit)]
 
 
+def _leaves(container: LTContainer[LTComponent]) -> Iterator[LTComponent]:
+    """Yield everything drawn on a page, looking inside forms and figures.
+
+    Args:
+        container (LTContainer[LTComponent]): A page layout or a part of one.
+
+    Yields:
+        LTComponent: Each thing that does not hold others, in drawing order.
+    """
+    for item in container:
+        if isinstance(item, LTContainer):
+            yield from _leaves(cast("LTContainer[LTComponent]", item))
+        else:
+            yield item
+
+
+def _page_objects(page: Page) -> tuple[list[T_obj], list[T_obj], int]:
+    """Collect what measuring a page needs: characters, pictures and curves.
+
+    ``page.chars``, ``page.images`` and ``len(page.curves)`` answer the same, but
+    to get there pdfplumber builds a dictionary of some twenty resolved values
+    for every character, line and curve, which took most of the processor time
+    spent on a page of text. Laying the text out reads seven of them.
+
+    Args:
+        page (Page): Page to read.
+
+    Returns:
+        tuple[list[T_obj], list[T_obj], int]: Characters, with what the text
+        layout reads; pictures, as pdfplumber describes them; number of curves.
+    """
+    chars: list[T_obj] = []
+    pictures: list[T_obj] = []
+    curves = 0
+    left, top = page.mediabox[:2]
+    height = page.height
+    for item in _leaves(page.layout):
+        # #CRITICAL: Data Integrity: a marked-content id is whatever the file
+        # says, and so can a font's name be. Nested deeply enough, pdfplumber
+        # cannot read either and the page counts as unreadable. Anything but
+        # the usual types is still handed to it, so that stays so.
+        # #VERIFY: test_page_pdfplumber_cannot_read_is_still_skipped.
+        mcid = getattr(item, "mcid", None)
+        unusual = not (mcid is None or isinstance(mcid, int))
+        if isinstance(item, LTImage):
+            pictures.append(page.process_object(item))
+        elif isinstance(item, LTChar):
+            if unusual or not isinstance(item.fontname, str):
+                page.process_object(item)
+            # pdfplumber's own arithmetic, so that characters fall into the same
+            # words and lines to the last decimal place.
+            char_top = (height - item.y1) + top
+            chars.append(
+                {
+                    "text": item.get_text(),
+                    "upright": item.upright,
+                    "x0": item.x0 + left,
+                    "x1": item.x1 + left,
+                    "top": char_top,
+                    "bottom": (height - item.y0) + top,
+                    "doctop": page.initial_doctop + char_top,
+                }
+            )
+        else:
+            if unusual:
+                page.process_object(item)
+            # Lines and rectangles are subclasses, and are not curves.
+            curves += type(item) is LTCurve
+    return chars, pictures, curves
+
+
 def _read_page(page: Page) -> _PageContent | None:
     """Read one page and release the parsed page.
 
@@ -362,14 +438,17 @@ def _read_page(page: Page) -> _PageContent | None:
         MemoryError: If the process runs out of memory.
     """
     try:
-        text, unmapped = _UNMAPPED_GLYPH.subn("", page.extract_text() or "")
+        chars, images, curves = _page_objects(page)
+        # The text page.extract_text() gives, laid out by the same function.
+        laid_out = chars_to_textmap(chars, layout_bbox=page.bbox).as_string
+        text, unmapped = _UNMAPPED_GLYPH.subn("", laid_out)
         pictures = tuple(
             (image["stream"].objid, _share_of_page(image, _visible_box(page)))
-            for image in page.images
+            for image in images
         )
         if unmapped <= len("".join(text.split())):
             unmapped = 0  # a few stray glyphs, such as symbols in a formula
-        return _PageContent(len(text), pictures, len(page.curves), unmapped)
+        return _PageContent(len(text), pictures, curves, unmapped)
     except MemoryError:
         raise
     except Exception as exc:  # noqa: BLE001 - see the note in measure_text

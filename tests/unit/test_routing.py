@@ -5,6 +5,7 @@ Tests file type detection, PDF classification, and pipeline routing.
 
 from __future__ import annotations
 
+import random
 from unittest.mock import MagicMock, patch
 
 from rag_processor.models.job import FileClassification, Pipeline
@@ -23,14 +24,19 @@ from rag_processor.routing.router import (
     FileRouter,
     RoutingResult,
 )
+from tests.unit.routing_set import measure
 
 
-def _cover_with_picture(page: MagicMock) -> None:
-    """Give a mocked page the picture that fills a scanned page."""
-    page.bbox = page.cropbox = (0, 0, 612, 792)
-    page.images = [
-        {"x0": 0, "x1": 612, "top": 0, "bottom": 792, "stream": MagicMock(objid=7)}
-    ]
+def _page_of(chars: int, *, over_picture: bool = False) -> bytes:
+    """Return a one-page PDF with that many characters, over a scan if asked."""
+    pdf = measure._Pdf()
+    content = measure._text(72, 720, ["A" * chars])
+    pictures: dict[str, int] = {}
+    if over_picture:
+        pictures["Im0"] = pdf.image(measure._scan(random.Random("routing")))
+        content = measure._draw("Im0", 0, 0, *measure.LETTER) + content
+    pdf.page(content, xobjects=pictures)
+    return pdf.build()
 
 
 # =============================================================================
@@ -370,134 +376,40 @@ class TestFileClassifier:
 
     def test_classify_born_digital_pdf(self) -> None:
         """Test classifying a born-digital PDF with text."""
-        classifier = FileClassifier()
+        result = FileClassifier().classify_from_bytes(_page_of(500), "test.pdf")
 
-        mock_page = MagicMock()
-        mock_page.extract_text.return_value = "A" * 500  # 500 chars per page
-
-        mock_pdf = MagicMock()
-        mock_pdf.pages = [mock_page]
-        mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-        mock_pdf.__exit__ = MagicMock(return_value=False)
-
-        with (
-            patch.object(
-                classifier._detector,
-                "detect_from_bytes",
-                return_value=DetectionResult(
-                    mime_type="application/pdf",
-                    extension=".pdf",
-                    confidence="high",
-                    magic_match=True,
-                    extension_match=True,
-                ),
-            ),
-            patch("pdfplumber.open", return_value=mock_pdf),
-        ):
-            result = classifier.classify_from_bytes(b"%PDF-1.4", "test.pdf")
-
-            assert result.classification == FileClassification.BORN_DIGITAL_PDF
-            assert result.confidence == "high"
-            assert result.details["chars_per_page"] == 500.0
-            assert result.details["total_pages"] == 1
+        assert result.classification == FileClassification.BORN_DIGITAL_PDF
+        assert result.confidence == "high"
+        assert result.details["chars_per_page"] == 500.0
+        assert result.details["total_pages"] == 1
 
     def test_classify_scanned_pdf(self) -> None:
         """Test classifying a scanned PDF with minimal text."""
-        classifier = FileClassifier()
+        content = _page_of(5, over_picture=True)
 
-        mock_page = MagicMock()
-        mock_page.extract_text.return_value = "A" * 5  # Only 5 chars
-        _cover_with_picture(mock_page)
+        result = FileClassifier().classify_from_bytes(content, "test.pdf")
 
-        mock_pdf = MagicMock()
-        mock_pdf.pages = [mock_page]
-        mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-        mock_pdf.__exit__ = MagicMock(return_value=False)
-
-        with (
-            patch.object(
-                classifier._detector,
-                "detect_from_bytes",
-                return_value=DetectionResult(
-                    mime_type="application/pdf",
-                    extension=".pdf",
-                    confidence="high",
-                    magic_match=True,
-                    extension_match=True,
-                ),
-            ),
-            patch("pdfplumber.open", return_value=mock_pdf),
-        ):
-            result = classifier.classify_from_bytes(b"%PDF-1.4", "test.pdf")
-
-            assert result.classification == FileClassification.SCANNED_PDF
-            assert result.confidence == "high"
-            assert result.details["chars_per_page"] == 5.0
+        assert result.classification == FileClassification.SCANNED_PDF
+        assert result.confidence == "high"
+        assert result.details["chars_per_page"] == 5.0
 
     def test_classify_pdf_medium_confidence_scanned(self) -> None:
         """Test scanned PDF with medium confidence (borderline chars)."""
-        classifier = FileClassifier()
-
-        mock_page = MagicMock()
         # Between 10 and threshold (50) = medium confidence scanned
-        mock_page.extract_text.return_value = "A" * 30
-        _cover_with_picture(mock_page)
+        content = _page_of(30, over_picture=True)
 
-        mock_pdf = MagicMock()
-        mock_pdf.pages = [mock_page]
-        mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-        mock_pdf.__exit__ = MagicMock(return_value=False)
+        result = FileClassifier().classify_from_bytes(content, "test.pdf")
 
-        with (
-            patch.object(
-                classifier._detector,
-                "detect_from_bytes",
-                return_value=DetectionResult(
-                    mime_type="application/pdf",
-                    extension=".pdf",
-                    confidence="high",
-                    magic_match=True,
-                    extension_match=True,
-                ),
-            ),
-            patch("pdfplumber.open", return_value=mock_pdf),
-        ):
-            result = classifier.classify_from_bytes(b"%PDF-1.4", "test.pdf")
-
-            assert result.classification == FileClassification.SCANNED_PDF
-            assert result.confidence == "medium"
+        assert result.classification == FileClassification.SCANNED_PDF
+        assert result.confidence == "medium"
 
     def test_classify_pdf_medium_confidence_born_digital(self) -> None:
         """Test born-digital PDF with medium confidence (borderline chars)."""
-        classifier = FileClassifier()
-
-        mock_page = MagicMock()
         # Between threshold (50) and 200 = medium confidence born-digital
-        mock_page.extract_text.return_value = "A" * 100
+        result = FileClassifier().classify_from_bytes(_page_of(100), "test.pdf")
 
-        mock_pdf = MagicMock()
-        mock_pdf.pages = [mock_page]
-        mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-        mock_pdf.__exit__ = MagicMock(return_value=False)
-
-        with (
-            patch.object(
-                classifier._detector,
-                "detect_from_bytes",
-                return_value=DetectionResult(
-                    mime_type="application/pdf",
-                    extension=".pdf",
-                    confidence="high",
-                    magic_match=True,
-                    extension_match=True,
-                ),
-            ),
-            patch("pdfplumber.open", return_value=mock_pdf),
-        ):
-            result = classifier.classify_from_bytes(b"%PDF-1.4", "test.pdf")
-
-            assert result.classification == FileClassification.BORN_DIGITAL_PDF
-            assert result.confidence == "medium"
+        assert result.classification == FileClassification.BORN_DIGITAL_PDF
+        assert result.confidence == "medium"
 
     def test_classify_pdf_empty_pages(self) -> None:
         """Test classifying a PDF with no pages."""
@@ -819,28 +731,10 @@ class TestRoutingIntegration:
 
     def test_full_routing_pipeline_pdf(self) -> None:
         """Test full routing pipeline for PDF files."""
-        router = FileRouter()
+        result = FileRouter().route_from_bytes(_page_of(500), "report.pdf")
 
-        mock_page = MagicMock()
-        mock_page.extract_text.return_value = "A" * 500
-
-        mock_pdf = MagicMock()
-        mock_pdf.pages = [mock_page]
-        mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-        mock_pdf.__exit__ = MagicMock(return_value=False)
-
-        with (
-            patch.object(
-                router._classifier._detector,
-                "_detect_magic",
-                return_value="application/pdf",
-            ),
-            patch("pdfplumber.open", return_value=mock_pdf),
-        ):
-            result = router.route_from_bytes(b"%PDF-1.4", "report.pdf")
-
-            assert result.classification == FileClassification.BORN_DIGITAL_PDF
-            assert result.pipeline == Pipeline.DOC_PROCESSING
+        assert result.classification == FileClassification.BORN_DIGITAL_PDF
+        assert result.pipeline == Pipeline.DOC_PROCESSING
 
     def test_full_routing_pipeline_image(self) -> None:
         """Test full routing pipeline for image files."""
