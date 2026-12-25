@@ -264,14 +264,75 @@ class RedisStore:
     def _expire(self, *keys: str) -> None:
         """(Re)start the retention period on keys that were just written.
 
+        In one transaction, so that all of them get the same expiry time.
+
         Args:
             *keys (str): Redis keys to expire.
         """
         ttl = settings.job_retention_seconds
         if ttl is None:
             return
+        pipe = self._redis.pipeline()
         for key in keys:
-            self._redis.expire(key, ttl)
+            pipe.expire(key, ttl)
+        pipe.execute()
+
+    def _expire_batch(self, batch_id: UUID | str) -> None:
+        """(Re)start the retention period of everything kept about a batch.
+
+        # #CRITICAL: Data integrity: records that expire one by one leave a batch
+        # that lists fewer files than it counts, with results nobody can download.
+        # #VERIFY: every write to a batch or job record ends here, never with an
+        # expiry of its own. See test_batch_expiry.py.
+
+        Args:
+            batch_id (UUID | str): Batch identifier.
+        """
+        if settings.job_retention_seconds is None:
+            return
+        batch_key = f"{BATCH_KEY_PREFIX}{batch_id}"
+        jobs_key = f"{BATCH_JOBS_KEY_PREFIX}{batch_id}"
+        keys = [
+            batch_key,
+            jobs_key,
+            batch_events_key(batch_id),
+            # The counter must live as long as the batch: it must not start over.
+            batch_sequence_key(batch_id),
+            *(f"{JOB_KEY_PREFIX}{job_id}" for job_id in self._members(jobs_key)),
+        ]
+        email = _hget_optional(self._redis, batch_key, "created_by_email")
+        if email:
+            keys.append(f"{USER_BATCHES_KEY_PREFIX}{email}")
+        self._expire(*keys)
+
+    def _check_records(self, batches: list[Batch]) -> list[Batch]:
+        """Stop a batch from reading "completed" while records of its files are gone.
+
+        The stored status is from the last recount, and records can go after it:
+        ones written before they expired together, or evicted by Redis.
+
+        Args:
+            batches (list[Batch]): Batches as stored. Changed in place.
+
+        Returns:
+            list[Batch]: The same batches.
+        """
+        completed = [b for b in batches if b.status is BatchStatus.COMPLETED]
+        pipe = self._redis.pipeline(transaction=False)
+        for batch in completed:
+            pipe.smembers(f"{BATCH_JOBS_KEY_PREFIX}{batch.batch_id}")
+        job_ids = cast("list[set[str]]", pipe.execute())
+        for ids in job_ids:
+            for job_id in ids:
+                pipe.exists(f"{JOB_KEY_PREFIX}{job_id}")
+        found = iter(cast("list[int]", pipe.execute()))
+        for batch, ids in zip(completed, job_ids, strict=True):
+            present = sum(next(found) for _ in ids)
+            if present < batch.total_files:
+                batch.status = BatchStatus.PARTIAL if present else BatchStatus.FAILED
+                batch.completed_files = present
+                batch.failed_files = batch.total_files - present
+        return batches
 
     def _members(self, key: str) -> set[str]:
         """Read a set of strings.
@@ -314,11 +375,10 @@ class RedisStore:
         self._redis.hset(
             key, mapping=cast("Mapping[FieldT, EncodableT]", batch.to_redis_dict())
         )
-        self._expire(key)
         if batch.created_by_email:
             index = f"{USER_BATCHES_KEY_PREFIX}{batch.created_by_email}"
             self._redis.zadd(index, {str(batch.batch_id): batch.created_at.timestamp()})
-            self._expire(index)
+        self._expire_batch(batch.batch_id)
         logger.debug("Batch saved to Redis", batch_id=str(batch.batch_id))
 
     def get_batch(self, batch_id: UUID | str) -> Batch | None:
@@ -337,10 +397,11 @@ class RedisStore:
             return None
 
         try:
-            return Batch.from_redis_dict(data)
+            batch = Batch.from_redis_dict(data)
         except (KeyError, ValueError):
             logger.warning("Ignoring unreadable batch record", batch_id=str(batch_id))
             return None
+        return self._check_records([batch])[0]
 
     def update_batch_status(
         self,
@@ -371,7 +432,7 @@ class RedisStore:
         if updates:
             updates["updated_at"] = datetime.now(tz=UTC).isoformat()
             self._redis.hset(key, mapping=cast("Mapping[FieldT, EncodableT]", updates))
-            self._expire(key)
+            self._expire_batch(batch_id)
             logger.debug(
                 "Batch status updated", batch_id=str(batch_id), updates=updates
             )
@@ -409,12 +470,16 @@ class RedisStore:
             known = [s for s in statuses if s is not None]
             with_warnings = sum(bool(pipe.hget(key, "warnings")) for key in job_keys)
             completed = known.count(JobStatus.COMPLETED.value)
-            failed = known.count(JobStatus.FAILED.value)
+            # A file whose record is gone did not come through. Counted as
+            # failed, so the batch cannot read "completed" without it.
+            total_files = _hget_optional(pipe, batch_key, "total_files")
+            total = max(int(total_files or 0), len(known))
+            failed = known.count(JobStatus.FAILED.value) + total - len(known)
             status = _batch_status_from_counts(
                 completed=completed,
                 failed=failed,
                 processing=known.count(JobStatus.PROCESSING.value),
-                total=len(known),
+                total=total,
             )
 
             pipe.multi()
@@ -433,21 +498,12 @@ class RedisStore:
                 previous_status=BatchStatus(previous),
                 completed=completed,
                 failed=failed,
-                total=len(known),
+                total=total,
             )
 
         progress = self._transact(_recount, batch_key)
         if progress is not None:
-            # The counter must live as long as the batch: it must not start over.
-            self._expire(
-                batch_key,
-                jobs_key,
-                batch_events_key(batch_id),
-                batch_sequence_key(batch_id),
-            )
-            email = _hget_optional(self._redis, batch_key, "created_by_email")
-            if email:
-                self._expire(f"{USER_BATCHES_KEY_PREFIX}{email}")
+            self._expire_batch(batch_id)
         return progress
 
     def save_job(self, job: Job) -> None:
@@ -464,7 +520,7 @@ class RedisStore:
         # Add to batch's job list
         batch_jobs_key = f"{BATCH_JOBS_KEY_PREFIX}{job.batch_id}"
         self._redis.sadd(batch_jobs_key, str(job.job_id))
-        self._expire(key, batch_jobs_key)
+        self._expire_batch(job.batch_id)
 
         logger.debug(
             "Job saved to Redis",
@@ -557,9 +613,19 @@ class RedisStore:
 
         updated = self._transact(_compare_and_set, key)
         if updated:
-            self._expire(key)
+            self._expire_batch_of(key)
             logger.debug("Job status updated", job_id=str(job_id), updates=updates)
         return updated
+
+    def _expire_batch_of(self, job_key: str) -> None:
+        """(Re)start the retention period of the batch a job belongs to.
+
+        Args:
+            job_key (str): Redis key of the job.
+        """
+        batch_id = _hget_optional(self._redis, job_key, "batch_id")
+        if batch_id:
+            self._expire_batch(batch_id)
 
     def mark_active(self, job_id: UUID | str, deadline: float) -> None:
         """Record that a job is running and must be done by a deadline.
@@ -744,7 +810,7 @@ class RedisStore:
                 logger.warning("Ignoring unreadable batch record", batch_id=batch_id)
         if expired:
             self._redis.zrem(index, *expired)
-        return batches
+        return self._check_records(batches)
 
     def requeue_failed_job(self, job_id: UUID | str, trace_id: UUID) -> bool:
         """Reset a failed job so that it can be run again.
@@ -811,7 +877,7 @@ class RedisStore:
         # #VERIFY: WATCH the job, so only one of them sees it as failed.
         reset = self._transact(_reset, key)
         if reset:
-            self._expire(key)
+            self._expire_batch_of(key)
         return reset
 
     def delete_batch(self, batch_id: UUID | str) -> None:
