@@ -337,10 +337,12 @@ def _check_duration_limit(path: Path, pipeline: Pipeline) -> None:
     seconds = read_duration(path)
     if seconds is None or seconds <= hours * 3600 + _DURATION_MARGIN_SECONDS:
         return
-    # Rounded up, so that the length shown is never within the limit
+    # Whole minutes as a player shows them, but never a length within the limit
+    limit = round(hours * 60)
+    length = max(int(seconds // 60), limit + 1)
     msg = (
-        f"This recording lasts {_in_words(math.ceil(seconds / 60))}. Audio and video "
-        f"files longer than {_in_words(round(hours * 60))} cannot be processed."
+        f"This recording lasts {_in_words(length)}. Audio and video files longer "
+        f"than {_in_words(limit)} cannot be processed."
     )
     raise _FileRejectedError(msg)
 

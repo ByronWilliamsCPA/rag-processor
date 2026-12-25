@@ -97,7 +97,7 @@ def test_a_recording_over_the_limit_is_refused_with_the_limit(
     assert response.status_code == 400, response.text
     assert _errors(response) == [
         (
-            f"{name}: This recording lasts 8 minutes. Audio and video files longer "
+            f"{name}: This recording lasts 7 minutes. Audio and video files longer "
             "than 6 minutes cannot be processed."
         )
     ]

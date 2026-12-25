@@ -254,10 +254,10 @@ def _wav(source: _Source, start: int, *, rf64: bool) -> float | None:
         return None
     if tag in _ADPCM_TAGS and bits == _ADPCM_BITS:
         # The byte rate that FFmpeg writes for IMA ADPCM is four times too high.
-        return min(chunks.samples, chunks.audio_bytes * 2 / channels) / rate
-    if not byte_rate:
-        return None
-    return min(chunks.samples / rate, chunks.audio_bytes / byte_rate)
+        held = chunks.audio_bytes * 2 / channels
+    else:
+        held = chunks.audio_bytes / byte_rate * rate if byte_rate else 0
+    return min(chunks.samples, held) / rate if held else None
 
 
 def _wav_chunks(source: _Source, start: int, *, rf64: bool) -> _WavChunks | None:
