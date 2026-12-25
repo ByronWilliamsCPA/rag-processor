@@ -23,15 +23,9 @@ def test_one_input(data: bytes) -> None:
     # Import inside function to ensure proper coverage tracking
     from rag_processor.routing.classifier import FileClassifier
 
-    classifier = FileClassifier()
-
-    try:
-        # Test with raw bytes - this exercises PDF parsing code
-        classifier.classify_from_bytes(data, filename="fuzz_test.pdf")
-    except Exception:
-        # Expected exceptions from malformed input are acceptable
-        # Atheris will catch actual crashes/hangs
-        pass
+    # Exercises the PDF parsing code. A malformed PDF is a normal result with a
+    # rejection reason, so every exception that gets here is a finding.
+    FileClassifier().classify_from_bytes(data, filename="fuzz_test.pdf")
 
 
 def main() -> None:

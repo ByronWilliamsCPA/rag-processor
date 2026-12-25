@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from rag_processor.models.job import FileClassification, Pipeline
-from rag_processor.routing.classifier import FileClassifier
+from rag_processor.routing.classifier import ClassificationResult, FileClassifier
 from rag_processor.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -36,12 +36,15 @@ class RoutingResult:
         pipeline (Pipeline): The target processing pipeline.
         confidence (str): Confidence level of the routing decision.
         details (dict[str, str | int | float]): Additional routing details.
+        rejection_reason (str | None): Why the file cannot be processed at all, in
+            words meant for the user. None if it can.
     """
 
     classification: FileClassification
     pipeline: Pipeline
     confidence: str
     details: dict[str, str | int | float]
+    rejection_reason: str | None = None
 
 
 class FileRouter:
@@ -81,10 +84,51 @@ class FileRouter:
         Returns:
             RoutingResult: RoutingResult with routing decision.
         """
-        # Classify the file
-        classification_result = self._classifier.classify_from_bytes(content, filename)
+        return self._route(
+            self._classifier.classify_from_bytes(content, filename),
+            filename,
+        )
 
-        # Look up the pipeline
+    def route_from_path(
+        self,
+        file_path: str | Path,
+        filename: str | None = None,
+        *,
+        mime_type: str | None = None,
+    ) -> RoutingResult:
+        """Route a file based on its path without loading the whole file.
+
+        Args:
+            file_path (str | Path): Path to the file.
+            filename (str | None): Name the user gave the file. Defaults to the
+                name on disk.
+            mime_type (str | None): Canonical MIME type, if the caller has already
+                detected it.
+
+        Returns:
+            RoutingResult: RoutingResult with routing decision.
+        """
+        path = Path(file_path)
+        name = filename or path.name
+        return self._route(
+            self._classifier.classify_from_path(path, name, mime_type=mime_type),
+            name,
+        )
+
+    def _route(
+        self,
+        classification_result: ClassificationResult,
+        filename: str | None,
+    ) -> RoutingResult:
+        """Look up the pipeline for a classified file.
+
+        Args:
+            classification_result (ClassificationResult): How the file was classified.
+            filename (str | None): Filename for the log entry.
+
+        Returns:
+            RoutingResult: RoutingResult with routing decision.
+        """
         pipeline = self._routing.get(
             classification_result.classification,
             Pipeline.NONE,
@@ -103,22 +147,8 @@ class FileRouter:
             pipeline=pipeline,
             confidence=classification_result.confidence,
             details=classification_result.details,
+            rejection_reason=classification_result.rejection_reason,
         )
-
-    def route_from_path(self, file_path: str | Path) -> RoutingResult:
-        """Route a file based on its path.
-
-        Args:
-            file_path (str | Path): Path to the file.
-
-        Returns:
-            RoutingResult: RoutingResult with routing decision.
-        """
-        path = Path(file_path)
-        with path.open("rb") as f:
-            content = f.read()
-
-        return self.route_from_bytes(content, path.name)
 
     def get_pipeline_for_classification(
         self,

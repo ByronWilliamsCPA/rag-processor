@@ -9,7 +9,7 @@ import asyncio
 import json
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
@@ -20,6 +20,7 @@ from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
     import redis
+    from redis.client import Pipeline
 
 UTC = timezone.utc  # noqa: UP017
 
@@ -28,6 +29,8 @@ logger = get_logger(__name__)
 # Redis channel prefix for batch events
 BATCH_EVENTS_CHANNEL = "batch:{batch_id}:events"
 BATCH_EVENTS_LIST = "batch:{batch_id}:event_history"
+# Number of the batch's latest event.
+BATCH_EVENTS_SEQUENCE = "batch:{batch_id}:event_sequence"
 
 
 class EventType(StrEnum):
@@ -64,6 +67,9 @@ class BatchEvent(BaseModel):
         message (str): Human-readable message.
         data (dict[str, Any]): Additional event data.
         timestamp (datetime): Event timestamp.
+        sequence (int): Position in the batch's events, starting at 1. Assigned by
+            `publish_event`; 0 until then. A client that has seen an event of a
+            batch ignores events of that batch with the same or a lower number.
     """
 
     event_id: UUID = Field(default_factory=uuid4)
@@ -74,6 +80,7 @@ class BatchEvent(BaseModel):
     message: str = ""
     data: dict[str, Any] = Field(default_factory=dict)
     timestamp: datetime = Field(default_factory=lambda: datetime.now(tz=UTC))
+    sequence: int = 0
 
     def to_json_dict(self) -> dict[str, Any]:
         """Convert event to JSON-serializable dict.
@@ -90,6 +97,7 @@ class BatchEvent(BaseModel):
             "message": self.message,
             "data": self.data,
             "timestamp": self.timestamp.isoformat(),
+            "sequence": self.sequence,
         }
 
 
@@ -110,7 +118,7 @@ def publish_event(event: BatchEvent, redis_client: redis.Redis | None = None) ->
     """Publish an event to Redis for WebSocket broadcasting.
 
     Publishes to a channel for real-time broadcast and stores
-    in a list for event replay on reconnect.
+    in a list for event replay on reconnect. Numbers the event on the way.
 
     Args:
         event (BatchEvent): Event to publish.
@@ -121,17 +129,31 @@ def publish_event(event: BatchEvent, redis_client: redis.Redis | None = None) ->
     batch_id = str(event.batch_id)
     channel = BATCH_EVENTS_CHANNEL.format(batch_id=batch_id)
     history_key = BATCH_EVENTS_LIST.format(batch_id=batch_id)
+    sequence_key = BATCH_EVENTS_SEQUENCE.format(batch_id=batch_id)
 
-    event_json = event.model_dump_json()
+    # #CRITICAL: Concurrency: clients ignore an event whose number is not higher than
+    # the last one they saw. A number that is taken first and published later can be
+    # overtaken, and a counter that starts over makes open pages ignore everything.
+    # #VERIFY: WATCH makes the step start over if another worker takes a number in
+    # between, so numbers, channel and history always agree. The counter has its own
+    # key: the history is trimmed, and may hold events from before numbering.
+    def number_and_publish(pipe: Pipeline) -> None:
+        latest = cast("str | None", pipe.get(sequence_key))
+        numbered = event.model_copy(update={"sequence": int(latest or 0) + 1})
+        event_json = numbered.model_dump_json()
 
-    # Publish to channel for real-time subscribers
-    client.publish(channel, event_json)
+        pipe.multi()
+        pipe.incr(sequence_key)
+        # Publish to channel for real-time subscribers
+        pipe.publish(channel, event_json)
+        # Store in list for replay (keep last 100 events)
+        pipe.lpush(history_key, event_json)
+        pipe.ltrim(history_key, 0, 99)
+        if settings.job_retention_seconds is not None:
+            pipe.expire(sequence_key, settings.job_retention_seconds)
+            pipe.expire(history_key, settings.job_retention_seconds)
 
-    # Store in list for replay (keep last 100 events)
-    client.lpush(history_key, event_json)
-    client.ltrim(history_key, 0, 99)
-    if settings.job_retention_seconds is not None:
-        client.expire(history_key, settings.job_retention_seconds)
+    client.transaction(number_and_publish, sequence_key)
 
     logger.debug(
         "Event published",

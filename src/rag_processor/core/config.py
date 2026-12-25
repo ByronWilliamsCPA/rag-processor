@@ -39,7 +39,12 @@ class Settings(BaseSettings):
         result_dir (str): Directory for processing results.
         pipeline_config_path (str): YAML file that describes downstream services.
         max_file_size_mb (int): Maximum file size in megabytes.
+        max_files_per_upload (int): Maximum number of files in one upload.
+        max_upload_total_mb (int): Maximum combined size of the files in one upload.
         allowed_mime_types (list[str]): Allowed MIME types for upload.
+        pdf_probe_max_pages (int): Maximum pages read to classify a PDF.
+        pdf_probe_timeout_seconds (float): Time limit for classifying one PDF.
+        pdf_probe_memory_mb (int): Memory limit for classifying one PDF.
         pdf_scanned_chars_threshold (int): PDFs with fewer chars per page classified as scanned.
         pdf_scanned_high_confidence_chars (int): Scanned-PDF high confidence chars per page threshold.
         pdf_digital_high_confidence_chars (int): Born-digital-PDF high confidence chars per page threshold.
@@ -189,6 +194,16 @@ class Settings(BaseSettings):
         le=500,
         description="Maximum file size in megabytes",
     )
+    max_files_per_upload: int = Field(
+        default=100,
+        ge=1,
+        description="Maximum number of files in one upload",
+    )
+    max_upload_total_mb: int = Field(
+        default=500,
+        ge=1,
+        description="Maximum combined size of the files in one upload, in megabytes",
+    )
     allowed_mime_types: list[str] = Field(
         default=[
             # PDF
@@ -222,6 +237,30 @@ class Settings(BaseSettings):
             "text/csv",
         ],
         description="Allowed MIME types for upload",
+    )
+
+    # Limits for the child process that reads a PDF to classify it
+    pdf_probe_max_pages: int = Field(
+        default=10,
+        ge=1,
+        description=(
+            "Maximum number of pages read to classify a PDF, spread evenly over "
+            "the document."
+        ),
+    )
+    pdf_probe_timeout_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        description="A PDF that takes longer than this to classify is rejected.",
+    )
+    pdf_probe_memory_mb: int = Field(
+        default=384,
+        ge=256,
+        description=(
+            "A PDF that needs more memory than this to classify is rejected. The "
+            "default is enough for 100,000 characters on one page or a 95 MB scan, "
+            "and fits a container with 512 MB."
+        ),
     )
 
     # PDF classification thresholds (chars per page)
@@ -278,6 +317,15 @@ class Settings(BaseSettings):
             int: Maximum file size in bytes.
         """
         return self.max_file_size_mb * 1024 * 1024
+
+    @property
+    def max_upload_total_bytes(self) -> int:
+        """Get the maximum combined upload size in bytes.
+
+        Returns:
+            int: Maximum combined size of the files in one upload in bytes.
+        """
+        return self.max_upload_total_mb * 1024 * 1024
 
 
 # A single, global instance of the settings

@@ -5,9 +5,10 @@ Manages active WebSocket connections per batch for broadcasting events.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from fastapi import WebSocketDisconnect
+from starlette.websockets import WebSocketState
 
 from rag_processor.utils.logging import get_logger
 
@@ -53,15 +54,20 @@ class ConnectionManager:
         # resurrect a batch key on any read-style access (e.g. during broadcast
         # cleanup), undoing a concurrent disconnect that emptied and removed it.
         self._connections: dict[str, set[WebSocket]] = {}
+        # Live events kept back for connections that are still being caught up.
+        self._held: dict[WebSocket, list[dict[str, Any]]] = {}
 
     async def connect(self, websocket: WebSocket, batch_id: UUID | str) -> None:
-        """Accept a WebSocket connection and track it for the batch.
+        """Track a WebSocket connection for the batch.
+
+        Accepts the connection first if the caller has not done so.
 
         Args:
             websocket (WebSocket): WebSocket connection to track.
             batch_id (UUID | str): Batch identifier.
         """
-        await websocket.accept()
+        if websocket.application_state is not WebSocketState.CONNECTED:
+            await websocket.accept()
         batch_key = str(batch_id)
         # setdefault + add are synchronous, so they are atomic with respect to
         # other coroutines on the single-threaded event loop.
@@ -73,6 +79,33 @@ class ConnectionManager:
             total_connections=len(self._connections[batch_key]),
         )
 
+    def hold(self, websocket: WebSocket) -> None:
+        """Keep broadcasts to a connection back until ``release`` is called.
+
+        Lets the caller send older events first. Call it before ``connect``.
+
+        Args:
+            websocket (WebSocket): WebSocket connection to hold.
+        """
+        self._held[websocket] = []
+
+    async def release(self, websocket: WebSocket, after: int) -> None:
+        """Send the broadcasts that were held, then let new ones through.
+
+        Args:
+            websocket (WebSocket): WebSocket connection to release.
+            after (int): Number of the last event the client has been sent. Held
+                events up to this number are dropped.
+        """
+        held = self._held.get(websocket, [])
+        while held:
+            event = held.pop(0)
+            # An event without a number comes from a worker on an older release.
+            if event.get("sequence", after + 1) > after:
+                await self.send_personal(websocket, event)
+        # No await since the list was found empty, so nothing can be left in it.
+        self._held.pop(websocket, None)
+
     def disconnect(self, websocket: WebSocket, batch_id: UUID | str) -> None:
         """Remove a WebSocket connection from tracking.
 
@@ -80,6 +113,7 @@ class ConnectionManager:
             websocket (WebSocket): WebSocket connection to remove.
             batch_id (UUID | str): Batch identifier.
         """
+        self._held.pop(websocket, None)
         batch_key = str(batch_id)
         connections = self._connections.get(batch_key)
         if connections is None:
@@ -104,6 +138,8 @@ class ConnectionManager:
     ) -> int:
         """Broadcast a message to all connections for a batch.
 
+        A connection on hold gets the message when it is released.
+
         Args:
             batch_id (UUID | str): Batch identifier.
             message (dict[str, str | int | float | bool | None]): JSON-serializable message to send.
@@ -124,6 +160,9 @@ class ConnectionManager:
         disconnected: list[WebSocket] = []
 
         for websocket in connections:
+            if (held := self._held.get(websocket)) is not None:
+                held.append(message)
+                continue
             try:
                 await websocket.send_json(message)
                 sent_count += 1
@@ -202,6 +241,7 @@ class ConnectionManager:
     def clear_all(self) -> None:
         """Clear all tracked connections."""
         self._connections.clear()
+        self._held.clear()
         logger.warning("All WebSocket connections cleared")
 
 

@@ -59,6 +59,18 @@ def batch_events_key(batch_id: UUID | str) -> str:
     return f"{BATCH_KEY_PREFIX}{batch_id}:event_history"
 
 
+def batch_sequence_key(batch_id: UUID | str) -> str:
+    """Build the key of the counter that numbers a batch's events.
+
+    Args:
+        batch_id (UUID | str): Batch identifier.
+
+    Returns:
+        str: Redis string key (written by `websocket.events.publish_event`).
+    """
+    return f"{BATCH_KEY_PREFIX}{batch_id}:event_sequence"
+
+
 @dataclass(frozen=True)
 class BatchProgress:
     """Outcome of recounting a batch.
@@ -313,7 +325,13 @@ class RedisStore:
 
         progress = self._transact(_recount, batch_key)
         if progress is not None:
-            self._expire(batch_key, jobs_key, batch_events_key(batch_id))
+            # The counter must live as long as the batch: it must not start over.
+            self._expire(
+                batch_key,
+                jobs_key,
+                batch_events_key(batch_id),
+                batch_sequence_key(batch_id),
+            )
             email = _hget_optional(self._redis, batch_key, "created_by_email")
             if email:
                 self._expire(f"{USER_BATCHES_KEY_PREFIX}{email}")
@@ -571,8 +589,10 @@ class RedisStore:
             self._redis.delete(f"{JOB_KEY_PREFIX}{job_id}")
             self.clear_active(job_id)
 
-        # Delete batch jobs set and the event history kept for replay
-        self._redis.delete(batch_jobs_key, batch_events_key(batch_id))
+        # Delete batch jobs set and what is kept for replaying events
+        self._redis.delete(
+            batch_jobs_key, batch_events_key(batch_id), batch_sequence_key(batch_id)
+        )
 
         # Delete batch
         batch_key = f"{BATCH_KEY_PREFIX}{batch_id}"

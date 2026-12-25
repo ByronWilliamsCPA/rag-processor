@@ -23,21 +23,14 @@ def test_one_input(data: bytes) -> None:
     # Import inside function to ensure proper coverage tracking
     from rag_processor.routing.detector import FileTypeDetector
 
+    # Unknown content is a normal result, so every exception here is a finding.
     detector = FileTypeDetector()
-
-    try:
-        # Test MIME detection with random bytes
-        detector.detect_from_bytes(data)
-    except Exception:
-        # Expected exceptions from malformed input are acceptable
-        # Atheris will catch actual crashes/hangs
-        pass
-
-    try:
-        # Also test with filename hint
-        detector.detect_from_bytes(data, filename="test.pdf")
-    except Exception:
-        pass
+    detector.detect_from_bytes(data)
+    # The filename selects other code: the text rules and the extension fallback.
+    detector.detect_from_bytes(data, filename="test.pdf")
+    detector.detect_from_bytes(data, filename="test.txt")
+    # Archives take a separate path through the ZIP member list.
+    detector.detect_from_bytes(b"PK\x03\x04" + data, filename="test.docx")
 
 
 def main() -> None:

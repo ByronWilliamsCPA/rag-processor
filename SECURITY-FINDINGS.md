@@ -105,6 +105,13 @@ endpoint (see §2.1) so even if the token is exposed, only the batch owner can
 attach. Token-in-URL itself is **left as a follow-up** because moving it off the
 URL touches both client and server message protocols.
 
+**Update, 2026-12 (server side resolved)**: the endpoint ignores `?token=`. It
+reads the JWT from the `Cf-Access-Jwt-Assertion` header that Cloudflare Access
+adds, then from the `CF_Authorization` cookie. Because browsers attach that
+cookie to cross-site WebSockets, the `Origin` header is checked before the
+handshake is accepted. The `token` option in `useWebSocket.ts` has no effect any
+more and can be removed.
+
 ---
 
 ### 1.4 [MEDIUM] Bearer token in `localStorage`
@@ -168,7 +175,8 @@ ownership is present.
 - WebSocket endpoint replicates the same check before accepting the upgrade.
 - Non-owners receive a 404 (REST) / `WS_1008_POLICY_VIOLATION` (WS) instead of
   403 so we don't confirm the batch exists. The attempt is logged with
-  `requester_email` and `owner_email` for incident response.
+  `requester_email` and `owner_email` for incident response. (Update, 2026-12:
+  the WebSocket now closes with 4404 for both cases, after the handshake.)
 
 ---
 

@@ -14,6 +14,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Behavior change: `POST /api/v1/ingest` ignores a `target_vector_store` form value (no error, not stored, not
   echoed), and `GET /api/v1/batch/{batch_id}` no longer returns `target_vector_store`. Clients that read that response
   field must stop; clients that still send it keep working. `docs/api/openapi.json` was regenerated.
+- **ingest**: the status code is 413 when every file was refused for its size (was 400), and when the upload has more
+  than `RAG_PROCESSOR_MAX_FILES_PER_UPLOAD` files (default 100) or more than `RAG_PROCESSOR_MAX_UPLOAD_TOTAL_MB` in
+  total (default 500). The shape of `detail` is unchanged.
+- **ingest**: PDFs that are password-protected, damaged or too complex to analyse are refused at upload with a reason.
+  They used to be accepted as scanned PDFs.
+- **websocket**: `/ws/batch/{batch_id}` no longer accepts a token in the URL (`?token=`), because URLs are written to
+  access logs. The Cloudflare Access JWT is read from the `Cf-Access-Jwt-Assertion` header, then from the
+  `CF_Authorization` cookie.
+- **websocket**: a connection without a valid login is closed with code 4401, and one for a batch that does not exist or
+  belongs to someone else with 4404. Both used to refuse the handshake, which browsers report as a network error.
 - **config**: removed the `vector_stores` block from `config/pipelines.yaml` and `VectorStoreConfig` /
   `PipelineConfiguration.vector_stores` from `rag_processor.core.pipeline_config`. A leftover `vector_stores` key in a
   config file is ignored.
@@ -30,8 +40,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **jobs**: jobs were marked `completed` without being processed. The worker now sends each file to its service and
   completes the job only after the result is stored. A job whose service has no URL fails with
-  `pipeline_not_configured`; Office files, GIF and plain text fail with `unsupported_file_type`, because no service
-  accepts them yet.
+  `pipeline_not_configured`; Office files, GIF, plain text and Markdown fail with `unsupported_file_type`, because
+  no service accepts them yet.
+- **websocket**: live updates work behind Cloudflare Access. The endpoint only looked for the token in the URL, where
+  Cloudflare never puts it.
+- **websocket**: invalid JSON, a JSON array or a binary frame no longer ends the connection. The client gets an `error`
+  message instead.
+- **websocket**: a client whose `last_event_id` is no longer stored receives the whole stored history instead of
+  nothing.
 - **jobs**: live updates now work. The WebSocket endpoint and its Redis bridge existed, but nothing ever published an
   event. Batch and job changes are now announced after they are stored.
 - **jobs**: a batch could stay in `processing` for good when two workers finished its last jobs at the same moment, or
@@ -48,9 +64,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **docker**: Redis uses `noeviction`. `allkeys-lru` could silently drop queued jobs and job state under memory pressure.
 - **docker**: the development stack works without a Cloudflare account, allows the frontend's origin, reloads on source
   changes, has a health check that exists in the image, and listens on `127.0.0.1` only.
+- **ingest**: uploads are copied to disk in 1 MB pieces instead of being read into memory whole, and type detection
+  and routing no longer run on the event loop.
+- **ingest**: every failure before the batch is queued, including a cancelled request, removes the files of that
+  upload. A classifier error or a disconnect used to leave them on disk for good.
+- **ingest**: files are stored as `<job_id><extension>`. Long, non-ASCII or repeated names no longer fail with a 500;
+  the user's filename is kept as metadata only.
+- **ingest**: real WAV, M4A and M4V uploads are accepted. libmagic calls them `audio/x-wav`, `audio/x-m4a` and
+  `video/x-m4v`, which the allowlist does not contain. Upload validation and routing now share
+  `rag_processor.routing.mime`, which maps every libmagic name to one canonical type.
+- **ingest**: Office files that libmagic reports as `application/zip` are accepted when the archive's own member list
+  proves they are Word, Excel or PowerPoint. Archives without that proof are refused, including ones libmagic used to
+  accept because their first member is in a `word/` folder.
+- **ingest**: `.txt`, `.md`, `.markdown` and `.csv` files are accepted whatever libmagic makes of the words in them.
+  Markdown with a code sample was refused as source code, notes starting with `From:` as an email, and JSON examples as
+  `application/json`. `.md` files are now reported as `text/markdown`. A text extension never relabels binary content.
+- **routing**: classifying a PDF is bounded. At most 10 pages spread over the document are read
+  (`RAG_PROCESSOR_PDF_PROBE_MAX_PAGES`), in a child process with a time limit (`RAG_PROCESSOR_PDF_PROBE_TIMEOUT_SECONDS`,
+  default 10) and a memory limit (`RAG_PROCESSOR_PDF_PROBE_MEMORY_MB`, default 384). A 2 KB PDF could block the event
+  loop for 10 seconds, and a 300-page PDF used 2.4 GB.
 
 ### Security
 
+- **auth**: an unexpected error during token validation is answered with "Authentication failed". The text of the
+  exception, which could name internal hosts, is only logged.
+- **auth**: only `/health` and `/health/...` are public. Any path that started with `/health` was, for example
+  `/healthz` or `/health-admin`. No such route exists today.
+- **websocket**: connections from pages on other sites are refused. The `Origin` header must be missing, match the host,
+  or be listed in `RAG_PROCESSOR_CORS_ALLOWED_ORIGINS`. Behind a proxy that rewrites `Host`, list the public origin.
+- **websocket**: a connection is closed with 4401 when the login it was opened with expires.
 - **docker**: moved to the 2026-12-19 `python:3.12-slim` build and applied Debian updates, which clears every
   HIGH or CRITICAL image finding that has a fix. `.trivyignore` became `.trivyignore.yaml` with expiry dates, and five
   suppressions for fixed findings were dropped.
@@ -71,6 +113,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   results). Temporary failures are retried within the job's time limit. Results are written to
   `{result_dir}/{trace_id}/01-preprocessed/` or `02-transcribed/`. Job responses include `trace_id`, which is also
   sent to the service as `X-Correlation-ID`. A transcription that comes back without a transcript is a failure.
+- **ingest**: optional `Idempotency-Key` header on `POST /api/v1/ingest`. The same upload with the same key returns the
+  original response for 24 hours instead of creating a second batch. The answer is 409 while the first request is
+  running and 422 if the key was used for a different upload. Keys are separate per user, are released when the first
+  request fails, and have no effect when `RAG_PROCESSOR_ENQUEUE_ENABLED` is false.
+- **websocket**: every batch event has a `sequence`, counting from 1 within its batch. Clients should ignore an event
+  whose `sequence` is not higher than the last one they saw for that batch. Events that arrive while a reconnecting
+  client is being caught up are now sent after the older ones; before, they arrived first and a second time later.
 - **jobs**: a failed job now carries `error_code` and `suggested_action` next to `error_message` in
   `GET /api/v1/batch/{batch_id}` and `GET /api/v1/batch/job/{job_id}`. Messages are written for the person who uploaded
   the file; the raw exception goes to the logs only.
@@ -80,10 +129,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   forever). Records written before this release get an expiry the next time they change. Uploaded files are not deleted.
 - **api**: `POST /api/v1/ingest` returns `tracked`, which is false when background processing is turned off and the
   batch therefore cannot be looked up.
+- **ingest**: the response lists refused files in `rejected`, each with `filename` and `reason`. The list is empty when
+  every file was accepted.
 - CI: Claude Tier 0 baseline PR review caller (`.github/workflows/claude-baseline-review.yml`), a thin caller of the org reusable in `ByronWilliamsCPA/.github`. Part of the org-wide tiered-pr-review rollout.
 
 ### Changed
 
+- **fuzzing**: the fuzz targets report unexpected exceptions. They caught every exception, so a parser crash could never
+  be found.
 - **docs**: rewrote the project plan from a full repository review. It now states what works, what does not, a
   prioritised backlog with an acceptance test for each item, and the decisions that need the owner. The roadmap,
   technical spec and Level 1 page match the code, and the December 2025 phase plans are marked historical.

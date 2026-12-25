@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
@@ -16,7 +19,12 @@ from rag_processor.websocket.events import (
     EventType,
     create_batch_event,
     create_job_event,
+    get_event_history,
+    publish_event,
 )
+
+if TYPE_CHECKING:
+    import fakeredis
 
 UTC = timezone.utc  # noqa: UP017
 
@@ -407,10 +415,8 @@ class TestEventTypes:
 class TestPublishEvent:
     """Tests for publish_event function."""
 
-    def test_publish_event_to_redis(self) -> None:
+    def test_publish_event_to_redis(self, event_redis: fakeredis.FakeRedis) -> None:
         """Test publishing event to Redis channel and history."""
-        from rag_processor.websocket.events import publish_event
-
         batch_id = uuid4()
         event = BatchEvent(
             event_type=EventType.JOB_QUEUED,
@@ -419,22 +425,99 @@ class TestPublishEvent:
             message="Job queued",
         )
 
-        mock_redis = MagicMock()
+        channel = event_redis.pubsub()
+        channel.subscribe(f"batch:{batch_id}:events")
+        channel.get_message()  # subscription confirmation
 
-        with patch("rag_processor.websocket.events.logger"):
-            publish_event(event, redis_client=mock_redis)
+        publish_event(event)
 
-        # Should publish to channel
-        mock_redis.publish.assert_called_once()
-        # Should store in history list
-        mock_redis.lpush.assert_called_once()
-        # Should trim to keep last 100
-        mock_redis.ltrim.assert_called_once()
+        message = channel.get_message()
+        assert message is not None
+        assert json.loads(message["data"])["event_id"] == str(event.event_id)
+        # The same event is stored for clients that reconnect
+        assert event_redis.lrange(f"batch:{batch_id}:event_history", 0, -1) == [
+            message["data"]
+        ]
+
+    def test_history_keeps_the_last_100_events(
+        self, event_redis: fakeredis.FakeRedis
+    ) -> None:
+        """Older events are dropped, and numbering continues past the limit."""
+        batch_id = uuid4()
+        for _ in range(103):
+            publish_event(create_batch_event(EventType.JOB_QUEUED, batch_id, "queued"))
+
+        history = get_event_history(batch_id)
+        assert [event["sequence"] for event in history] == list(range(4, 104))
+
+    def test_batches_are_numbered_separately(self) -> None:
+        """Every batch starts at 1."""
+        batches = [uuid4(), uuid4()]
+        for batch_id in batches * 2:
+            publish_event(create_batch_event(EventType.JOB_QUEUED, batch_id, "queued"))
+
+        for batch_id in batches:
+            history = get_event_history(batch_id)
+            assert [event["sequence"] for event in history] == [1, 2]
+
+    @pytest.mark.parametrize("history", ["expired", "without-number", "unreadable"])
+    def test_numbering_does_not_depend_on_the_history(
+        self, event_redis: fakeredis.FakeRedis, history: str
+    ) -> None:
+        """Open pages skip lower numbers, so counting must never start over."""
+        batch_id = uuid4()
+        history_key = f"batch:{batch_id}:event_history"
+        event = create_batch_event(EventType.JOB_QUEUED, batch_id, "queued")
+        publish_event(event)
+        publish_event(event)
+
+        if history == "expired":
+            event_redis.delete(history_key)
+        elif history == "without-number":  # From a worker on an older release
+            event_redis.lpush(history_key, event.model_dump_json(exclude={"sequence"}))
+        else:
+            event_redis.lpush(history_key, "not json")
+        publish_event(event)
+
+        assert get_event_history(batch_id)[-1]["sequence"] == 3
+
+    @pytest.mark.parametrize("retention", [3600, None])
+    def test_counter_is_kept_as_long_as_the_history(
+        self, event_redis: fakeredis.FakeRedis, retention: int | None
+    ) -> None:
+        """Every event renews both keys, or neither has an expiry."""
+        batch_id = uuid4()
+        with patch("rag_processor.websocket.events.settings") as settings:
+            settings.job_retention_seconds = retention
+            publish_event(create_batch_event(EventType.JOB_QUEUED, batch_id, "queued"))
+
+        expected = -1 if retention is None else retention
+        assert [event_redis.ttl(key) for key in event_redis.scan_iter()] == [
+            expected,
+            expected,
+        ]
+
+    def test_concurrent_publishers_do_not_swap_events(
+        self, event_redis: fakeredis.FakeRedis
+    ) -> None:
+        """Clients skip numbers lower than the last, so order is delivery order."""
+        batch_id = uuid4()
+        channel = event_redis.pubsub()
+        channel.subscribe(f"batch:{batch_id}:events")
+        channel.get_message()
+
+        def publish(_: int) -> None:
+            publish_event(create_batch_event(EventType.JOB_QUEUED, batch_id, "queued"))
+
+        with ThreadPoolExecutor(8) as workers:
+            list(workers.map(publish, range(60)))
+
+        delivered = [json.loads(channel.get_message()["data"]) for _ in range(60)]
+        assert [event["sequence"] for event in delivered] == list(range(1, 61))
+        assert delivered == get_event_history(batch_id)
 
     def test_publish_event_creates_client_if_not_provided(self) -> None:
         """Test that publish_event creates Redis client when not provided."""
-        from rag_processor.websocket.events import publish_event
-
         batch_id = uuid4()
         event = BatchEvent(
             event_type=EventType.JOB_COMPLETED,
@@ -635,6 +718,7 @@ class TestWebSocketRouter:
             patch("rag_processor.websocket.router.connection_manager") as mock_manager,
         ):
             mock_manager.send_personal = AsyncMock()
+            mock_manager.release = AsyncMock()
 
             await _replay_events(mock_websocket, batch_id, event1_id)
 

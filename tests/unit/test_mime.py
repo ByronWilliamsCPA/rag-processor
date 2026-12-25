@@ -1,0 +1,186 @@
+"""Tests for the shared MIME detection module, using the installed libmagic."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import pytest
+
+from rag_processor.core.config import Settings
+from rag_processor.routing.detector import MIME_EXTENSIONS, FileTypeDetector
+from rag_processor.routing.mime import detect_mime_from_bytes, detect_mime_from_path
+from tests.unit import file_samples as samples
+
+
+class TestCanonicalType:
+    """One file must get one MIME type, whichever way it is read."""
+
+    @pytest.mark.parametrize(
+        ("filename", "content", "expected"),
+        [
+            ("a.wav", samples.wav(), "audio/wav"),
+            ("a.m4a", samples.m4a(), "audio/mp4"),
+            ("a.mp3", samples.mp3_with_cover_art(), "audio/mpeg"),
+            ("d.doc", samples.legacy_doc(), "application/msword"),
+            ("d.docx", samples.ooxml("word/document.xml"), samples.DOCX),
+            ("d.zip", samples.zip_of("a", "b"), "application/zip"),
+            ("d.md", samples.MARKDOWN_WITH_PYTHON, "text/markdown"),
+        ],
+    )
+    def test_path_and_bytes_agree(
+        self, tmp_path: Path, filename: str, content: bytes, expected: str
+    ) -> None:
+        """The upload endpoint reads from disk; other callers pass bytes."""
+        stored = tmp_path / "stored.part"
+        stored.write_bytes(content)
+
+        assert detect_mime_from_path(stored, filename) == expected
+        assert detect_mime_from_bytes(content, filename) == expected
+
+    @pytest.mark.parametrize(
+        ("filename", "expected"),
+        [
+            ("page.md", "text/markdown"),
+            ("page.txt", "text/plain"),
+            ("page.html", "text/html"),
+            (None, "text/html"),
+        ],
+    )
+    def test_extension_picks_the_kind_of_text(
+        self, filename: str | None, expected: str
+    ) -> None:
+        """Only a known text extension overrides what libmagic guessed."""
+        content = b"<!DOCTYPE html>\n<html><body><p>Hi</p></body></html>\n"
+
+        assert detect_mime_from_bytes(content, filename) == expected
+
+    @pytest.mark.parametrize("extension", [".txt", ".md", ".markdown", ".csv"])
+    @pytest.mark.parametrize(
+        "content",
+        [
+            b"From: a@example.com\nTo: b@example.com\nSubject: Hi\n\nHello\n",
+            b'{"a": 1, "b": [1, 2, 3]}\n',
+            b'<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg"/>\n',
+            b"%!PS-Adobe-3.0\n%%Title: x\n",
+            b"{\\rtf1\\ansi hello}",
+            "Caf\u00e9 na\u00efve\n".encode(),
+            "Caf\u00e9 na\u00efve\n".encode("latin-1"),
+            "Meeting notes\n".encode("utf-16"),
+        ],
+        ids=[
+            "email",
+            "json",
+            "svg",
+            "postscript",
+            "rtf",
+            "utf-8",
+            "latin-1",
+            "utf-16",
+        ],
+    )
+    def test_text_named_as_text_is_text(self, content: bytes, extension: str) -> None:
+        """Whatever libmagic makes of the words, the user called it text."""
+        expected = {".txt": "text/plain", ".csv": "text/csv"}
+
+        assert detect_mime_from_bytes(content, f"a{extension}") == expected.get(
+            extension, "text/markdown"
+        )
+
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            (samples.pdf(), "application/pdf"),
+            (samples.wav(), "audio/wav"),
+            (samples.zip_of("a", "b"), "application/zip"),
+            (b"hello\0world\n", "application/octet-stream"),
+            (b"plain text\n" * 200_000 + b"\0\1\2", "application/octet-stream"),
+        ],
+        ids=["ascii-pdf", "wav", "zip", "nul-byte", "nul-byte-after-2-mb-of-text"],
+    )
+    def test_text_extension_does_not_relabel_other_content(
+        self, tmp_path: Path, content: bytes, expected: str
+    ) -> None:
+        """A binary file keeps its own type when it is named like a text file."""
+        path = tmp_path / "a.txt"
+        path.write_bytes(content)
+
+        assert detect_mime_from_path(path) == expected
+        assert detect_mime_from_bytes(content, "a.txt") == expected
+
+    def test_documentation_of_this_repository(self) -> None:
+        """Real Markdown, much of it with code samples, is all Markdown."""
+        root = Path(__file__).parents[2]
+        documents = [*root.glob("*.md"), *(root / "docs").rglob("*.md")]
+        assert len(documents) > 30
+
+        others = {
+            str(path.relative_to(root)): mime_type
+            for path in documents
+            if (mime_type := detect_mime_from_path(path)) != "text/markdown"
+        }
+        assert others == {}
+
+    @pytest.mark.parametrize(
+        ("reported", "expected"),
+        [("audio/vnd.wave", "audio/wav"), ("audio/x-flac", "audio/flac")],
+    )
+    def test_names_used_by_other_libmagic_releases(
+        self, monkeypatch: pytest.MonkeyPatch, reported: str, expected: str
+    ) -> None:
+        """The installed libmagic never says these, so its answer is replaced."""
+
+        class OtherLibmagic:
+            def from_buffer(self, _: bytes) -> str:
+                return f"{reported}; charset=binary"
+
+        monkeypatch.setattr("rag_processor.routing.mime._libmagic", OtherLibmagic)
+
+        assert detect_mime_from_bytes(b"any", "a.bin") == expected
+
+    @pytest.mark.parametrize("cut", [1, 10, 30, 200])
+    def test_truncated_office_file_is_a_plain_zip(self, cut: int) -> None:
+        """Without a complete member list there is no proof it is Office."""
+        content = samples.ooxml("word/document.xml")[:-cut]
+
+        assert detect_mime_from_bytes(content, "d.docx") == "application/zip"
+
+    def test_member_list_is_read_up_to_a_limit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A huge member list is cut off instead of loaded into memory."""
+        reads: list[int | None] = []
+
+        class SpyStream(io.BytesIO):
+            def read(self, size: int | None = -1, /) -> bytes:
+                reads.append(size)
+                return super().read(size)
+
+        monkeypatch.setattr("rag_processor.routing.mime._ZIP_MAX_DIRECTORY", 100)
+        monkeypatch.setattr("rag_processor.routing.mime.io.BytesIO", SpyStream)
+
+        # The office part is listed last, past the limit, so it is never seen.
+        content = samples.ooxml("word/document.xml")
+        assert detect_mime_from_bytes(content, "d.docx") == "application/zip"
+        assert reads[-1] == 100
+
+    def test_every_allowed_type_has_an_extension(self) -> None:
+        """Stored files are named after their type, so each type needs one."""
+        allowed = Settings().allowed_mime_types
+
+        assert [mime for mime in allowed if mime not in MIME_EXTENSIONS] == []
+
+
+class TestDetectorFromPath:
+    """FileTypeDetector must judge the user's filename, not the stored name."""
+
+    def test_uses_the_original_filename(self, tmp_path: Path) -> None:
+        """The stored name carries no information about the upload."""
+        stored = tmp_path / "0b1c.part"
+        stored.write_bytes(samples.wav())
+
+        result = FileTypeDetector().detect_from_path(stored, "memo.wav")
+
+        assert result.mime_type == "audio/wav"
+        assert result.extension_match is True
+        assert result.confidence == "high"

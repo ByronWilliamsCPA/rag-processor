@@ -242,6 +242,7 @@ def create_app() -> FastAPI:
             "X-Correlation-ID",
             "X-Request-ID",
             "Cf-Access-Jwt-Assertion",
+            "Idempotency-Key",
         ],
         expose_headers=[
             "X-Correlation-ID",
