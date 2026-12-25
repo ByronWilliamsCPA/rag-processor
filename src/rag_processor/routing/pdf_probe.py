@@ -28,6 +28,7 @@ from pdfminer.pdfdevice import PDFTextDevice
 from pdfminer.pdfdocument import PDFEncryptionError, PDFPasswordIncorrect
 from pdfminer.pdfinterp import PDFPageInterpreter
 from pdfminer.pdftypes import dict_value, int_value, stream_value
+from pdfminer.psparser import literal_name
 
 from rag_processor.core.exceptions import ValidationError
 from rag_processor.utils.logging import get_logger
@@ -63,6 +64,8 @@ _PICTURE_COVERAGE = 0.10
 _DRAWN_PAGE_CURVES = 500
 # A content stream this short can place pictures but not set a page of text.
 _PLACING_ONLY_BYTES = 1024
+# A content stream draws a picture or form as "/Name Do".
+_DRAWN_OBJECT = re.compile(rb"/([^\s/<>\[\]()]+)\s+Do\b")
 # Pages outside the sample that are checked, cheaply, for being pictures.
 _MAX_PAGES_SEARCHED = 1000
 # Text rendering modes that paint nothing (PDF 1.7, table 106).
@@ -488,30 +491,45 @@ def _find_picture_only(
 def _only_places_objects(page: Page) -> bool:
     """Check for a page that draws a picture or form and next to nothing else.
 
+    Some tools wrap a whole page of text or drawing in a form, so a form that is
+    drawn has to be short as well. Reading those pages would cost as much again
+    as the sample.
+
     Args:
         page (Page): Page to check, without parsing it.
 
     Returns:
-        bool: True if it has such objects and a very short content stream.
+        bool: True if it has such objects, a very short content stream, and draws
+        no long form.
 
     Raises:
         MemoryError: If the process runs out of memory.
     """
     try:
-        if not dict_value(page.page_obj.resources.get("XObject")):
+        xobjects = dict_value(page.page_obj.resources.get("XObject"))
+        if not xobjects:
             return False
         parts = [stream_value(part) for part in page.page_obj.contents]
         # The stored size is checked first, so that only small streams are
         # decompressed: a page of prose can also be stored in a kilobyte.
         if sum(int_value(part.get("Length")) for part in parts) > _PLACING_ONLY_BYTES:
             return False
-        length = sum(len(part.get_data()) for part in parts)
+        content = b"\n".join(part.get_data() for part in parts)
+        if len(content) > _PLACING_ONLY_BYTES:
+            return False
+        for name in _DRAWN_OBJECT.findall(content):
+            drawn = stream_value(xobjects.get(name.decode("latin-1")))
+            if (
+                literal_name(drawn.get("Subtype")) == "Form"
+                and int_value(drawn.get("Length")) > _PLACING_ONLY_BYTES
+            ):
+                return False
     except MemoryError:
         raise
     except Exception as exc:  # noqa: BLE001 - see the note in measure_text
         logger.info("PDF page skipped", error_type=type(exc).__name__)
         return False
-    return length <= _PLACING_ONLY_BYTES
+    return True
 
 
 class _PaintCounter(PDFTextDevice):

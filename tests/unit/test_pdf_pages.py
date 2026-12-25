@@ -228,6 +228,54 @@ class TestGeometry:
         assert pdf_probe._share_of_page(image, (0, 0, 0, 0)) == 0.0
 
 
+def _wrapped_in_forms(pages: int, scanned: int, *, strokes: int) -> bytes:
+    """Every page is drawn by one form, as some merging tools write them."""
+    rng = _rng()
+    pdf = measure._Pdf()
+    for number in range(1, pages + 1):
+        if number == scanned:
+            scan = pdf.image(measure._scan(rng))
+            resources = pdf.resources({"Im0": scan})
+            form = pdf.stream(
+                measure._draw("Im0", 0, 0, *measure.LETTER),
+                b"/Type /XObject /Subtype /Form /BBox [0 0 612 792] "
+                b"/Resources %d 0 R" % resources,
+            )
+        else:
+            lines = b"".join(
+                b"%d %d m %d %d l S\n" % tuple(rng.randrange(600) for _ in range(4))
+                for _ in range(strokes)
+            )
+            form = pdf.form(lines + measure._text(72, 720, measure._prose(rng, 40)))
+        pdf.page(b"q /Page Do Q\n", xobjects={"Page": form})
+    return pdf.build()
+
+
+class TestPagesWrappedInForms:
+    """A short page that draws a long form is not taken for a picture."""
+
+    def test_long_forms_are_not_read_outside_the_sample(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Reading them would double the time a long document takes."""
+        content = _wrapped_in_forms(pages=40, scanned=0, strokes=200)
+        read = _count_reads(monkeypatch)
+
+        result = _classify(content)
+
+        assert result.classification == BORN_DIGITAL
+        assert len(read) == 10
+
+    def test_a_scan_wrapped_in_a_form_is_still_found(self) -> None:
+        assert 11 - 1 not in pdf_probe._spread(40, 10)
+        content = _wrapped_in_forms(pages=40, scanned=11, strokes=200)
+
+        result = _classify(content)
+
+        assert result.classification == SCANNED
+        assert result.details["pages_needing_ocr"] == 1
+
+
 def _cropped_scan_after_text(crop: str, *, rotate: int = 0, origin: int = 0) -> bytes:
     """A text page, then a scan on a sheet twice its size, cropped to the scan."""
     pdf = measure._Pdf()
