@@ -108,7 +108,9 @@ RAG Processor WebUI eliminates operational friction by providing a single, authe
 
 ## Assumptions to Validate
 
-- [ ] **Pipeline API Stability**: Processing pipeline APIs provide stable HTTP endpoints with documented request/response formats and error codes. *Checked 2026-12-25*: the services work, but their written contracts describe a different interface (decision 1 in the [project plan](PROJECT-PLAN.md))
+- [ ] **Pipeline API Stability**: Processing pipeline APIs provide stable HTTP endpoints with documented
+  request/response formats and error codes. *Checked 2026-12-25* by reading the services' code, not running
+  them: their written contracts describe a different interface (decision 2 in the [project plan](PROJECT-PLAN.md))
 - [ ] **Cloudflare Access Configuration**: Cloudflare Access is already configured with appropriate application audience tags
 - [ ] **File Size Distribution**: Typical file sizes are <100MB, fitting within single HTTP request upload limits without requiring multipart chunking
 - [ ] **User Volume**: Peak concurrent users will not exceed 100 during MVP phase, allowing for straightforward Redis queue management without horizontal scaling

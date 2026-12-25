@@ -197,14 +197,15 @@ Failed and unfinished files have no folder. Download the ZIP again after they su
 ### What is in a result
 
 **PDF and image files** give `result.json`. It is written by the document processing service and
-describes the file: for example the number of pages, the type of PDF, quality scores, problems
-found and corrected on each page, and a recommendation for how to read the text. It does **not**
+describes the file: for example the number of pages, the type of PDF, quality scores, the number
+of problems found on each page, and a recommendation for how to read the text. It does **not**
 contain the text of the document, and you do not get a cleaned copy of the file. The exact
 fields are set by that service and can change. If pages were left out, the file also has a
 `gateway_warnings` entry.
 
 **Audio and video files** give a ZIP with `result.json` and, when the transcription service
-provides them:
+provides them, the files below. The page does not warn you if some are missing, so check that the
+ones you need are there.
 
 | File | Contents |
 | --- | --- |

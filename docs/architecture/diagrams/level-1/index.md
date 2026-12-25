@@ -3,14 +3,14 @@ title: "Level 1: Ingest Architecture"
 schema_type: common
 status: published
 owner: core-maintainer
-purpose: "Component view of the Ingest service (rag-processor) as built, with stubs and gaps marked."
+purpose: "Component view of the Ingest service (rag-processor) as built, with gaps marked."
 tags:
   - architecture
   - level-1
 ---
 
-Ingest accepts uploads, identifies and classifies each file, picks a target pipeline, and tracks job status. The
-processing step that would hand files to Prepare-Doc or Prepare-Audio is a stub. Context:
+Ingest accepts uploads, identifies and classifies each file, picks a target pipeline, sends the file to Prepare-Doc or
+Prepare-Audio and tracks job status. Both handoffs have been tested against stand-in services only. Context:
 [Level 0](../level-0/index.md).
 
 ## Components
@@ -20,24 +20,26 @@ flowchart LR
     UI["React UI<br/>frontend/ (Vite)"]
     subgraph app["FastAPI app (src/rag_processor)"]
         AUTH["auth/cloudflare.py<br/>Access JWT check"]
-        API["api/: ingest, batch,<br/>user, health"]
+        API["api/: ingest, batch, results,<br/>user, health; metrics.py"]
         WS["websocket/<br/>/ws/batch/id"]
         ROUTE["routing/<br/>detector, classifier, router"]
     end
-    STORE[("Local disk<br/>upload_dir=/data/uploads")]
+    STORE[("Local disk<br/>/data/uploads<br/>/data/results")]
     REDIS[("Redis<br/>jobs, batches, events")]
-    WORKER["RQ worker<br/>queue/jobs.py"]
-    DOWN["Prepare-Doc / Prepare-Audio<br/>(HTTP, not yet called)"]
+    WORKER["RQ workers<br/>queue/, pipelines/"]
+    DOWN["Prepare-Doc / Prepare-Audio<br/>(HTTP)"]
 
-    UI -- "POST /api/v1/ingest" --> API
+    UI -- "upload, status, results" --> API
     UI -- "WebSocket" --> WS
     API --> AUTH
     API --> ROUTE
     API -- "write files" --> STORE
     API -- "persist and enqueue<br/>if enqueue_enabled" --> REDIS
     REDIS --> WORKER
-    WORKER -. "_run_pipeline: no-op" .-> DOWN
-    WORKER -- "status, progress" --> REDIS
+    STORE -- "uploaded file" --> WORKER
+    WORKER -- "send file" --> DOWN
+    WORKER -- "results" --> STORE
+    WORKER -- "status, events" --> REDIS
     REDIS --> WS
 ```
 
@@ -50,13 +52,13 @@ flowchart LR
 3. `routing/` detects the type from magic bytes (`detector.py`), splits PDFs into scanned and born-digital with
    pdfplumber (`classifier.py`), and maps the class to a target pipeline (`router.py`): scanned PDF and image to OCR,
    born-digital PDF and other documents to document processing, audio and video to transcription, unknown to none.
-4. If `enqueue_enabled` is true (default off), the batch and jobs are saved to Redis and enqueued on RQ. Otherwise the
-   upload returns and nothing is queued.
-5. The RQ worker runs `process_job_task`, which calls `_run_pipeline` (`queue/jobs.py`). That function only logs a debug
-   line. The job is then marked `COMPLETED` and batch progress is updated, so a completed job does not mean any
-   downstream service saw the file.
-6. Status is available from `GET /api/v1/batch/{batch_id}` and `GET /api/v1/batch/job/{job_id}`. The web page does not
-   use them yet. `WS /ws/batch/{batch_id}` accepts a connection, but no status changes are published to it.
+4. If `enqueue_enabled` is true (off by default, on in the Compose files), the batch and jobs are saved to Redis and
+   enqueued on RQ. Otherwise the upload returns with `tracked: false` and nothing processes the files.
+5. An RQ worker (`queue/`) sends the file to the service that `config/pipelines.yaml` names for its pipeline
+   (`pipelines/`), stores what comes back under `{result_dir}/{trace_id}/`, and only then marks the job completed. A
+   failure is recorded on the job with an error code.
+6. Every change is published to Redis and reaches the web page over `WS /ws/batch/{batch_id}`. The page falls back to
+   the status API, lists earlier batches, retries failed jobs and downloads results.
 
 ## Interfaces
 
@@ -64,42 +66,39 @@ flowchart LR
 | --- | --- | --- |
 | `/health` | In | Built |
 | `/api/v1/user` | In | Built |
-| `POST /api/v1/ingest`, `GET /api/v1/ingest/health` | In | Built |
-| `GET /api/v1/batch/{batch_id}`, `GET /api/v1/batch/job/{job_id}` | In | Built |
-| `WS /ws/batch/{batch_id}` | In | Partial |
-| Prepare-Doc and Prepare-Audio HTTP calls | Out | Not built |
+| `POST /api/v1/ingest`, `GET /api/v1/ingest/health`, `GET /api/v1/ingest/limits` | In | Built |
+| Batch list, batch and job status, result downloads, retry (`/api/v1/batch`) | In | Built |
+| `WS /ws/batch/{batch_id}` | In | Built |
+| `GET /metrics` (no sign-in, internal network only) | In | Built |
+| Prepare-Doc `POST /process`, Prepare-Audio `POST /api/v1/process` | Out | Built, not run against real services |
 | Writes to shared object storage (`00-source/`) | Out | Not built |
 
-`core/pipeline_config.py` and `config/pipelines.yaml` define outbound endpoints, but only the unit test imports the
-loader; no application code does.
-
-## Contract mismatches to resolve before wiring downstream
+## Gaps against the Level 0 design
 
 The Level 0 page describes Ingest writing the original upload to `00-source/` in S3-compatible storage, and the
 contracts (`ingest-prepare-doc-contract.md`, `ingest-prepare-audio-contract.md` in
 [image-preprocessing-detector](https://github.com/williaby/image-preprocessing-detector)) define the handoff. The code
 differs:
 
-- Uploads go to local disk, not object storage.
-- `config/pipelines.yaml` names four endpoints: OCR (`:8001/api/v1/ocr`), transcription (`:8002/api/v1/process`),
-  document processing (`:8003/api/v1/extract`), and fusion (`:8004/api/v1/fuse`). Only the transcription route exists.
-  The other three predate the current stage design and do not map to the Prepare-Doc and Unify stages.
-- The file sets bearer authentication, while both services expect an `X-API-Key` header.
-- The services do not follow the written contracts either. Both take a direct file upload, not an object storage path.
-  Prepare-Audio answers with a job to poll, and Prepare-Doc answers with the result.
-- Ingest has no `trace_id`-keyed layout yet; jobs are keyed by `batch_id` and `job_id`.
+- Uploads and results are on local disk, not in object storage. Results use the `{trace_id}/01-preprocessed/` and
+  `{trace_id}/02-transcribed/` layout; there is no `00-source/`.
+- Both services take a direct file upload with an `X-API-Key` header, not an object storage path. Prepare-Audio answers
+  with a job to poll, and Prepare-Doc answers with the result.
+- Prepare-Doc's result holds quality scores and page facts, but no extracted text. Ingest does not call Unify.
+- No service takes Office, GIF, text, Markdown or CSV files, so those jobs fail.
 
 ## Status
 
 | Capability | Status |
 | --- | --- |
 | Upload, validation, local storage | Built |
-| Cloudflare Access JWT auth | Built |
-| Type detection and scanned vs born-digital classification | Built |
+| Cloudflare Access JWT auth | Built, not run against a real Access application |
+| Type detection and scanned vs born-digital classification | Built, below the 95% accuracy target |
 | Routing decision to a target pipeline | Built |
-| Redis and RQ queue, worker, job and batch status | Built, enqueue off by default |
-| WebSocket progress events | Partial: the endpoint works, but nothing publishes job or batch changes |
-| React page | Partial: upload is built, batch and job status is not shown |
-| Pipeline processing step (`_run_pipeline`) | Stub: logs only, job still marked complete |
-| HTTP handoff to Prepare-Doc and Prepare-Audio | Not built |
-| Object storage writes and `trace_id` layout | Not built |
+| Redis and RQ queue, workers, job and batch status | Built, enqueue off by default |
+| WebSocket progress events | Built |
+| React page: upload, status, history, retry, downloads | Built |
+| HTTP handoff to Prepare-Doc and Prepare-Audio | Built, tested with stand-in services only |
+| Object storage writes | Not built |
+
+The [project plan](../../../planning/PROJECT-PLAN.md) lists what is still open.

@@ -51,6 +51,9 @@ change either. A cleanup run while two workers held jobs left those jobs' files 
 | The process running one job is killed, for example for lack of memory | The job fails with `worker_lost` at once | Retry, or give the worker more memory |
 | `docker compose stop` or `down`, later `up -d` | Queued jobs are kept and run. A running job gets 60 seconds to finish; else it fails with `worker_lost` about three minutes after the stack is back | Retry the failed jobs |
 
+One case is not covered: a worker killed just after it took a job, before the job started, leaves that job **Queued**.
+It has no **Retry** button, so upload the file again.
+
 Retry a failed job with the button on the status page, or `POST /api/v1/batch/job/{job_id}/retry`. The file is sent to
 the service again, so whatever one run of the service costs is spent again.
 
