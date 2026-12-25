@@ -166,6 +166,8 @@ pages it checks only 1,000 of them.
 
 ## What a generated set cannot prove
 
+- **An independent test.** The classifier changes were made after seeing which of these files failed, so the gain from
+  before to now is likely to be larger than on files nobody has looked at.
 - **Real scans and real PDF writers.** The set holds the cases its author thought of. Scanner software, office exports,
   signing services and merge tools build pages in many other ways. None of the files here came from any of them.
 - **Your mix of files.** The number of files in each class was chosen to exercise the code, so the overall rate depends
