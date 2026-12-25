@@ -1,0 +1,18 @@
+# Installed inside the image. The host's copy may hold binaries for another platform.
+node_modules/
+
+# A developer's API address must not end up in a production bundle.
+.env*
+
+# Build and test output
+dist/
+coverage/
+playwright-report/
+test-results/
+*.tsbuildinfo
+
+# Not needed to build or serve the app
+Dockerfile
+.dockerignore
+README.md
+scripts/

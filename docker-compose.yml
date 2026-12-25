@@ -95,12 +95,17 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
       target: development
-    image: rag_processor-frontend:${VERSION:-latest}
+    # Not the production tag: Compose reuses an existing image, so the production
+    # stack would otherwise start this dev server.
+    image: rag_processor-frontend-dev:${VERSION:-latest}
     container_name: rag_processor-frontend
     ports:
-      - "${FRONTEND_PORT:-3000}:3000"
+      # Loopback only: a Vite dev server is not meant to be reachable by others.
+      - "127.0.0.1:${FRONTEND_PORT:-3000}:3000"
     environment:
-      - VITE_API_URL=http://localhost:${APP_PORT:-8000}
+      # Where the dev server forwards /api, /health and /ws. The browser itself only
+      # talks to the dev server.
+      API_PROXY_TARGET: http://app:8000
     volumes:
       # Development: Mount source code for hot reload
       - ./frontend/src:/app/src:ro

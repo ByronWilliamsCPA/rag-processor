@@ -11,8 +11,8 @@ WORKDIR /app
 # Copy package files
 COPY package*.json ./
 
-# Install dependencies
-RUN npm ci --only=production=false
+# Install dependencies (the build needs the dev dependencies too)
+RUN npm ci
 
 # =============================================================================
 # Stage 2: Builder
@@ -27,9 +27,11 @@ COPY --from=deps /app/node_modules ./node_modules
 # Copy source code
 COPY . .
 
-# Build arguments for environment configuration
-ARG VITE_API_URL=/api
-ENV VITE_API_URL=${VITE_API_URL}
+# There is no argument for the API address: nginx.conf serves the UI and the API
+# from one origin, and its content security policy allows no other.
+# Only needed when signing out must not use Cloudflare's /cdn-cgi/access/logout.
+ARG VITE_CLOUDFLARE_LOGOUT_URL=
+ENV VITE_CLOUDFLARE_LOGOUT_URL=${VITE_CLOUDFLARE_LOGOUT_URL}
 
 # Build the application
 RUN npm run build
@@ -62,9 +64,9 @@ RUN addgroup -g 1001 -S appgroup && \
 # Expose port 80
 EXPOSE 80
 
-# Health check
+# Health check of nginx itself. /health/ belongs to the backend.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD wget -q --spider http://localhost/health || exit 1
+    CMD wget -q --spider http://127.0.0.1/nginx-health || exit 1
 
 # Run as non-root user
 USER appuser
