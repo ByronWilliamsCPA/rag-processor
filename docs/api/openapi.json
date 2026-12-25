@@ -566,7 +566,11 @@
             }
           }
         },
-        "security": []
+        "security": [
+          {
+            "CloudflareAccessJwt": []
+          }
+        ]
       }
     }
   },

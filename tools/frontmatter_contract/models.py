@@ -18,8 +18,9 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-# Regular expression for validating snake_case tags
-TAG = re.compile(r"^[a-z0-9_]+$")
+# Regular expression for validating tags: snake_case, or the established name of an
+# architecture diagram level ("level-0")
+TAG = re.compile(r"^(?:[a-z0-9_]+|level-[0-9])$")
 
 
 class Author(BaseModel):
@@ -117,7 +118,7 @@ class CommonFM(BaseModel):
 
     @field_validator("tags", mode="after")
     def _tags(cls, v: list[str]) -> list[str]:  # noqa: N805  # fmt: skip
-        """Validate that all tags are snake_case lowercase."""
+        """Validate that all tags are snake_case lowercase or a diagram level."""
         bad = [t for t in v if not TAG.fullmatch(t)]
         if bad:
             raise ValueError(f"tags must be snake_case lowercase: {bad}")

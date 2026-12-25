@@ -156,13 +156,11 @@ class TestErrorHandling:
             )
 
         assert response.status_code == status.HTTP_400_BAD_REQUEST
-        detail = response.json()["detail"]
-        # Detail may be a string or a dict depending on error format
-        if isinstance(detail, str):
-            assert "not allowed" in detail.lower()
-        else:
-            # Check if it's a structured error response
-            assert detail is not None
+        errors = response.json()["detail"]["errors"]
+        assert len(errors) == 1
+        assert "bad.exe" in errors[0]
+        assert "application/x-executable" in errors[0]
+        assert "not allowed" in errors[0]
 
 
 class TestEventPublishing:

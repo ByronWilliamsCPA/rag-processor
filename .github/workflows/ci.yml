@@ -3,7 +3,7 @@
 #
 # Features:
 #   - Standard quality checks (tests, linting, type checking)
-#   - Security scanning (Bandit, Safety)
+#   - Security scanning (Bandit, pip-audit)
 #   - Optional SonarCloud/Codecov integration
 name: CI
 
@@ -44,6 +44,37 @@ jobs:
       no-build: false
 
 
+  # Which tests the shared workflow above runs, and when, is not controlled here. The
+  # suite also guards files that are not Python (docs/api/openapi.json, .env.example,
+  # the compose files, front matter in docs/, these workflows), so all of it runs in
+  # this job on every change, with the coverage floor.
+  full-tests:
+    name: Full Test Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      UV_PYTHON: "3.12"
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        with:
+          egress-policy: audit
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          enable-cache: true
+          prune-cache: true
+      - name: Install dependencies
+        run: uv sync --frozen --all-extras
+      - name: Run all tests with the coverage floor
+        run: uv run --no-sync pytest --cov-fail-under=80
+
   playwright-e2e:
     name: Playwright E2E Tests
     runs-on: ubuntu-latest
@@ -57,8 +88,9 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
         with:
-          # egress-policy: block -- enabled 2026-05-23 (compliance audit). If a CI run fails on a network call, switch this single occurrence back to audit and capture the missing endpoint in the issue tracker.
-          egress-policy: audit  # TODO: switch to block after 2026-06-30 (compliance audit deferral)
+          # Audit only: blocking needs an allowed-endpoints list taken from the
+          # audit results of real runs of this job.
+          egress-policy: audit
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup Node
@@ -160,23 +192,29 @@ jobs:
     name: CI Gate
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [ci, playwright-e2e, container-smoke, frontend-checks]
+    needs: [ci, full-tests, playwright-e2e, container-smoke, frontend-checks]
     if: always()
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
         with:
-          # egress-policy: block -- enabled 2026-05-23 (compliance audit). If a CI run fails on a network call, switch this single occurrence back to audit and capture the missing endpoint in the issue tracker.
-          egress-policy: audit  # TODO: switch to block after 2026-06-30 (compliance audit deferral)
+          # Audit only: blocking needs an allowed-endpoints list taken from the
+          # audit results of real runs of this job.
+          egress-policy: audit
       - name: Check CI results
         env:
           CI_RESULT: ${{ needs.ci.result }}
+          TESTS_RESULT: ${{ needs.full-tests.result }}
           E2E_RESULT: ${{ needs.playwright-e2e.result }}
           SMOKE_RESULT: ${{ needs.container-smoke.result }}
           FRONTEND_RESULT: ${{ needs.frontend-checks.result }}
         run: |
           if [ "$CI_RESULT" != "success" ]; then
             echo "::error::CI Gate failed: CI result is $CI_RESULT"
+            exit 1
+          fi
+          if [ "$TESTS_RESULT" != "success" ]; then
+            echo "::error::CI Gate failed: full test suite result is $TESTS_RESULT"
             exit 1
           fi
           if [ "$E2E_RESULT" != "success" ]; then

@@ -62,7 +62,9 @@ jobs:
       - name: Harden the runner
         uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
         with:
-          egress-policy: audit  # TODO: switch to block after 2026-06-30 (SLSA L3 hermetic build isolation)
+          # Audit only: blocking (the goal for SLSA L3 build isolation) needs an
+          # allowed-endpoints list taken from the audit results of real runs.
+          egress-policy: audit
 
       - name: Resolve source run id
         id: source_run

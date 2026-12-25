@@ -37,8 +37,9 @@ jobs:
       - name: Harden the runner
         uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
         with:
-          # egress-policy: block -- enabled 2026-05-23 (compliance audit). If a CI run fails on a network call, switch this single occurrence back to audit and capture the missing endpoint in the issue tracker.
-          egress-policy: audit  # TODO: switch to block after 2026-06-30 (compliance audit deferral)
+          # Audit only: blocking needs an allowed-endpoints list taken from the
+          # audit results of real runs of this job.
+          egress-policy: audit
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,17 +62,17 @@ jobs:
       - name: Install dependencies
         run: uv sync --all-extras
 
+      # Paths, confidence and the commented whitelist are in [tool.vulture] in
+      # pyproject.toml.
       - name: Run vulture
         run: |
-          echo "## Dead Code Report" >> $GITHUB_STEP_SUMMARY
-          uv run vulture src/ --min-confidence 90 | tee vulture-report.txt || true
-          if [ -s vulture-report.txt ]; then
-            echo '```' >> $GITHUB_STEP_SUMMARY
-            cat vulture-report.txt >> $GITHUB_STEP_SUMMARY
-            echo '```' >> $GITHUB_STEP_SUMMARY
-            echo "::warning::Potential dead code detected. Review vulture report."
-          else
-            echo "No dead code detected with 90% confidence." >> $GITHUB_STEP_SUMMARY
+          # Any finding at the configured confidence fails here.
+          uv run --no-sync vulture
+          # Unused functions and classes only reach 60%. Exit code 3 means "found
+          # something"; any other failure stops the step.
+          report=$(uv run --no-sync vulture --min-confidence 60) || [ $? -eq 3 ]
+          if grep -E ': unused (function|class) ' <<< "$report"; then
+            exit 1
           fi
 
   # Documentation Link Check
@@ -83,15 +84,32 @@ jobs:
       - name: Harden the runner
         uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
         with:
-          # egress-policy: block -- enabled 2026-05-23 (compliance audit). If a CI run fails on a network call, switch this single occurrence back to audit and capture the missing endpoint in the issue tracker.
-          egress-policy: audit  # TODO: switch to block after 2026-06-30 (compliance audit deferral)
+          # Audit only: blocking needs an allowed-endpoints list taken from the
+          # audit results of real runs of this job.
+          egress-policy: audit
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Check documentation links
+      # Links between files in this repository are under our control, so a broken
+      # one fails the job. --offline checks local files only.
+      - name: Check internal links
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
+        with:
+          args: >-
+            --verbose
+            --no-progress
+            --offline
+            './docs/**/*.md'
+            './README.md'
+            './CONTRIBUTING.md'
+          fail: true
+          jobSummary: true
+
+      # Advisory: another site being down or slow must not block a pull request.
+      - name: Report broken external links (does not fail)
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
         with:
           args: >-
@@ -109,7 +127,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-
   # Dependency and Standards Validation
   dependency-standards-validation:
     name: Dependency & Standards Validation
@@ -119,8 +136,9 @@ jobs:
       - name: Harden the runner
         uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
         with:
-          # egress-policy: block -- enabled 2026-05-23 (compliance audit). If a CI run fails on a network call, switch this single occurrence back to audit and capture the missing endpoint in the issue tracker.
-          egress-policy: audit  # TODO: switch to block after 2026-06-30 (compliance audit deferral)
+          # Audit only: blocking needs an allowed-endpoints list taken from the
+          # audit results of real runs of this job.
+          egress-policy: audit
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -199,32 +217,17 @@ jobs:
           DEAD_CODE_RESULT: ${{ needs.dead-code.result }}
           LINK_RESULT: ${{ needs.link-check.result }}
         run: |
-          echo "## PR Validation Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-
-          if [ "$DEP_RESULT" == "success" ]; then
-            echo "Dependency and Standards Validation: Passed" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "Dependency and Standards Validation: $DEP_RESULT" >> $GITHUB_STEP_SUMMARY
-          fi
-
-          if [ "$DEAD_CODE_RESULT" == "success" ]; then
-            echo "Dead Code Check: Passed" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "Dead Code Check: $DEAD_CODE_RESULT" >> $GITHUB_STEP_SUMMARY
-          fi
-
-          if [ "$LINK_RESULT" == "success" ]; then
-            echo "Link Check: Passed" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "Link Check: $LINK_RESULT" >> $GITHUB_STEP_SUMMARY
-          fi
-          # Fail if required checks failed
-          if [ "$DEP_RESULT" == "failure" ]; then
-            echo ""
-            echo "Required validation checks failed. Please review and fix issues." >> $GITHUB_STEP_SUMMARY
-            exit 1
-          fi
-
-          echo ""
-          echo "All validation checks passed!" >> $GITHUB_STEP_SUMMARY
+          echo "## PR Validation Summary" >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          while read -r result name; do
+            echo "- ${name}: ${result}" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$result" != "success" ]; then
+              echo "::error::${name}: ${result}"
+              status=1
+            fi
+          done <<EOF
+          $DEP_RESULT Dependency and Standards Validation
+          $DEAD_CODE_RESULT Dead Code Check
+          $LINK_RESULT Internal Documentation Links
+          EOF
+          exit "$status"

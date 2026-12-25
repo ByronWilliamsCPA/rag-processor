@@ -60,19 +60,32 @@ FIPS_VERIFY_PACKAGES: dict[str, str] = {
 # Non-FIPS approved hash algorithms
 NON_FIPS_HASHES = {"md5", "md4", "sha1", "sha", "ripemd160"}
 
-# Non-FIPS approved ciphers/algorithms
+# Non-FIPS approved ciphers, as the crypto libraries name them (lowercase, without
+# underscores)
 NON_FIPS_CIPHERS = {
     "des",
+    "des3",
     "3des",
     "tripledes",
     "rc2",
+    "arc2",
     "rc4",
+    "arc4",
     "rc5",
     "blowfish",
     "idea",
+    "cast",
     "cast5",
+    "cast128",
     "seed",
 }
+
+# These cipher names are also ordinary function names (random.seed, typing.cast), so
+# they only count when they come from a crypto library.
+AMBIGUOUS_CIPHERS = {"idea", "seed", "cast"}
+
+# Top-level packages whose members are cryptographic algorithms
+CRYPTO_LIBRARIES = {"crypto", "cryptodome", "cryptography"}
 
 
 @dataclass
@@ -87,103 +100,166 @@ class FipsIssue:
     fix_hint: str | None = None
 
 
+def _find_algorithm(names: list[str], prohibited: set[str]) -> str | None:
+    """Return the first name that is a prohibited algorithm.
+
+    Compares whole names. Searching for "des" inside a name would also report
+    ``evict_oldest`` and ``modes``.
+    """
+    return next((n for n in names if n.replace("_", "") in prohibited), None)
+
+
 class FipsCodeVisitor(ast.NodeVisitor):
     """AST visitor to detect FIPS-incompatible code patterns."""
 
     def __init__(self, file_path: Path) -> None:
         self.file_path = file_path
         self.issues: list[FipsIssue] = []
-        self._in_hashlib_call = False
+        # Local name -> what it was imported as, e.g. "md5" -> ["hashlib", "md5"]
+        self._imported: dict[str, list[str]] = {}
+
+    def _add(
+        self, node: ast.AST, severity: str, category: str, message: str, fix_hint: str
+    ) -> None:
+        """Record an issue at the position of ``node``."""
+        self.issues.append(
+            FipsIssue(
+                file_path=self.file_path,
+                line_number=getattr(node, "lineno", 0),
+                severity=severity,
+                category=category,
+                message=message,
+                fix_hint=fix_hint,
+            )
+        )
+
+    def _full_name(self, node: ast.expr) -> list[str]:
+        """Return the lowercase dotted name of an expression, imports resolved.
+
+        With ``from Crypto.Cipher import DES as D``, ``D.new`` gives
+        ``["crypto", "cipher", "des", "new"]``.
+        """
+        if isinstance(node, ast.Attribute):
+            return [*self._full_name(node.value), node.attr.lower()]
+        if isinstance(node, ast.Name):
+            return self._imported.get(node.id, [node.id.lower()])
+        # The result of a call, an index, ...: its origin is unknown.
+        return [""]
 
     def visit_Call(self, node: ast.Call) -> None:
         """Visit function calls to detect crypto usage."""
-        # Check for hashlib.md5(), hashlib.sha1(), etc.
-        if isinstance(node.func, ast.Attribute):
-            func_name = node.func.attr.lower()
+        full_name = self._full_name(node.func)
+        library, function = full_name[0], full_name[-1]
+        # The algorithm of a new() call may be given by position or by name.
+        named = [
+            *node.args,
+            *(k.value for k in node.keywords if k.arg in {"name", "digestmod"}),
+        ]
+        requested = {
+            arg.value.lower()
+            for arg in named
+            if function == "new"
+            and isinstance(arg, ast.Constant)
+            and isinstance(arg.value, str)
+        }
 
-            # Check for hashlib calls
-            if (
-                isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "hashlib"
-            ):
-                if func_name in NON_FIPS_HASHES:
-                    # Check if usedforsecurity=False is set
-                    has_usedforsecurity_false = False
-                    for keyword in node.keywords:
-                        if keyword.arg == "usedforsecurity":
-                            if (
-                                isinstance(keyword.value, ast.Constant)
-                                and keyword.value.value is False
-                            ):
-                                has_usedforsecurity_false = True
-
-                    if not has_usedforsecurity_false:
-                        severity = "error" if func_name in {"md5", "md4"} else "warning"
-                        self.issues.append(
-                            FipsIssue(
-                                file_path=self.file_path,
-                                line_number=node.lineno,
-                                severity=severity,
-                                category="hash",
-                                message=f"hashlib.{func_name}() is not FIPS-approved",
-                                fix_hint=f"Add usedforsecurity=False if not used for security: "
-                                f"hashlib.{func_name}(..., usedforsecurity=False)",
-                            )
-                        )
-
-            # Check for Crypto/Cryptodome cipher usage
-            if func_name in NON_FIPS_CIPHERS or any(
-                c in func_name for c in NON_FIPS_CIPHERS
-            ):
-                self.issues.append(
-                    FipsIssue(
-                        file_path=self.file_path,
-                        line_number=node.lineno,
-                        severity="error",
-                        category="cipher",
-                        message=f"Non-FIPS cipher detected: {func_name}",
-                        fix_hint="Use AES, ChaCha20-Poly1305, or other FIPS-approved algorithms",
-                    )
+        if library == "hashlib":
+            self._check_hashlib(node, function, requested)
+        elif library in CRYPTO_LIBRARIES:
+            if cipher := _find_algorithm(full_name, NON_FIPS_CIPHERS):
+                self._report_cipher(node, cipher)
+            elif algorithm := _find_algorithm(full_name, NON_FIPS_HASHES):
+                self._add(
+                    node,
+                    "error",
+                    "hash",
+                    f"Non-FIPS algorithm: {algorithm}",
+                    "Use FIPS-approved algorithms (AES, SHA-256, etc.)",
+                )
+        elif cipher := _find_algorithm(
+            [function], NON_FIPS_CIPHERS - AMBIGUOUS_CIPHERS
+        ):
+            self._report_cipher(node, cipher)
+        else:
+            for algorithm in sorted(requested & (NON_FIPS_HASHES | NON_FIPS_CIPHERS)):
+                self._add(
+                    node,
+                    "error",
+                    "cipher" if algorithm in NON_FIPS_CIPHERS else "hash",
+                    f"Non-FIPS algorithm: {algorithm}",
+                    "Use FIPS-approved algorithms (AES, SHA-256, etc.)",
                 )
 
-        # Check for direct new() calls with algorithm names
-        if isinstance(node.func, ast.Attribute) and node.func.attr == "new":
-            for arg in node.args:
-                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                    algo = arg.value.lower()
-                    if algo in NON_FIPS_HASHES or algo in NON_FIPS_CIPHERS:
-                        self.issues.append(
-                            FipsIssue(
-                                file_path=self.file_path,
-                                line_number=node.lineno,
-                                severity="error",
-                                category="cipher"
-                                if algo in NON_FIPS_CIPHERS
-                                else "hash",
-                                message=f"Non-FIPS algorithm: {algo}",
-                                fix_hint="Use FIPS-approved algorithms (AES, SHA-256, etc.)",
-                            )
-                        )
-
         self.generic_visit(node)
+
+    def _check_hashlib(
+        self, node: ast.Call, function: str, requested: set[str]
+    ) -> None:
+        """Check ``hashlib.md5(...)`` and ``hashlib.new("md5", ...)``."""
+        not_for_security = any(
+            keyword.arg == "usedforsecurity"
+            and isinstance(keyword.value, ast.Constant)
+            and keyword.value.value is False
+            for keyword in node.keywords
+        )
+        if not_for_security:
+            return
+
+        for algorithm in sorted(({function} | requested) & NON_FIPS_HASHES):
+            by_name = function == "new"
+            severity = "error" if by_name or algorithm in {"md5", "md4"} else "warning"
+            self._add(
+                node,
+                severity,
+                "hash",
+                f"hashlib {algorithm} is not FIPS-approved",
+                "Add usedforsecurity=False if not used for security, "
+                "otherwise use hashlib.sha256()",
+            )
+
+    def _report_cipher(self, node: ast.Call, cipher: str) -> None:
+        """Report the use of a prohibited cipher."""
+        self._add(
+            node,
+            "error",
+            "cipher",
+            f"Non-FIPS cipher detected: {cipher}",
+            "Use AES or another FIPS-approved algorithm",
+        )
 
     def visit_Import(self, node: ast.Import) -> None:
-        """Check for imports of known problematic modules."""
+        """Remember imported names and check for prohibited modules."""
         for alias in node.names:
-            module = alias.name.lower()
-            if "crypto" in module and "pycryptodome" not in module:
-                if "des" in module or "blowfish" in module or "rc4" in module:
-                    self.issues.append(
-                        FipsIssue(
-                            file_path=self.file_path,
-                            line_number=node.lineno,
-                            severity="warning",
-                            category="cipher",
-                            message=f"Import of potentially non-FIPS module: {alias.name}",
-                            fix_hint="Verify this module uses FIPS-approved algorithms",
-                        )
-                    )
-        self.generic_visit(node)
+            parts = alias.name.lower().split(".")
+            if alias.asname:
+                self._imported[alias.asname] = parts
+            else:
+                # `import a.b` binds only `a`.
+                self._imported[alias.name.split(".")[0]] = parts[:1]
+            self._check_import(node, alias.name)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        """Remember imported names and check for prohibited modules."""
+        for alias in node.names:
+            name = f"{node.module or ''}.{alias.name}"
+            if node.level:
+                # A relative import is this project's own module, even one that
+                # is called "crypto".
+                name = f".{name}"
+            self._imported[alias.asname or alias.name] = name.lower().split(".")
+            self._check_import(node, name)
+
+    def _check_import(self, node: ast.Import | ast.ImportFrom, name: str) -> None:
+        """Warn about importing a prohibited cipher from a crypto library."""
+        parts = name.lower().split(".")
+        if parts[0] in CRYPTO_LIBRARIES and _find_algorithm(parts, NON_FIPS_CIPHERS):
+            self._add(
+                node,
+                "warning",
+                "cipher",
+                f"Import of potentially non-FIPS module: {name}",
+                "Verify this module uses FIPS-approved algorithms",
+            )
 
 
 def check_python_file(file_path: Path) -> list[FipsIssue]:

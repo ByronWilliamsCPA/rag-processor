@@ -4,17 +4,17 @@ Nox-UV uses UV for fast virtual environment creation and package installation.
 This file defines sessions organized by the test pyramid pattern.
 
 Test Pyramid Sessions:
-    nox -s test            # Run full test suite across Python 3.10-3.14
-    nox -s unit            # Run unit tests only (fast, 85%+ coverage target)
-    nox -s integration     # Run integration tests (70%+ coverage target)
-    nox -s fast            # Fast dev loop - excludes slow tests
-    nox -s security_tests  # Run security assertion tests
-    nox -s perf            # Run performance tests (if load testing enabled)
-    nox -s mutate          # Run mutation testing (if mutation testing enabled)
+    nox -s test            # Run full test suite across Python 3.11-3.14 (80% floor)
+    nox -s unit            # Run unit tests only (85% floor)
+    nox -s integration     # Run integration tests only (no floor)
+    nox -s fast            # Fast dev loop: no slow tests, no coverage
+    nox -s mutate          # Run mutation testing
+
+Add a version to run one of several, for example `nox -s test-3.12`.
 
 Code Quality Sessions:
-    nox -s lint            # Run Ruff linting across Python 3.10-3.14
-    nox -s typecheck       # Run MyPy type checking across Python 3.10-3.14
+    nox -s lint            # Run Ruff linting across Python 3.11-3.14
+    nox -s typecheck       # Run BasedPyright across Python 3.11-3.14
     nox -s docstrings      # Check docstring coverage
 
 Documentation Sessions:
@@ -46,6 +46,28 @@ nox.options.sessions = ["test", "lint", "docs"]
 nox.options.reuse_existing_virtualenvs = True
 nox.options.default_venv_backend = "uv"
 
+# The versions `requires-python` in pyproject.toml allows
+PYTHON_VERSIONS = ["3.11", "3.12", "3.13", "3.14"]
+
+
+def install_project(session: nox.Session) -> None:
+    """Install the project with every extra, at the locked versions.
+
+    The API framework is itself an extra, so the `dev` extra alone cannot import the
+    application or run its tests.
+
+    Args:
+        session: The nox session object.
+    """
+    session.run_install(
+        "uv",
+        "sync",
+        "--frozen",
+        "--all-extras",
+        f"--python={session.virtualenv.location}",
+        env={"UV_PROJECT_ENVIRONMENT": session.virtualenv.location},
+    )
+
 
 @nox.session(python="3.12")
 def frontmatter(session: nox.Session) -> None:
@@ -71,7 +93,7 @@ def docs(session: nox.Session) -> None:
     Args:
         session: The nox session object.
     """
-    session.install("-e", ".[dev]")
+    install_project(session)
     session.run("mkdocs", "build", "--strict")
 
 
@@ -85,22 +107,22 @@ def serve(session: nox.Session) -> None:
     Args:
         session: The nox session object.
     """
-    session.install("-e", ".[dev]")
+    install_project(session)
     session.run("mkdocs", "serve")
 
 
 @nox.session(python="3.12")
 def docstrings(session: nox.Session) -> None:
-    """Check docstring coverage with interrogate and pydocstyle.
+    """Check docstring style with Ruff and coverage with interrogate.
 
-    This session validates that docstrings meet the Google style convention
-    and that coverage meets the minimum threshold.
+    Ruff checks the Google convention with the exceptions pyproject.toml lists;
+    interrogate checks that coverage meets the minimum threshold.
 
     Args:
         session: The nox session object.
     """
-    session.install("pydocstyle>=6.3", "interrogate>=1.7")
-    session.run("pydocstyle", "src/")
+    install_project(session)
+    session.run("ruff", "check", "src/")
     session.run("interrogate", "-c", "pyproject.toml", "src/")
 
 
@@ -114,17 +136,9 @@ def validate(session: nox.Session) -> None:
     Args:
         session: The nox session object.
     """
-    session.install(
-        "-e",
-        ".[dev]",
-        "pydantic>=2.0",
-        "python-frontmatter>=1.1",
-        "ruamel.yaml>=0.18",
-        "pydocstyle>=6.3",
-        "interrogate>=1.7",
-    )
+    install_project(session)
     session.run("python", "tools/validate_front_matter.py", "docs", "--fix")
-    session.run("pydocstyle", "src/")
+    session.run("ruff", "check", "src/")
     session.run("interrogate", "-c", "pyproject.toml", "src/")
     session.run("mkdocs", "build", "--strict")
 
@@ -316,7 +330,7 @@ def assuredoss(session: nox.Session) -> None:
     Args:
         session: The nox session object.
     """
-    session.install("-e", ".[dev]")
+    install_project(session)
     session.run("python", "scripts/validate_assuredoss.py")
 
 
@@ -325,17 +339,17 @@ def assuredoss(session: nox.Session) -> None:
 # ==========================================
 
 
-@nox.session(python=["3.10", "3.11", "3.12", "3.13", "3.14"])
+@nox.session(python=PYTHON_VERSIONS)
 def test(session: nox.Session) -> None:
     """Run full test suite across multiple Python versions.
 
-    This session runs all tests with coverage reporting
-    across Python 3.10, 3.11, 3.12, 3.13, and 3.14 to ensure compatibility.
+    This session runs all tests with coverage reporting on every supported
+    Python version to ensure compatibility.
 
     Args:
         session: The nox session object.
     """
-    session.install("-e", ".[dev]")
+    install_project(session)
     session.run(
         "pytest",
         "-v",
@@ -359,7 +373,7 @@ def unit(session: nox.Session) -> None:
     Args:
         session: The nox session object.
     """
-    session.install("-e", ".[dev]")
+    install_project(session)
     session.run(
         "pytest",
         "-m",
@@ -376,15 +390,15 @@ def unit(session: nox.Session) -> None:
 
 @nox.session(python="3.12")
 def integration(session: nox.Session) -> None:
-    """Run integration tests (with real services).
+    """Run integration tests only.
 
-    Integration tests verify interaction between components.
-    Target: 70%+ coverage for integration tests.
+    Integration tests verify interaction between components. They have no coverage
+    floor of their own: the 80% floor applies to the full suite.
 
     Args:
         session: The nox session object.
     """
-    session.install("-e", ".[dev]")
+    install_project(session)
     session.run(
         "pytest",
         "-m",
@@ -393,7 +407,6 @@ def integration(session: nox.Session) -> None:
         "--cov-branch",
         "--cov-report=xml:coverage-integration.xml",
         "--cov-report=term-missing:skip-covered",
-        "--cov-fail-under=70",
         "-v",
         *session.posargs,
     )
@@ -403,45 +416,20 @@ def integration(session: nox.Session) -> None:
 def fast(session: nox.Session) -> None:
     """Fast development loop - exclude slow tests.
 
-    Use this for rapid feedback during development.
-    Excludes slow tests and stops after 5 failures.
+    Use this for rapid feedback during development. Excludes slow tests, stops
+    after 5 failures and does not measure coverage. Arguments after `--` go to
+    pytest, for example `nox -s fast -- tests/unit/test_routing.py`.
 
     Args:
         session: The nox session object.
     """
-    session.install("-e", ".[dev]")
+    install_project(session)
     session.run(
         "pytest",
         "-m",
         "not slow",
-        "--cov=src",
-        "--cov-branch",
-        "--cov-report=term-missing:skip-covered",
-        "--cov-fail-under=75",
+        "--no-cov",
         "--maxfail=5",
-        "-v",
-        *session.posargs,
-    )
-
-
-@nox.session(python="3.12")
-def security_tests(session: nox.Session) -> None:
-    """Run security assertion tests.
-
-    Tests focused on security-critical functionality.
-
-    Args:
-        session: The nox session object.
-    """
-    session.install("-e", ".[dev]")
-    session.run(
-        "pytest",
-        "-m",
-        "security",
-        "--cov=src",
-        "--cov-branch",
-        "--cov-report=xml:coverage-security.xml",
-        "--cov-report=term-missing:skip-covered",
         "-v",
         *session.posargs,
     )
@@ -461,7 +449,7 @@ def mutate(session: nox.Session) -> None:
     Args:
         session: The nox session object.
     """
-    session.install("-e", ".[dev]")
+    install_project(session)
 
     if session.posargs and "--report" in session.posargs:
         # Show results only
@@ -477,7 +465,7 @@ def mutate(session: nox.Session) -> None:
 # ==========================================
 
 
-@nox.session(python=["3.10", "3.11", "3.12", "3.13", "3.14"])
+@nox.session(python=PYTHON_VERSIONS)
 def lint(session: nox.Session) -> None:
     """Run linting across multiple Python versions.
 
@@ -487,13 +475,13 @@ def lint(session: nox.Session) -> None:
     Args:
         session: The nox session object.
     """
-    session.install("-e", ".[dev]")
+    install_project(session)
     session.run("ruff", "check", ".", "--config=pyproject.toml")
     session.run("ruff", "format", "--check")
     session.run("python", "scripts/check_type_hints.py", "--src-dir=src")
 
 
-@nox.session(python=["3.10", "3.11", "3.12", "3.13", "3.14"])
+@nox.session(python=PYTHON_VERSIONS)
 def typecheck(session: nox.Session) -> None:
     """Run type checking across multiple Python versions.
 
@@ -504,5 +492,5 @@ def typecheck(session: nox.Session) -> None:
     Args:
         session: The nox session object.
     """
-    session.install("-e", ".[dev]")
+    install_project(session)
     session.run("basedpyright", "src")

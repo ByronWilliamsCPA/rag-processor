@@ -41,6 +41,9 @@ allowed:
   - guide
   - tutorial
   - architecture
+  # Architecture diagram levels, the one exception to snake_case
+  - level-0
+  - level-1
   - documentation
   - contributing
   - development

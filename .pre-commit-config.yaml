@@ -27,7 +27,8 @@ repos:
         stages: [pre-commit]
       - id: check-yaml
         stages: [pre-commit]
-        exclude: mkdocs.yml  # Exclude mkdocs.yml due to !ENV custom tags
+        # Custom tags the checker cannot load: !ENV (MkDocs), !reset (Compose)
+        exclude: ^(mkdocs\.yml|docker-compose\.prod\.yml)$
       - id: check-json
         stages: [pre-commit]
       - id: check-toml
@@ -102,11 +103,13 @@ repos:
   # Runs on changed files during pre-commit, full scan on pre-push
   # Configuration in pyproject.toml [tool.bandit]
   - repo: https://github.com/PyCQA/bandit
-    rev: 1.7.10
+    rev: 1.9.4  # the version in uv.lock; older releases report different findings
     hooks:
       - id: bandit
         name: Bandit Security Scan (changed files)
         args: ['-c', 'pyproject.toml', '-ll']  # Medium+ severity only
+        # Without the extra, this release cannot read pyproject.toml.
+        additional_dependencies: ['bandit[toml]']
         stages: [pre-commit]
         exclude: ^(tests|scripts|benchmarks|tools|fuzz)/
 

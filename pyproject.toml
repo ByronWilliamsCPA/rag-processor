@@ -206,6 +206,10 @@ skip-magic-trailing-comma = false
 line-ending = "auto"
 docstring-code-format = true
 docstring-code-line-length = "dynamic"
+# Ruff also reformats Python blocks inside Markdown. That rewrites prose files such as
+# CLAUDE.md and the template baselines in .standards/, which then conflict on the next
+# template update.
+exclude = ["*.md"]
 
 [tool.ruff.lint]
 # Rule selection aligned with Google Python Style Guide + PyStrict enhancements
@@ -465,16 +469,6 @@ known-first-party = ["rag_processor"]
     "RUF059",  # Unpacking for future use / clarity
 ]
 
-# Cache module - Optional Redis dependency with lazy imports
-"src/*/core/cache.py" = [
-    "PLC0415", # Lazy imports for optional redis dependency
-    "PLW0603", # Global state for connection pooling is intentional
-    "TRY300",  # Return in try block is clearer for simple cases
-    "TRY400",  # logging.error vs exception - structured logging preference
-    "PERF401", # Async for loop is clearer than comprehension for scan_iter
-    "TC003",   # Callable needs to be runtime-available for type checks
-]
-
 # Correlation middleware - Sentry integration with lazy imports
 "src/*/middleware/correlation.py" = [
     "PLC0415", # Lazy import for optional sentry-sdk
@@ -576,8 +570,11 @@ addopts = [
     "--cov-report=html",
     "--cov-report=term-missing:skip-covered",
     "--cov-report=xml",
-    "--cov-fail-under=80",
 ]
+# The 80% floor is deliberately not in addopts, nor as `fail_under` in
+# [tool.coverage.report], which pytest-cov also applies: either one fails every run
+# of a single file or marker. The full run enforces it: `--cov-fail-under=80` in the
+# "Full Test Suite" job of .github/workflows/ci.yml and in the documented command.
 markers = [
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
     "integration: marks tests as integration tests",
@@ -694,8 +691,12 @@ targets = ["src"]
 skips = ["**/test_*.py", "**/*_test.py"]
 
 # Vulture Configuration (Dead Code Detection)
-# Detects unused code to maintain clean codebase
-# Run: uv run vulture src/
+# Run: uv run vulture (reads paths and confidence from here)
+# The "Dead Code Check" job in .github/workflows/pr-validation.yml fails on any finding
+# of that command: unused imports and arguments, and unreachable code. Vulture rates
+# unused functions and classes at only 60%, so the job takes those two kinds from a
+# second run at that level. Methods, attributes and variables at 60% are not checked:
+# middleware hooks and model fields would all show as unused.
 [tool.vulture]
 min_confidence = 80
 paths = ["src/"]
@@ -715,7 +716,20 @@ ignore_names = [
     "setUpClass",
     "tearDownClass",
     "__*__",  # Magic methods
+    # queue/redis_store.py uses these three only inside the string argument of
+    # cast(), which Vulture does not parse. Ruff's F401 still reports an import that
+    # is really unused.
+    "Mapping",
+    "EncodableT",
+    "FieldT",
+    # Helpers that nothing in src/ calls (yet).
+    "clear_jwks_cache",
+    "get_optional_user",
+    "init_sentry",
+    "set_user_context",
 ]
+# FastAPI calls these; nothing in the code refers to them by name.
+ignore_decorators = ["@router.*", "@app.*"]
 
 # UV Configuration
 [tool.uv]
