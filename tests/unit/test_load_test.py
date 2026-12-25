@@ -268,6 +268,22 @@ def test_an_upload_that_did_not_get_in_is_over_the_target() -> None:
     assert "max failed" in rows[0][2]
 
 
+def test_no_reading_is_not_passed_off_as_a_small_one() -> None:
+    unread = _measured(gateway_cpu_busiest=0.0, gateway_peak_bytes=0)
+
+    assert _results(unread)[4:] == ["not measured"] * 2
+
+
+def test_delay_of_the_load_generator_while_uploading_is_not_averaged_away(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    load = _load(monkeypatch, lambda _: httpx.Response(200))
+    load.lag = [0.001] * 1000 + [0.5] * 10
+    load.lag_uploading = [0.5] * 10
+
+    assert load_test._worst_lag(load) == 0.5
+
+
 def test_a_run_with_problems_cannot_pass_but_can_fail() -> None:
     broken = _measured(problems=["the run did not finish"], upload_large=[2.5])
 
@@ -291,6 +307,7 @@ _SOUND_RUN: dict[str, Any] = {
     "machine_busiest": 2.0,
     "cpus": 4,
     "lag": 0.005,
+    "sample_gap": 0.3,
 }
 
 
@@ -306,6 +323,7 @@ def test_a_sound_run_has_no_problems() -> None:
         ([], {"busy_before": 0.5}, "50% busy before"),
         ([], {"machine_busiest": 3.6}, "ran out of CPU"),
         ([], {"lag": 0.4}, "load generator fell behind"),
+        ([], {"sample_gap": 40.0}, "not read for 40.00 s"),
     ],
 )
 def test_run_problems(
@@ -594,6 +612,7 @@ def test_the_report_of_a_run_cut_short_says_not_to_use_it(
         gateway_main_peak=1,
         queue_peak=1,
         redis_peak=1,
+        longest_gap=lambda: 0.3,
     )
 
     text = load_test.report(load, sampler, 0.0)

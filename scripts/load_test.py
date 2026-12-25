@@ -45,6 +45,7 @@ import zlib
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -89,6 +90,8 @@ BUSY_BEFORE_LIMIT = 0.2
 SATURATED_LIMIT = 0.85
 LAG_LIMIT_SECONDS = 0.1
 LAG_SAMPLE_SECONDS = 0.1
+# A longer pause between readings of the processes can hide a whole peak.
+SAMPLE_GAP_LIMIT_SECONDS = 5.0
 
 # Gateway processor use is judged over the busiest stretch of this length, so that
 # neither one spike nor a long quiet drain decides it.
@@ -640,13 +643,17 @@ def target_rows(m: Measured) -> list[tuple[str, str, str, str]]:
                 f"busiest {BUSY_WINDOW_SECONDS:.0f} s {m.gateway_cpu_busiest:.0%}, "
                 f"whole run {m.gateway_cpu_mean:.0%}"
             ),
-            _verdict(m.gateway_cpu_busiest < TARGET_GATEWAY_CPU, m),
+            _verdict(m.gateway_cpu_busiest < TARGET_GATEWAY_CPU, m)
+            if m.gateway_cpu_busiest
+            else "not measured",
         ),
         (
             "Gateway memory use",
             f"under {TARGET_GATEWAY_BYTES // MIB} MB",
             f"peak {m.gateway_peak_bytes / MIB:.0f} MB",
-            _verdict(m.gateway_peak_bytes < TARGET_GATEWAY_BYTES, m),
+            _verdict(m.gateway_peak_bytes < TARGET_GATEWAY_BYTES, m)
+            if m.gateway_peak_bytes
+            else "not measured",
         ),
     ]
 
@@ -660,6 +667,7 @@ def run_problems(
     machine_busiest: float,
     cpus: int,
     lag: float,
+    sample_gap: float,
 ) -> list[str]:
     """Say why a run's figures cannot be relied on.
 
@@ -671,6 +679,7 @@ def run_problems(
         machine_busiest (float): CPUs in use over the busiest stretch.
         cpus (int): CPUs the run may use.
         lag (float): 95th percentile of the load generator's own delay.
+        sample_gap (float): Longest time between two readings of the processes.
 
     Returns:
         list[str]: One sentence part for each reason, none for a sound run.
@@ -695,6 +704,10 @@ def run_problems(
         problems.append(
             f"the load generator fell behind by {_seconds(lag)}, "
             "so it measured itself too"
+        )
+    if sample_gap > SAMPLE_GAP_LIMIT_SECONDS:
+        problems.append(
+            f"processor and memory use were not read for {_seconds(sample_gap)}"
         )
     return problems
 
@@ -1246,6 +1259,16 @@ class Sampler(threading.Thread):
         self.join()
         self.sample()
 
+    def longest_gap(self) -> float:
+        """Return the longest time between two readings.
+
+        Returns:
+            float: Seconds. Long if the sampling thread stalled or died.
+        """
+        times = [when for when, _ in self.cpu.get("machine", [])]
+        gaps = (later - earlier for earlier, later in pairwise(times))
+        return max(gaps, default=0.0)
+
     def busiest(self, name: str) -> float:
         """Return the CPU use of a group over its busiest stretch.
 
@@ -1311,6 +1334,7 @@ class Load:
         self.status_requests = 0
         self.job_seconds: list[float] = []
         self.lag: list[float] = []
+        self.lag_uploading: list[float] = []
         self.sessions = 0
         self.peak_sessions = 0
         self.uploading = 0
@@ -1744,20 +1768,31 @@ async def _watch(load: Load) -> None:
             )
 
 
-async def _measure_lag(lag: list[float]) -> None:
+async def _measure_lag(load: Load) -> None:
     """Note how late this program's own timers fire.
 
     Everything the users time passes through the same event loop, so a late loop
-    adds to the measured latencies.
+    adds to the measured latencies. The delays while uploads run are also kept
+    by themselves: a long quiet drain would hide them.
     """
     while True:
         started = time.monotonic()
+        uploading = load.uploading
         await asyncio.sleep(LAG_SAMPLE_SECONDS)
-        lag.append(max(time.monotonic() - started - LAG_SAMPLE_SECONDS, 0.0))
+        late = max(time.monotonic() - started - LAG_SAMPLE_SECONDS, 0.0)
+        load.lag.append(late)
+        if uploading or load.uploading:
+            load.lag_uploading.append(late)
+
+
+def _worst_lag(load: Load) -> float:
+    return max(
+        percentile(load.lag, 95) or 0.0, percentile(load.lag_uploading, 95) or 0.0
+    )
 
 
 async def _drive(load: Load, limit_seconds: float) -> None:
-    lag = asyncio.create_task(_measure_lag(load.lag))
+    lag = asyncio.create_task(_measure_lag(load))
     users = asyncio.create_task(load.run())
     watch = asyncio.create_task(_watch(load))
     done, _ = await asyncio.wait(
@@ -1821,7 +1856,8 @@ def measure(load: Load, sampler: Sampler, busy_before: float) -> Measured:
             busy_before=busy_before,
             machine_busiest=sampler.busiest("machine"),
             cpus=len(os.sched_getaffinity(0)),
-            lag=percentile(load.lag, 95) or 0.0,
+            lag=_worst_lag(load),
+            sample_gap=sampler.longest_gap(),
         ),
         upload_large=load.upload_large,
         screen_live=load.screen_live,
@@ -1896,8 +1932,11 @@ def report(load: Load, sampler: Sampler, busy_before: float) -> str:
         ),
         ("Machine CPU in use before the run", f"{busy_before:.0%}"),
         (
-            "Load generator running late",
-            f"p95 {_seconds(percentile(load.lag, 95))}",
+            "Load generator running late, p95 (all run / while uploading)",
+            (
+                f"{_seconds(percentile(load.lag, 95))} / "
+                f"{_seconds(percentile(load.lag_uploading, 95))}"
+            ),
         ),
     ]
     errors = load.errors + Counter(
