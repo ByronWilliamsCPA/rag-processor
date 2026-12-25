@@ -170,6 +170,15 @@ describe('navigation', () => {
       expect(await screen.findByText('Showing 1 to 1 of 1')).toBeInTheDocument()
     })
 
+    it.each([
+      [429, 'Too many requests. Wait a minute, then try again.'],
+      [500, 'Could not load your batches. Try again in a few minutes.'],
+    ])('does not blame the connection for a %i answer', async (status, message) => {
+      mockApi({ [LIST]: { status } })
+      open('#/history')
+      expect(await screen.findByRole('alert')).toHaveTextContent(message)
+    })
+
     it('shows the answer to the latest filter when answers arrive out of order', async () => {
       let answerFirst: () => void = () => {}
       mockApi({

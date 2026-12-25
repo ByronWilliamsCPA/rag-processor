@@ -143,6 +143,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **worker**: errors in workers are reported to Sentry, and one failure is reported once.
 - **worker**: a short Redis outage no longer crashes workers, and workers that ride out a long one are listed again.
 - **worker**: the job of a killed worker is marked `worker_lost` within minutes instead of hours.
+- **jobs**: retrying a file no longer lets the other files in its batch expire early, and a batch with missing files
+  is no longer shown as completed.
+- **ingest**: a failed queueing says the files were not kept (instead of "Upload accepted"), and an unavailable
+  service is named in plain words.
+- **jobs**: the message for an internal processing error asks for the Batch ID and file name, not a job ID the user
+  cannot see.
+- **web**: the status box shows "Uploads Unavailable" when the server cannot reach its queue.
+- **web**: a signed-out session, a rate limit or a server error on download, retry or the history list is no longer
+  reported as a connection problem.
+- **web**: upload requests stay within the server's file count and total size limits, also when they are lowered
+  while the page is open, and the page gives the real reason for splitting an upload.
 
 ### Security
 
@@ -254,6 +265,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **monitoring**: example Prometheus configuration, alert rules and a Grafana dashboard in `monitoring/`.
 - **docs**: an operations guide for backup, restore, restart behaviour, monitoring and each alert.
 - **worker**: a `--queues` option.
+- **web**: the batch page shows the full Batch ID, and says when some files of a batch are no longer stored.
+- **health**: `/health/ready` reports `uploads_available` and `version`.
 
 ### Changed
 
@@ -299,6 +312,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PRIORITY_WORKER_REPLICAS`), get 60 seconds to finish on stop, and no longer have a fixed container name.
 - **errors**: the image includes the Sentry SDK, and Compose passes the `SENTRY_` settings to the gateway and the
   workers.
+- **web**: the page header says why your sign-in could not be checked, instead of "Auth Error".
 
 ### Removed
 

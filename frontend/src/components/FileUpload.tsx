@@ -9,6 +9,7 @@ import { useUpload } from '@/hooks/useUpload'
 import { useUploadLimits } from '@/hooks/useUploadLimits'
 import { formatFileSize } from '@/lib/format'
 import { describeLimits, maxFileSizeMb, MIB, typeLimitFor } from '@/lib/uploadLimits'
+import type { SplitReason } from '@/lib/uploadRequests'
 import { ACCEPTED_FILE_TYPES, type IngestResponse } from '@/types/upload'
 import './FileUpload.css'
 
@@ -33,6 +34,13 @@ function describeRejection({ file, errors }: FileRejection, maxMb: number): stri
   }
 }
 
+/** Say that an upload became several batches, and why if a limit did it. */
+function describeParts(count: number, { number, size }: SplitReason): string {
+  const causes = [number && 'number', size && 'size'].filter(Boolean)
+  const because = causes.length > 0 ? ` because of their ${causes.join(' and ')}` : ''
+  return `The files were sent in ${count} parts${because}. Each part is a batch of its own.`
+}
+
 /**
  * Get file type icon based on MIME type.
  */
@@ -55,6 +63,7 @@ export function FileUpload() {
     uploadProgress,
     error,
     responses,
+    splitReason,
     addFiles,
     removeFile,
     clearFiles,
@@ -196,12 +205,7 @@ export function FileUpload() {
         <div className="upload-success" role="status">
           <span className="success-icon">✓</span>
           <div className="success-content">
-            {responses.length > 1 && (
-              <p>
-                The files were sent in {responses.length} parts because of their size. Each part is
-                a batch of its own.
-              </p>
-            )}
+            {responses.length > 1 && <p>{describeParts(responses.length, splitReason)}</p>}
             {responses.map((response) => (
               <UploadResult key={response.batch_id} response={response} />
             ))}

@@ -60,6 +60,16 @@ class ReadinessStatus(BaseModel):
     checks: list[ReadinessCheck] = Field(
         default_factory=list, description="Individual dependency checks"
     )
+    uploads_available: bool = Field(
+        default=True,
+        description=(
+            "Whether an upload can be accepted now. False while uploads are queued "
+            "and Redis is unreachable, whatever `status` says."
+        ),
+    )
+    version: str = Field(
+        default_factory=lambda: __version__, description="Application version"
+    )
 
 
 @router.get(
@@ -207,6 +217,11 @@ async def readiness(request: Request) -> ReadinessStatus:
         check.healthy for check in checks if check.name in required_names
     )
 
+    # Queued uploads need Redis, whether or not the probe is told to require it
+    uploads_available = not settings.enqueue_enabled or all(
+        check.healthy for check in checks if check.name == "redis"
+    )
+
     if not all_required_healthy:
         # Use the declared response schema for the error body too, so the 503
         # payload matches ReadinessStatus instead of an ad-hoc dict (L5).
@@ -214,6 +229,7 @@ async def readiness(request: Request) -> ReadinessStatus:
             status="unavailable",
             timestamp=time.time(),
             checks=checks,
+            uploads_available=uploads_available,
         )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -224,6 +240,7 @@ async def readiness(request: Request) -> ReadinessStatus:
         status="ready",
         timestamp=time.time(),
         checks=checks,
+        uploads_available=uploads_available,
     )
 
 

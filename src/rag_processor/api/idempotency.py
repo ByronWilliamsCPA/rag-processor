@@ -110,7 +110,10 @@ async def run_once(
         logger.exception("Could not check the idempotency key")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Could not check the Idempotency-Key. Please retry.",
+            detail=(
+                "The service is not available right now, so the upload was not "
+                "started. Try again in a few minutes."
+            ),
         ) from exc
 
     if existing is not None:

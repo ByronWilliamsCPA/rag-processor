@@ -21,7 +21,9 @@ export function Header() {
 
           {error && (
             <div className="user-info">
-              <span className="error-indicator">Auth Error</span>
+              <span className="error-indicator" role="alert">
+                {error}
+              </span>
               <button type="button" onClick={reloadPage} className="header-button">
                 Reload page
               </button>

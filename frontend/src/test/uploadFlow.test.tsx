@@ -12,7 +12,10 @@ import type { IngestResponse } from '@/types/upload'
 import { mockApi, NoAnswer, restoreApi, type MockReply, type MockRequest } from './mockApi'
 
 // The server's limits are tested in uploadLimits.test.tsx
-vi.mock('@/hooks/useUploadLimits', () => ({ useUploadLimits: () => null }))
+vi.mock('@/hooks/useUploadLimits', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/hooks/useUploadLimits')>()),
+  useUploadLimits: () => null,
+}))
 
 const INGEST = 'POST /api/v1/ingest'
 
@@ -363,7 +366,7 @@ describe('uploading files', () => {
       expect(requests.map(sentFiles)).toEqual([['a.mp4', 'c.mp4'], ['b.mp4'], ['d.mp4']])
       requests.forEach((request) => expect((request.data as FormData).get('priority')).toBe('high'))
       const result = screen.getByRole('status')
-      expect(result).toHaveTextContent('sent in 3 parts')
+      expect(result).toHaveTextContent('sent in 3 parts because of their size.')
       expect(result).toHaveTextContent('Batch ID: batch-of-a.mp4')
       expect(result).toHaveTextContent('Batch ID: batch-of-b.mp4')
       expect(result).toHaveTextContent('Batch ID: batch-of-d.mp4')
@@ -378,6 +381,62 @@ describe('uploading files', () => {
       await upload()
 
       expect(requests.map((request) => sentFiles(request).length)).toEqual([100, 1])
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'sent in 2 parts because of their number.'
+      )
+    })
+
+    it('names both reasons when there are too many files and too many bytes', async () => {
+      renderUpload()
+      await selectFiles(
+        largeFile('big.mp4', 90),
+        ...Array.from({ length: 101 }, (_, index) => file(`${index}.pdf`, 'application/pdf'))
+      )
+      await upload()
+
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'parts because of their number and size.'
+      )
+    })
+
+    it('keeps the reason while a failed part is sent again', async () => {
+      replies = ['success', { status: 503 }]
+      renderUpload()
+      await selectFiles(
+        ...Array.from({ length: 101 }, (_, index) => file(`${index}.pdf`, 'application/pdf'))
+      )
+      await upload()
+      await upload('Retry upload')
+
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'sent in 2 parts because of their number.'
+      )
+    })
+
+    it('claims no reason when the parts come from repeating a failed upload', async () => {
+      replies = [{ status: 503 }]
+      renderUpload()
+      await selectFiles(largeFile('a.mp4', 10))
+      await upload()
+      await selectFiles(largeFile('b.mp4', 10))
+      await upload()
+
+      const result = screen.getByRole('status')
+      expect(result).toHaveTextContent('The files were sent in 2 parts. Each part is a batch')
+      expect(result).not.toHaveTextContent('because')
+    })
+
+    it('forgets the reason of an earlier upload', async () => {
+      renderUpload()
+      await selectFiles(largeFile('a.mp4', 60), largeFile('b.mp4', 60))
+      await upload()
+      replies = [{ status: 503 }]
+      await selectFiles(largeFile('c.mp4', 10))
+      await upload()
+      await selectFiles(largeFile('d.mp4', 10))
+      await upload()
+
+      expect(screen.getByRole('status')).not.toHaveTextContent('because')
     })
 
     it('keeps the batches that worked when another request fails', async () => {

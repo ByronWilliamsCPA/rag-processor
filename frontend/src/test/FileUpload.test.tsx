@@ -37,6 +37,7 @@ describe('FileUpload', () => {
     uploadProgress: 0,
     error: null as string | null,
     responses: [],
+    splitReason: { number: false, size: false },
     addFiles: mockAddFiles,
     removeFile: mockRemoveFile,
     clearFiles: mockClearFiles,

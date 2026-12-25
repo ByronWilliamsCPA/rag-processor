@@ -468,7 +468,8 @@ async def _persist_and_enqueue(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=(
-                "Upload accepted but could not be queued for processing. Please retry."
+                "Your upload could not be queued for processing, so the files were "
+                "not kept. Upload them again in a few minutes."
             ),
         ) from exc
 

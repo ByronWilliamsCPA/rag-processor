@@ -250,6 +250,10 @@ class TestFailure:
 
         assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
         assert "down" not in response.text
+        # The web page shows this to the person who is uploading
+        detail = response.json()["detail"]
+        assert "Idempotency" not in detail
+        assert "the upload was not started" in detail
         enqueue.assert_not_called()
         assert list(tmp_path.iterdir()) == []
 

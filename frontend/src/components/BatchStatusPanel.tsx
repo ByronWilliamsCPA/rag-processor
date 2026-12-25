@@ -18,17 +18,35 @@ import { PIPELINE_LABELS } from '@/lib/labels'
 import { isBatchFinished, type BatchDetail, type BatchJob, type JobAttempt } from '@/types/batch'
 import './BatchStatusPanel.css'
 
+/** Answers that mean the same for every button. */
+function describeRefusal(status: number): string | null {
+  if (status === 401) return 'You are signed out. Reload the page to sign in again.'
+  if (status === 429) return 'Too many requests. Wait a minute, then try again.'
+  return null
+}
+
 function describeDownloadError(status: number | undefined): string {
+  if (status === undefined) return 'The download failed. Check your connection and try again.'
+  if (status === 403) {
+    return 'The server refused the download. Reload the page and check who is signed in.'
+  }
   if (status === 404) return 'There is nothing to download. The result may have been removed.'
-  return 'The download failed. Check your connection and try again.'
+  if (status >= 500) return 'The server could not send the file. Try again in a few minutes.'
+  return describeRefusal(status) ?? 'The download failed. Reload the page and try again.'
 }
 
 function describeRetryError(status: number | undefined): string {
+  if (status === undefined) return 'The retry failed. Check your connection and try again.'
+  if (status === 403) {
+    return 'The server refused the retry. Reload the page and check who is signed in.'
+  }
+  if (status === 404) return 'This file is no longer stored. Reload the page to see what is left.'
   if (status === 409) return 'This file is no longer marked as failed.'
   if (status === 503) {
     return 'The processing queue is not available right now. Try again in a few minutes.'
   }
-  return 'The retry failed. Check your connection and try again.'
+  if (status >= 500) return 'The server could not retry the file. Try again in a few minutes.'
+  return describeRefusal(status) ?? 'The retry failed. Reload the page and try again.'
 }
 
 export function BatchStatusPanel({ batchId }: { batchId: string }) {
@@ -52,9 +70,12 @@ function BatchStatus({ batchId }: { batchId: string }) {
       </div>
 
       {batch && (
-        <p className="batch-status__meta">
-          Uploaded <time dateTime={batch.created_at}>{formatDateTime(batch.created_at)}</time>
-        </p>
+        <>
+          <p className="batch-status__meta">
+            Uploaded <time dateTime={batch.created_at}>{formatDateTime(batch.created_at)}</time>
+          </p>
+          <p className="batch-status__meta batch-status__id">Batch ID: {batchId}</p>
+        </>
       )}
 
       {/* Always present, so that screen readers announce changes to it */}
@@ -63,6 +84,13 @@ function BatchStatus({ batchId }: { batchId: string }) {
       </p>
 
       {batch && <ProgressBar batch={batch} />}
+
+      {isFinished && batch.jobs.length < batch.total_files && (
+        <p className="batch-status__meta">
+          Some files are no longer stored here, so they are not listed. Upload them again if you
+          still need their results.
+        </p>
+      )}
 
       {batch && !isFinished && !error && (
         <p className="batch-status__meta">

@@ -6,19 +6,30 @@ import './ApiStatus.css'
 const POLL_INTERVAL_MS = 30_000
 const REQUEST_TIMEOUT_MS = 10_000
 
-interface HealthReport {
-  status: 'ok'
+interface ReadinessReport {
+  status: 'ready' | 'unavailable'
   version?: string
+  uploads_available: boolean
 }
 
 type ApiState =
   | { kind: 'checking' }
-  | { kind: 'connected'; health: HealthReport }
+  | { kind: 'connected'; report: ReadinessReport }
+  | { kind: 'no-uploads'; report: ReadinessReport }
   | { kind: 'offline'; reason: string }
 
-/** An HTML page with status 200 is not a health report, so look at the body. */
-function isHealthReport(data: unknown): data is HealthReport {
-  return typeof data === 'object' && data !== null && 'status' in data && data.status === 'ok'
+/** An HTML page with status 200 is not a report, so look at the body. */
+function isReadinessReport(data: unknown): data is ReadinessReport {
+  return (
+    typeof data === 'object' &&
+    data !== null &&
+    'uploads_available' in data &&
+    typeof data.uploads_available === 'boolean'
+  )
+}
+
+function stateFor(report: ReadinessReport): ApiState {
+  return { kind: report.uploads_available ? 'connected' : 'no-uploads', report }
 }
 
 /** Say what is wrong, without the status codes and library messages. */
@@ -33,15 +44,22 @@ function describeFailure(err: unknown): string {
 
 async function fetchApiState(signal: AbortSignal): Promise<ApiState> {
   try {
-    const { data } = await axios.get<unknown>(apiUrl('/health/live'), {
+    // Not /health/live: that answers while the dependencies of an upload are down
+    const { data } = await axios.get<unknown>(apiUrl('/health/ready'), {
       signal,
       timeout: REQUEST_TIMEOUT_MS,
     })
-    return isHealthReport(data)
-      ? { kind: 'connected', health: data }
+    return isReadinessReport(data)
+      ? stateFor(data)
       : { kind: 'offline', reason: 'The server did not return a health report' }
   } catch (err) {
-    return { kind: 'offline', reason: describeFailure(err) }
+    // A server that is not ready answers 503 with its report in `detail`
+    const detail = axios.isAxiosError<{ detail?: unknown }>(err)
+      ? err.response?.data?.detail
+      : undefined
+    return isReadinessReport(detail)
+      ? stateFor(detail)
+      : { kind: 'offline', reason: describeFailure(err) }
   }
 }
 
@@ -88,13 +106,27 @@ export function ApiStatus() {
         </div>
       )}
 
+      {state.kind === 'no-uploads' && (
+        <div className="api-status api-status--error">
+          <span className="api-status__indicator" aria-hidden="true"></span>
+          <div>
+            <strong>Uploads Unavailable</strong>
+            <p>
+              The server cannot take uploads right now. Try again in a few minutes. If it goes on,
+              tell your operator.
+            </p>
+            {state.report.version && <small>Version: {state.report.version}</small>}
+          </div>
+        </div>
+      )}
+
       {state.kind === 'connected' && (
         <div className="api-status api-status--connected">
           <span className="api-status__indicator" aria-hidden="true"></span>
           <div>
             <strong>API Connected</strong>
-            <p>Status: {state.health.status}</p>
-            {state.health.version && <small>Version: {state.health.version}</small>}
+            <p>Status: {state.report.status}</p>
+            {state.report.version && <small>Version: {state.report.version}</small>}
           </div>
         </div>
       )}

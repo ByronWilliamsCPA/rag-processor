@@ -92,7 +92,9 @@ export class MockBackend {
   static async install(page: Page): Promise<MockBackend> {
     const backend = new MockBackend()
     await page.route(/\/api\/v1\/user\/me$/, (route) => route.fulfill({ json: USER }))
-    await page.route(/\/health\/live$/, (route) => route.fulfill({ json: { status: 'ok' } }))
+    await page.route(/\/health\/ready$/, (route) =>
+      route.fulfill({ json: { status: 'ready', uploads_available: true, checks: [] } })
+    )
     await page.route(/\/api\/v1\/ingest\/limits$/, (route) =>
       route.fulfill({ json: UPLOAD_LIMITS })
     )

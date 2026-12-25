@@ -9,6 +9,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from rag_processor import __version__
 from rag_processor.api.health import (
     ReadinessStatus,
     check_event_bridge,
@@ -138,3 +139,42 @@ class TestReadiness:
         # The 503 body must conform to the ReadinessStatus schema (L5).
         detail = exc.value.detail
         assert ReadinessStatus.model_validate(detail).status == "unavailable"
+
+
+class TestUploadsAvailable:
+    """What the web page needs to know: would an upload work now?"""
+
+    @pytest.mark.parametrize(
+        ("redis_up", "enqueue_enabled", "available"),
+        [
+            (True, True, True),
+            (False, True, False),
+            # Without queueing, uploads do not need Redis
+            (False, False, True),
+        ],
+    )
+    @pytest.mark.parametrize("require_redis", [True, False])
+    @pytest.mark.asyncio
+    async def test_report_says_whether_uploads_work(
+        self,
+        redis_up: bool,
+        enqueue_enabled: bool,
+        available: bool,
+        require_redis: bool,
+    ) -> None:
+        client = _redis_client()
+        if not redis_up:
+            client.ping.side_effect = ConnectionError("refused")
+        with (
+            patch("rag_processor.core.redis.get_redis_client", return_value=client),
+            patch("rag_processor.api.health.settings") as mock_settings,
+        ):
+            mock_settings.readiness_require_redis = require_redis
+            mock_settings.enqueue_enabled = enqueue_enabled
+            try:
+                report = (await readiness(_probe())).model_dump()
+            except HTTPException as exc:
+                report = exc.detail
+
+        assert report["uploads_available"] is available
+        assert report["version"] == __version__

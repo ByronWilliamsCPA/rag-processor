@@ -5,7 +5,15 @@
 import { useCallback } from 'react'
 import { apiUrl } from '@/lib/api'
 import axios, { type AxiosProgressEvent } from 'axios'
-import { describeFailures, planRequests, totalSize, type UploadFailure } from '@/lib/uploadRequests'
+import { loadUploadLimits } from '@/hooks/useUploadLimits'
+import {
+  describeFailures,
+  mayHaveStored,
+  planRequests,
+  splitReason,
+  totalSize,
+  type UploadFailure,
+} from '@/lib/uploadRequests'
 import { useUploadStore } from '@/store/uploadStore'
 import type { IngestResponse, Priority } from '@/types/upload'
 
@@ -81,6 +89,7 @@ export function useUpload(): UseUploadReturn {
     error,
     failedRequests,
     priority: defaultPriority,
+    limits,
     startUpload,
     setProgress,
     setError,
@@ -96,7 +105,7 @@ export function useUpload(): UseUploadReturn {
       }
 
       const priority = options?.priority ?? defaultPriority
-      const requests = planRequests(files, priority, failedRequests)
+      const requests = planRequests(files, priority, failedRequests, limits)
       const failures: UploadFailure[] = []
       const uploadSize = totalSize(files)
       let handledSize = 0
@@ -104,7 +113,7 @@ export function useUpload(): UseUploadReturn {
         if (uploadSize > 0) setProgress(Math.round((size * 100) / uploadSize))
       }
 
-      startUpload()
+      startUpload(splitReason(files, limits))
 
       // One after the other: together they would only compete for the connection
       for (const [index, request] of requests.entries()) {
@@ -131,17 +140,26 @@ export function useUpload(): UseUploadReturn {
           addResponse(response.data, request.files)
         } catch (err) {
           const message = describeError(err)
-          if (axios.isAxiosError(err) && err.response?.status === 401) {
+          const status = axios.isAxiosError(err) ? err.response?.status : undefined
+          if (status === 401) {
             // The remaining requests would be refused as well
             failures.push(...requests.slice(index).map((request) => ({ request, message })))
             break
           }
-          failures.push({ request, message })
+          const mayBeStored = request.mayBeStored === true || mayHaveStored(status)
+          failures.push({
+            request: { ...request, tooLarge: status === 413, mayBeStored },
+            message,
+          })
         }
 
         handledSize += requestSize
         showProgress(handledSize)
       }
+
+      // The server's limits may be lower than when the page read them. Read them
+      // before "Retry" is offered, which divides the refused files by them.
+      if (failures.some(({ request }) => request.tooLarge)) await loadUploadLimits()
 
       finishUpload(
         failures.map(({ request }) => request),
@@ -152,6 +170,7 @@ export function useUpload(): UseUploadReturn {
       files,
       failedRequests,
       defaultPriority,
+      limits,
       startUpload,
       setProgress,
       setError,
