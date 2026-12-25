@@ -7,6 +7,7 @@ import { StatusBadge } from '@/components/StatusBadge'
 import { useAsyncAction } from '@/hooks/useAsyncAction'
 import { useBatchStatus } from '@/hooks/useBatchStatus'
 import { downloadBatchResults, downloadJobResult, httpStatus, retryJob } from '@/lib/batchApi'
+import { formatTimeRemaining } from '@/lib/estimate'
 import {
   countFinished,
   formatDateTime,
@@ -84,6 +85,13 @@ function BatchStatus({ batchId }: { batchId: string }) {
       </p>
 
       {batch && <ProgressBar batch={batch} />}
+
+      {/* Not announced: it changes with every answer. Hidden once it may be stale. */}
+      {batch?.time_remaining && !isFinished && !error && (
+        <p className="batch-status__meta">
+          {formatTimeRemaining(batch.time_remaining)}, judging by similar files processed recently.
+        </p>
+      )}
 
       {isFinished && batch.jobs.length < batch.total_files && (
         <p className="batch-status__meta">

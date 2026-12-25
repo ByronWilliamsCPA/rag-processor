@@ -181,6 +181,7 @@ export function useBatchStatus(batchId: string): UseBatchStatusReturn {
         current && {
           ...current,
           status: 'processing',
+          time_remaining: null, // It did not count this file
           failed_files: Math.max(0, current.failed_files - 1),
           jobs: current.jobs.map((other) => (other.job_id === job.job_id ? job : other)),
         }
