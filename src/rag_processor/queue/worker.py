@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from redis.backoff import ExponentialBackoff
 from redis.exceptions import RedisError
 from redis.retry import Retry
-from rq import Worker
+from rq import Worker, worker_registration
 from rq.exceptions import AbandonedJobError
 
 from rag_processor.core.config import settings
@@ -193,6 +193,14 @@ class PipelineWorker(Worker):
     ) -> None:
         """Keep this worker registered through a Redis outage it survives.
 
+        # #CRITICAL: External Resources: an idle worker rides out an outage of
+        # any length, but after a few minutes its registration has expired and
+        # RQ never restores it. The worker would go on taking jobs while the
+        # metrics count it as gone and the alert for a queue without workers
+        # fires.
+        # #VERIFY: every heartbeat registers the worker again. The commands come
+        # after RQ's own, whose first reply maintain_heartbeats() reads.
+
         Args:
             timeout (int | None): Seconds the registration stays valid without
                 another heartbeat, or None for RQ's default.
@@ -200,6 +208,10 @@ class PipelineWorker(Worker):
         """
         valid = (timeout or self.worker_ttl + 60) + HEARTBEAT_MARGIN_SECONDS
         super().heartbeat(valid, pipeline)
+        connection = self.connection if pipeline is None else pipeline
+        worker_registration.register(self, pipeline)
+        # A record that expired comes back with the heartbeat alone.
+        connection.hsetnx(self.key, "state", self.get_state())
 
     def perform_job(self, job: RQJob, queue: Queue) -> bool:
         """Run a job, keeping its personal data out of error reports.

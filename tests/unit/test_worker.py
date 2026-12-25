@@ -13,7 +13,7 @@ import pytest
 import redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.retry import Retry
-from rq import Queue
+from rq import Queue, worker_registration
 from rq.exceptions import AbandonedJobError
 from rq.registry import StartedJobRegistry
 
@@ -118,6 +118,38 @@ class TestRedisOutage:
         backoff = client.connection_pool.connection_kwargs["retry"]._backoff
         waited = sum(backoff.compute(n) for n in range(1, worker.REDIS_RETRIES + 1))
         assert waited == worker.REDIS_OUTAGE_SECONDS
+
+    @pytest.mark.parametrize("through_a_pipeline", [False, True])
+    def test_a_worker_is_registered_again_after_a_long_outage(
+        self, through_a_pipeline: bool
+    ) -> None:
+        connection = fakeredis.FakeRedis()
+        runner = worker.PipelineWorker(["high", "default"], connection=connection)
+        runner.register_birth()
+        runner.set_state("idle")
+        # The record expired during the outage, and another worker's maintenance
+        # run took it off the lists.
+        connection.delete(runner.key)
+        for name in runner.queue_names():
+            worker_registration.clean_worker_registry(
+                Queue(name, connection=connection)
+            )
+        assert connection.smembers("rq:workers") == set()
+
+        if through_a_pipeline:
+            with connection.pipeline() as pipeline:
+                runner.heartbeat(90, pipeline=pipeline)
+                replies = pipeline.execute()
+            # RQ reads the first reply to see that the record had expired.
+            assert replies[0] == 1
+        else:
+            runner.heartbeat()
+
+        member = {runner.key.encode()}
+        for key in ("rq:workers", "rq:workers:high", "rq:workers:default"):
+            assert connection.smembers(key) == member, key
+        assert connection.hget(runner.key, "state") == b"idle"
+        assert connection.ttl(runner.key) > 0
 
     def test_a_running_job_outlasts_an_outage(self) -> None:
         """Else another worker would fail a job that is still running."""
