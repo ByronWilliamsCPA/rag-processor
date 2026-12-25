@@ -356,6 +356,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **frontend**: with several batches open, each status panel is updated less often, and batches with news are asked
   about first. Panel messages now read "Checking for updates regularly." and "Could not get the latest status.
   Trying again shortly."
+- **routing**: classifying a born-digital PDF uses about half to a third of the CPU it did (about 1.5 times faster
+  for outlined text). Routing rules are unchanged; some very large PDFs that were refused as too complex are now
+  accepted.
 
 ### Removed
 
