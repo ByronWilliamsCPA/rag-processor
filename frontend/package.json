@@ -16,11 +16,10 @@
     "test:e2e:ui": "playwright test --ui",
     "format": "prettier --write \"src/**/*.{ts,tsx,css,json}\"",
     "format:check": "prettier --check \"src/**/*.{ts,tsx,css,json}\"",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc -b",
     "generate-client": "openapi-ts"
   },
   "dependencies": {
-    "@tailwindcss/vite": "^4.1.18",
     "axios": "^1.20.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
@@ -31,6 +30,7 @@
     "@eslint/js": "^10.0.0",
     "@hey-api/openapi-ts": "^0.99.0",
     "@playwright/test": "^1.49.0",
+    "@tailwindcss/vite": "^4.1.18",
     "@testing-library/jest-dom": "^7.0.0",
     "@testing-library/react": "^16.1.0",
     "@types/node": "^26.0.0",
@@ -54,5 +54,14 @@
   },
   "engines": {
     "node": ">=22.18.0"
+  },
+  "overrides": {
+    "@hey-api/json-schema-ref-parser": {
+      "js-yaml": "^4.3.3"
+    },
+    "@hey-api/shared": {
+      "cross-spawn": "^7.1.2",
+      "semver": "^7.8.6"
+    }
   }
 }
