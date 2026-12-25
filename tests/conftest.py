@@ -8,8 +8,11 @@ This module provides:
 """
 
 import os
+from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import patch
 
+import fakeredis
 import pytest
 
 # Disable rate limiting for tests to prevent 429 errors
@@ -174,3 +177,25 @@ def setup_logging() -> None:
     from rag_processor.utils.logging import setup_logging
 
     setup_logging(level="DEBUG", json_logs=False, include_timestamp=False)
+
+
+# ============================================================================
+# Redis isolation
+# ============================================================================
+
+
+@pytest.fixture(autouse=True)
+def event_redis() -> Iterator[fakeredis.FakeRedis]:
+    """Send published events to an in-memory Redis.
+
+    Without this, any test that touches the queue would write to whatever Redis
+    is listening on the developer's machine.
+
+    Yields:
+        The Redis that events are published to during the test.
+    """
+    fake = fakeredis.FakeRedis(decode_responses=True)
+    with patch(
+        "rag_processor.websocket.events._get_shared_redis_client", return_value=fake
+    ):
+        yield fake

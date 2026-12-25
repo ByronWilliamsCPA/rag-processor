@@ -5,6 +5,7 @@ Tests Redis store, queue client, and job operations using fakeredis.
 
 from __future__ import annotations
 
+from unittest.mock import patch
 from uuid import uuid4
 
 import fakeredis
@@ -791,6 +792,10 @@ class TestJobFunctions:
 # =============================================================================
 
 
+def _dummy_task(x: int) -> int:
+    return x * 2
+
+
 class TestQueueClientExtended:
     """Extended tests for QueueClient including enqueue functionality."""
 
@@ -800,73 +805,38 @@ class TestQueueClientExtended:
         self.client = QueueClient(redis_client=self.fake_redis)
 
     def test_enqueue_with_timeout(self) -> None:
-        """Test enqueueing with job timeout."""
+        """The timeout reaches the RQ job."""
+        job = self.client.enqueue(
+            _dummy_task, 42, priority=Priority.HIGH, job_timeout=300
+        )
 
-        def dummy_task(x: int) -> int:
-            return x * 2
-
-        # RQ with fakeredis has limitations, but we can test the method runs
-        try:
-            job = self.client.enqueue(
-                dummy_task,
-                42,
-                priority=Priority.HIGH,
-                job_timeout=300,
-            )
-            # If it succeeds, verify it returns something
-            assert job is not None
-        except Exception:
-            # fakeredis may not fully support RQ operations
-            pass
+        assert job.timeout == 300
+        assert job.origin == "high"
 
     def test_enqueue_with_retry(self) -> None:
-        """Test enqueueing with retry count."""
+        """A retry count is turned into an RQ retry policy."""
+        job = self.client.enqueue(_dummy_task, 42, priority=Priority.NORMAL, retry=3)
 
-        def dummy_task(x: int) -> int:
-            return x * 2
-
-        try:
-            job = self.client.enqueue(
-                dummy_task,
-                42,
-                priority=Priority.NORMAL,
-                retry=3,
-            )
-            assert job is not None
-        except Exception:
-            # fakeredis may not fully support RQ operations
-            pass
+        assert job.retries_left == 3
+        assert job.origin == "default"
 
     def test_enqueue_low_priority(self) -> None:
-        """Test enqueueing to low priority queue."""
+        """Low priority jobs go to the low queue."""
+        job = self.client.enqueue(_dummy_task, 1, priority=Priority.LOW)
 
-        def dummy_task() -> str:
-            return "done"
-
-        try:
-            job = self.client.enqueue(
-                dummy_task,
-                priority=Priority.LOW,
-            )
-            assert job is not None
-        except Exception:
-            # fakeredis may not support all RQ priority queue operations
-            pass
+        assert job.origin == "low"
 
     def test_clear_all_queues(self) -> None:
-        """Test clearing all queues."""
-        # fakeredis doesn't support EVALSHA (Lua scripting) used by RQ
-        # so we skip if it raises ResponseError
-        try:
-            total = self.client.clear_all_queues()
-            assert total >= 0
-        except Exception:
-            # Expected with fakeredis - RQ uses Lua scripts internally
-            pass
+        """Clearing empties every queue and returns the total removed."""
+        # Queue.empty() runs a Lua script, which fakeredis does not support.
+        with patch("rq.Queue.empty", side_effect=[2, 0, 1]) as mock_empty:
+            assert self.client.clear_all_queues() == 3
+
+        assert mock_empty.call_count == 3
 
     def test_ping_failure(self) -> None:
         """Test ping when Redis is unavailable."""
-        from unittest.mock import MagicMock, patch
+        from unittest.mock import MagicMock
 
         mock_redis = MagicMock()
         mock_redis.ping.side_effect = Exception("Connection refused")

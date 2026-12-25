@@ -40,6 +40,7 @@ from rag_processor.middleware import (
     add_security_middleware,
     get_correlation_id,
 )
+from rag_processor.queue.sweeper import StaleJobSweeper
 from rag_processor.utils.logging import get_logger, setup_logging
 from rag_processor.websocket.bridge import EventBridge
 from rag_processor.websocket.router import router as websocket_router
@@ -71,8 +72,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     On startup it launches the Redis pub/sub -> WebSocket :class:`EventBridge`
     so that events published by background workers are relayed to connected
-    clients. On shutdown the bridge is stopped and the shared Redis pools are
-    released cleanly.
+    clients, and the :class:`StaleJobSweeper` when jobs are queued. On shutdown
+    both are stopped and the shared Redis pools are released cleanly.
 
     Args:
         app (FastAPI): The FastAPI application instance.
@@ -93,9 +94,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await bridge.start()
     app.state.event_bridge = bridge
 
+    # Only a deployment that queues jobs can have jobs to recover.
+    sweeper = StaleJobSweeper(settings.stale_job_sweep_interval_seconds)
+    if settings.enqueue_enabled:
+        sweeper.start()
+
     yield
 
     # Shutdown
+    await sweeper.stop()
     await bridge.stop()
     logger.info("Shutting down RAG Processor Gateway")
     close_redis_pools()

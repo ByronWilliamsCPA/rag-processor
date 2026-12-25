@@ -71,6 +71,8 @@ class IngestResponse(BaseModel):
         status (BatchStatus): Batch status.
         total_files (int): Total number of files uploaded.
         jobs (list[JobResponse]): List of created jobs.
+        tracked (bool): Whether the batch was queued, so its status can be
+            followed. False when background processing is turned off.
         message (str): Human-readable message.
     """
 
@@ -78,6 +80,7 @@ class IngestResponse(BaseModel):
     status: BatchStatus
     total_files: int
     jobs: list[JobResponse]
+    tracked: bool = False
     message: str = Field(default="Files uploaded successfully")
 
 
@@ -415,12 +418,18 @@ async def ingest_files(
     message = f"Successfully uploaded {len(jobs)} file(s)"
     if validation_errors:
         message += f" ({len(validation_errors)} file(s) rejected)"
+    if not settings.enqueue_enabled:
+        message += (
+            ". Background processing is turned off, so the files are stored but"
+            " will not be processed"
+        )
 
     return IngestResponse(
         batch_id=batch.batch_id,
         status=batch.status,
         total_files=batch.total_files,
         jobs=job_responses,
+        tracked=settings.enqueue_enabled,
         message=message,
     )
 

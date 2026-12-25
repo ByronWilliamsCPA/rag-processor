@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, cast
 
 import redis
-from rq import Queue
+from rq import Queue, Retry
 
 from rag_processor.core.redis import get_redis_client
 from rag_processor.models.job import Priority
@@ -90,7 +90,7 @@ class QueueClient:
         if job_timeout is not None:
             job_kwargs["job_timeout"] = job_timeout
         if retry is not None:
-            job_kwargs["retry"] = retry
+            job_kwargs["retry"] = Retry(max=retry)
 
         rq_job = queue.enqueue(func, *args, **kwargs, **job_kwargs)
 

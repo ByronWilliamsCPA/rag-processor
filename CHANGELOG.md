@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **jobs**: live updates now work. The WebSocket endpoint and its Redis bridge existed, but nothing ever published an
+  event. Batch and job changes are now announced after they are stored.
+- **jobs**: a batch could stay in `processing` for good when two workers finished its last jobs at the same moment, or
+  be reported complete before all of its jobs were saved.
+- **jobs**: a job that RQ delivers twice runs once, and a late worker can no longer overwrite a final status or bring
+  back a deleted job.
+- **jobs**: `QueueClient.enqueue(retry=n)` raised `AttributeError`. The test for it swallowed every exception.
 - **docker**: the production image now starts. It was built without the `api` extra, so FastAPI and uvicorn were
   missing, and without `libmagic`, which the app loads on import. CI now runs the image with Redis and a worker and
   uploads a file (`scripts/smoke_test_container.sh`); before, it only built and scanned it.
@@ -46,6 +53,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **jobs**: a failed job now carries `error_code` and `suggested_action` next to `error_message` in
+  `GET /api/v1/batch/{batch_id}` and `GET /api/v1/batch/job/{job_id}`. Messages are written for the person who uploaded
+  the file; the raw exception goes to the logs only.
+- **jobs**: jobs whose worker was killed are marked failed (`worker_lost`) instead of staying in `processing` forever.
+  The gateway checks every `RAG_PROCESSOR_STALE_JOB_SWEEP_INTERVAL_SECONDS` (default 60).
+- **jobs**: batch and job records expire from Redis after `RAG_PROCESSOR_JOB_RETENTION_DAYS` (default 7, 0 keeps them
+  forever). Records written before this release get an expiry the next time they change. Uploaded files are not deleted.
+- **api**: `POST /api/v1/ingest` returns `tracked`, which is false when background processing is turned off and the
+  batch therefore cannot be looked up.
 - CI: Claude Tier 0 baseline PR review caller (`.github/workflows/claude-baseline-review.yml`), a thin caller of the org reusable in `ByronWilliamsCPA/.github`. Part of the org-wide tiered-pr-review rollout.
 
 ### Changed

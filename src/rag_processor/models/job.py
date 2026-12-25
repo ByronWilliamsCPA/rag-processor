@@ -32,6 +32,10 @@ class JobStatus(StrEnum):
     FAILED = "failed"
 
 
+# States a job never leaves on its own.
+TERMINAL_JOB_STATUSES = frozenset({JobStatus.COMPLETED, JobStatus.FAILED})
+
+
 class Priority(StrEnum):
     """Job priority levels.
 
@@ -100,6 +104,7 @@ class Job(BaseModel):
         routed_to (Pipeline): Target pipeline for processing.
         status (JobStatus): Current job status.
         priority (Priority): Job priority level.
+        error_code (str | None): Machine-readable failure reason (see `job_errors`).
         error_message (str | None): Error message if failed.
         retry_count (int): Number of retry attempts.
         max_retries (int): Maximum retry attempts allowed.
@@ -121,6 +126,9 @@ class Job(BaseModel):
     routed_to: Pipeline = Field(default=Pipeline.NONE, description="Target pipeline")
     status: JobStatus = Field(default=JobStatus.QUEUED, description="Job status")
     priority: Priority = Field(default=Priority.NORMAL, description="Job priority")
+    error_code: str | None = Field(
+        default=None, description="Machine-readable failure reason"
+    )
     error_message: str | None = Field(
         default=None, description="Error message if failed"
     )
@@ -197,6 +205,7 @@ class Job(BaseModel):
             "routed_to": self.routed_to.value,
             "status": self.status.value,
             "priority": self.priority.value,
+            "error_code": self.error_code or "",
             "error_message": self.error_message or "",
             "retry_count": str(self.retry_count),
             "max_retries": str(self.max_retries),
@@ -227,6 +236,8 @@ class Job(BaseModel):
             routed_to=Pipeline(data["routed_to"]),
             status=JobStatus(data["status"]),
             priority=Priority(data["priority"]),
+            # Absent on jobs written before this field existed.
+            error_code=data.get("error_code") or None,
             error_message=data["error_message"] or None,
             retry_count=int(data["retry_count"]),
             max_retries=int(data["max_retries"]),

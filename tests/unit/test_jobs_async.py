@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
@@ -161,7 +162,10 @@ class TestProcessJobTaskFailure:
         stored = self.store.get_job(job.job_id)
         assert stored is not None
         assert stored.status == JobStatus.FAILED
-        assert stored.error_message == "pipeline boom"
+        # The raw exception goes to the logs, not to the user.
+        assert stored.error_code == "internal_error"
+        assert stored.error_message is not None
+        assert "boom" not in stored.error_message
 
         # Batch must reflect the failure, not remain stuck in PROCESSING.
         stored_batch = self.store.get_batch(batch.batch_id)
@@ -221,11 +225,11 @@ class TestProcessJobTaskFailure:
         # raises, while the earlier mark-processing update still works.
         failing_store = MagicMock(wraps=self.store)
 
-        def _update(job_id_arg: object, **kwargs: object) -> None:
+        def _update(job_id_arg: str, **kwargs: Any) -> bool:
             if kwargs.get("status") == JobStatus.FAILED.value:
                 msg = "redis down"
                 raise ConnectionError(msg)
-            self.store.update_job_status(job_id_arg, **kwargs)
+            return self.store.update_job_status(job_id_arg, **kwargs)
 
         failing_store.update_job_status.side_effect = _update
 

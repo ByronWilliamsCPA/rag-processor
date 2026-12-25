@@ -18,9 +18,11 @@ from rag_processor.models.batch import (
 )
 from rag_processor.models.job import (
     FileClassification,
+    Job,
     JobStatus,
     Pipeline,
 )
+from rag_processor.models.job_errors import suggested_action_for
 from rag_processor.queue.jobs import get_batch_status_async, get_job_status_async
 
 router = APIRouter(prefix="/batch", tags=["batch"])
@@ -38,7 +40,9 @@ class JobDetailResponse(BaseModel):
         classification (FileClassification): File classification.
         pipeline (Pipeline): Target processing pipeline.
         status (JobStatus): Current job status.
+        error_code (str | None): Machine-readable failure reason.
         error_message (str | None): Error message if failed.
+        suggested_action (str | None): What the user can do about the failure.
         retry_count (int): Number of retry attempts.
         created_at (str): When the job was created.
         started_at (str | None): When processing started.
@@ -53,11 +57,41 @@ class JobDetailResponse(BaseModel):
     classification: FileClassification
     pipeline: Pipeline
     status: JobStatus
+    error_code: str | None = None
     error_message: str | None = None
+    suggested_action: str | None = None
     retry_count: int = 0
     created_at: str
     started_at: str | None = None
     completed_at: str | None = None
+
+    @classmethod
+    def from_job(cls, job: Job) -> JobDetailResponse:
+        """Build the response for a job.
+
+        Args:
+            job (Job): The stored job.
+
+        Returns:
+            JobDetailResponse: What the API returns for it.
+        """
+        return cls(
+            job_id=job.job_id,
+            batch_id=job.batch_id,
+            filename=job.filename,
+            file_type=job.file_type,
+            file_size_bytes=job.file_size_bytes,
+            classification=job.classification,
+            pipeline=job.routed_to,
+            status=job.status,
+            error_code=job.error_code,
+            error_message=job.error_message,
+            suggested_action=suggested_action_for(job.error_code),
+            retry_count=job.retry_count,
+            created_at=job.created_at.isoformat(),
+            started_at=job.started_at.isoformat() if job.started_at else None,
+            completed_at=job.completed_at.isoformat() if job.completed_at else None,
+        )
 
 
 class BatchDetailResponse(BaseModel):
@@ -128,26 +162,6 @@ async def get_batch(
         not_found_detail=f"Batch {batch_id} not found",
     )
 
-    # Convert jobs to response format
-    job_responses = [
-        JobDetailResponse(
-            job_id=job.job_id,
-            batch_id=job.batch_id,
-            filename=job.filename,
-            file_type=job.file_type,
-            file_size_bytes=job.file_size_bytes,
-            classification=job.classification,
-            pipeline=job.routed_to,
-            status=job.status,
-            error_message=job.error_message,
-            retry_count=job.retry_count,
-            created_at=job.created_at.isoformat(),
-            started_at=job.started_at.isoformat() if job.started_at else None,
-            completed_at=job.completed_at.isoformat() if job.completed_at else None,
-        )
-        for job in jobs
-    ]
-
     return BatchDetailResponse(
         batch_id=batch.batch_id,
         created_by_email=batch.created_by_email,
@@ -156,7 +170,7 @@ async def get_batch(
         completed_files=batch.completed_files,
         failed_files=batch.failed_files,
         created_at=batch.created_at.isoformat(),
-        jobs=job_responses,
+        jobs=[JobDetailResponse.from_job(job) for job in jobs],
     )
 
 
@@ -215,18 +229,4 @@ async def get_job(
         not_found_detail=f"Job {job_id} not found",
     )
 
-    return JobDetailResponse(
-        job_id=job.job_id,
-        batch_id=job.batch_id,
-        filename=job.filename,
-        file_type=job.file_type,
-        file_size_bytes=job.file_size_bytes,
-        classification=job.classification,
-        pipeline=job.routed_to,
-        status=job.status,
-        error_message=job.error_message,
-        retry_count=job.retry_count,
-        created_at=job.created_at.isoformat(),
-        started_at=job.started_at.isoformat() if job.started_at else None,
-        completed_at=job.completed_at.isoformat() if job.completed_at else None,
-    )
+    return JobDetailResponse.from_job(job)

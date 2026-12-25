@@ -25,6 +25,8 @@ class Settings(BaseSettings):
         cloudflare_enabled (bool): Enable/disable Cloudflare authentication.
         cors_allowed_origins (list[str]): Allowed CORS origins list.
         enqueue_enabled (bool): Enable background processing via Redis/RQ.
+        job_retention_days (int): Days to keep batch, job and event data in Redis (0 keeps it forever).
+        stale_job_sweep_interval_seconds (int): Seconds between checks for jobs whose worker died.
         rate_limiting_enabled (bool): Enable rate limiting middleware.
         rate_limit_rpm (int): Rate limit requests per minute per IP.
         rate_limit_trust_proxy (bool): Trust proxy-provided client IP header for rate limiting.
@@ -94,6 +96,23 @@ class Settings(BaseSettings):
             "background processing. Disabled by default so deployments without "
             "a Redis/RQ worker accept uploads without attempting to queue them. "
             "Set to true once a worker is running."
+        ),
+    )
+
+    job_retention_days: int = Field(
+        default=7,
+        ge=0,
+        description=(
+            "Days to keep batch, job and event data in Redis, counted from the "
+            "last update. 0 keeps it forever. Uploaded files are not deleted."
+        ),
+    )
+    stale_job_sweep_interval_seconds: int = Field(
+        default=60,
+        ge=5,
+        description=(
+            "How often the gateway looks for jobs whose worker died mid-run and "
+            "marks them failed. Only runs when enqueue_enabled is true."
         ),
     )
 
@@ -233,6 +252,15 @@ class Settings(BaseSettings):
             "the response body."
         ),
     )
+
+    @property
+    def job_retention_seconds(self) -> int | None:
+        """Get the Redis retention period in seconds.
+
+        Returns:
+            int | None: Seconds to keep job data, or None to keep it forever.
+        """
+        return self.job_retention_days * 86_400 or None
 
     @property
     def max_file_size_bytes(self) -> int:
