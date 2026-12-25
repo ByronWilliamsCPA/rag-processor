@@ -12,9 +12,12 @@ component: Strategy
 source: "Phase 1 MVP Planning"
 ---
 
+> **Historical.** This page records how the work was planned in December 2025. Its status marks and checklists were not
+> kept up to date. For what is built and what is next, see the [project plan](./PROJECT-PLAN.md).
+
 > **Sprint Duration**: 14 hours (Sprint 1.1-1.4)
 > **Branch**: `claude/plan-first-sprint-01RLqB2VBp1QVA1Ap49N7vSR`
-> **Status**: Planning
+> **Status**: Historical
 > **Created**: 2025-12-06
 
 ## Executive Summary

@@ -12,18 +12,21 @@ component: Strategy
 source: "Derived from roadmap.md Phase 3"
 ---
 
+> **Historical.** This page records how the work was planned in December 2025. Its status marks and checklists were not
+> kept up to date. For what is built and what is next, see the [project plan](./PROJECT-PLAN.md).
+
 <!-- markdownlint-disable MD024 -->
 
 > **Phase Duration**: Week 6 (5 working days, 40 hours)
 > **Branch**: `docs/phase-3-polish`
-> **Status**: Planned
+> **Status**: Historical
 > **Updated**: 2025-12-05
 
 ## Overview
 
 Finalize testing, documentation, and release preparation to ensure production readiness and smooth user onboarding.
 
-**Parent Plan**: [PROJECT-PLAN.md](./PROJECT-PLAN.md#phase-3-polish-week-6)
+**Parent Plan**: [PROJECT-PLAN.md](./PROJECT-PLAN.md)
 
 ## Phase Objectives
 
@@ -519,6 +522,6 @@ After Phase 3:
 ## Related Documents
 
 - [PROJECT-PLAN.md](./PROJECT-PLAN.md): Overall project plan
-- [Roadmap](./roadmap.md#phase-3-polish-week-6): Phase overview
-- [Tech Spec](./tech-spec.md#testing-strategy): Testing requirements
+- [Roadmap](./roadmap.md): Phase overview
+- [Tech Spec](./tech-spec.md#8-testing-strategy): Testing requirements
 - [ADR-001](./adr/adr-001-react-fastapi-architecture.md#performance-budget): Performance targets

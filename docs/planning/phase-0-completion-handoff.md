@@ -11,6 +11,9 @@ tags:
   - infrastructure
 ---
 
+> **Historical.** This page describes the state on 2026-05-23. For what is built and what is next, see the
+> [project plan](./PROJECT-PLAN.md).
+
 **Project**: rag-processor
 **Repository**: [github.com/ByronWilliamsCPA/rag-processor](https://github.com/ByronWilliamsCPA/rag-processor)
 **Branch**: `main`

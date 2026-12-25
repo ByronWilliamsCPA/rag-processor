@@ -27,7 +27,7 @@ ADRs document significant architectural decisions along with their context and c
 
 | ADR | Title | Status | Date |
 |-----|-------|--------|------|
-| *No ADRs yet* | Generate with `/plan` command | - | - |
+| [ADR-001](./adr-001-react-fastapi-architecture.md) | React + FastAPI microservices architecture | Accepted | 2025-12-05 |
 
 ## Creating ADRs
 

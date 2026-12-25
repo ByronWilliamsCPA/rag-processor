@@ -50,6 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **docs**: rewrote the project plan from a full repository review. It now states what works, what does not, a
+  prioritised backlog with an acceptance test for each item, and the decisions that need the owner. The roadmap,
+  technical spec and Level 1 page match the code, and the December 2025 phase plans are marked historical.
 - **Renovate holds TypeScript 7 and requires-python bumps**: TypeScript major updates are disabled until typescript-eslint supports TypeScript 7 (its peer range is `<6.1.0`), and `requires-python` is no longer bumped automatically because it defines the supported interpreter range.
 - **Renovate covers the npm frontend**: added `npm` to `enabledManagers` in
   `renovate.json` so `frontend/package.json` and `frontend/package-lock.json`

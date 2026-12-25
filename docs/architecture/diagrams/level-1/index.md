@@ -55,8 +55,8 @@ flowchart LR
 5. The RQ worker runs `process_job_task`, which calls `_run_pipeline` (`queue/jobs.py`). That function only logs a debug
    line. The job is then marked `COMPLETED` and batch progress is updated, so a completed job does not mean any
    downstream service saw the file.
-6. The UI reads status from `GET /api/v1/batch/{batch_id}` and `GET /api/v1/batch/job/{job_id}` and live from
-   `WS /ws/batch/{batch_id}`.
+6. Status is available from `GET /api/v1/batch/{batch_id}` and `GET /api/v1/batch/job/{job_id}`. The web page does not
+   use them yet. `WS /ws/batch/{batch_id}` accepts a connection, but no status changes are published to it.
 
 ## Interfaces
 
@@ -66,7 +66,7 @@ flowchart LR
 | `/api/v1/user` | In | Built |
 | `POST /api/v1/ingest`, `GET /api/v1/ingest/health` | In | Built |
 | `GET /api/v1/batch/{batch_id}`, `GET /api/v1/batch/job/{job_id}` | In | Built |
-| `WS /ws/batch/{batch_id}` | In | Built |
+| `WS /ws/batch/{batch_id}` | In | Partial |
 | Prepare-Doc and Prepare-Audio HTTP calls | Out | Not built |
 | Writes to shared object storage (`00-source/`) | Out | Not built |
 
@@ -81,12 +81,12 @@ contracts (`ingest-prepare-doc-contract.md`, `ingest-prepare-audio-contract.md` 
 differs:
 
 - Uploads go to local disk, not object storage.
-- `config/pipelines.yaml` names four endpoints: OCR (`:8001/api/v1/ocr`), transcription (`:8002/api/v1/transcribe`),
-  document processing (`:8003/api/v1/extract`), and fusion (`:8004/api/v1/fuse`). These predate the current stage
-  design. The real Prepare-Audio route is `POST /api/v1/process` (audio-processor `api/routes.py`), so the transcription
-  URL does not match. The OCR, document, and fusion stages do not map to the current Prepare-Doc and Unify stages.
-- The same file defines a Qdrant `vector_stores` entry, and `POST /api/v1/ingest` accepts a `target_vector_store` field.
-  Vector storage belongs to downstream applications, not the pipeline, so both are legacy.
+- `config/pipelines.yaml` names four endpoints: OCR (`:8001/api/v1/ocr`), transcription (`:8002/api/v1/process`),
+  document processing (`:8003/api/v1/extract`), and fusion (`:8004/api/v1/fuse`). Only the transcription route exists.
+  The other three predate the current stage design and do not map to the Prepare-Doc and Unify stages.
+- The file sets bearer authentication, while both services expect an `X-API-Key` header.
+- The services do not follow the written contracts either. Both take a direct file upload, not an object storage path.
+  Prepare-Audio answers with a job to poll, and Prepare-Doc answers with the result.
 - Ingest has no `trace_id`-keyed layout yet; jobs are keyed by `batch_id` and `job_id`.
 
 ## Status
@@ -98,8 +98,8 @@ differs:
 | Type detection and scanned vs born-digital classification | Built |
 | Routing decision to a target pipeline | Built |
 | Redis and RQ queue, worker, job and batch status | Built, enqueue off by default |
-| WebSocket progress events | Built |
-| React upload and status UI | Built (upload and status only) |
+| WebSocket progress events | Partial: the endpoint works, but nothing publishes job or batch changes |
+| React page | Partial: upload is built, batch and job status is not shown |
 | Pipeline processing step (`_run_pipeline`) | Stub: logs only, job still marked complete |
 | HTTP handoff to Prepare-Doc and Prepare-Audio | Not built |
 | Object storage writes and `trace_id` layout | Not built |

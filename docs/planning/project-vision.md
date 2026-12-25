@@ -14,7 +14,7 @@ source: "Initial project planning"
 
 ## TL;DR
 
-RAG Processor WebUI is a React-based frontend that serves as the unified ingestion interface for a multi-pipeline RAG (Retrieval-Augmented Generation) system. It provides authenticated users with drag-and-drop file upload, automatic routing to specialized processing pipelines (image OCR, audio transcription, document processing, fusion), real-time job monitoring via WebSocket, and configurable handoff to downstream vector storage systems.
+RAG Processor WebUI is a React-based frontend that serves as the unified ingestion interface for a multi-pipeline RAG (Retrieval-Augmented Generation) system. It provides authenticated users with drag-and-drop file upload, automatic routing to specialized processing pipelines (image OCR, audio transcription, document processing, fusion), and real-time job monitoring via WebSocket. The pipeline it feeds ends at chunks: embedding, vector storage and search belong to downstream applications (owner decision D-31).
 
 ## Problem Statement
 
@@ -25,14 +25,14 @@ RAG systems require preprocessing files (documents, images, audio) before they c
 - **Manual Pipeline Selection**: Users must determine which preprocessing pipeline to use for each file type (OCR for scanned PDFs, transcription for audio, document parsing for Office files)
 - **Fragmented Ingestion**: No unified interface - files must be submitted through separate tools or APIs for each pipeline
 - **No Visibility**: Lack of real-time job status monitoring across processing pipelines
-- **Manual Handoff**: Processed outputs must be manually transferred to vector storage systems
+- **Scattered Results**: Processed outputs must be collected from each tool separately
 
 This creates operational friction, increases error rates from misrouting files, and slows down RAG system development and deployment.
 
 ### Target Users
 
 - **Primary**: Data engineers and ML engineers building RAG applications who need to ingest diverse document types into vector databases
-- **Context**: Development and production environments where documents (PDFs, images, audio files, Office documents) must be preprocessed before embedding. Users need to batch-process files efficiently, monitor progress in real-time, and ensure processed outputs reach the correct vector storage backend.
+- **Context**: Development and production environments where documents (PDFs, images, audio files, Office documents) must be preprocessed before embedding. Users need to batch-process files efficiently, monitor progress in real-time, and get their processed outputs in one place.
 
 ### Success Metrics
 
@@ -45,7 +45,7 @@ This creates operational friction, increases error rates from misrouting files, 
 
 ### Core Value
 
-RAG Processor WebUI eliminates operational friction by providing a single, authenticated interface that automatically routes files to the correct preprocessing pipeline, monitors job progress in real-time, and delivers processed outputs to configurable vector storage backends, reducing ingestion time by 90% while improving accuracy.
+RAG Processor WebUI eliminates operational friction by providing a single, authenticated interface that automatically routes files to the correct preprocessing pipeline, monitors job progress in real-time, and offers the processed outputs for download, reducing ingestion time by 90% while improving accuracy.
 
 ### Key Capabilities (MVP)
 
@@ -59,7 +59,7 @@ RAG Processor WebUI eliminates operational friction by providing a single, authe
 
 3. **Real-Time Job Monitoring**: WebSocket-based live status updates showing per-job and per-batch progress, estimated completion times, error reporting, and visual progress indicators without requiring page refreshes
 
-4. **Configurable Vector Storage Handoff**: Flexible integration with multiple vector database backends via a registration API, allowing users to select target systems per batch and automatically deliver processed outputs to the chosen backend
+4. **History and Results**: A list of the user's recent batches, with downloads of processed outputs and a retry for failed files
 
 ## Scope Definition
 
@@ -71,11 +71,12 @@ RAG Processor WebUI eliminates operational friction by providing a single, authe
 - ✅ **Pipeline Routing Logic**: Route to image OCR, audio transcription, document processing, or fusion pipeline based on file characteristics
 - ✅ **Job Queue Management**: Redis-backed job queue with priority support (low/normal/high), batch grouping, job lifecycle tracking (queued → processing → completed → failed)
 - ✅ **Real-Time Status WebSocket**: Per-batch WebSocket connections with JWT authentication, status updates every 2-5 seconds, error notifications, estimated completion times
-- ✅ **Vector Storage Integration**: Target registration API, configurable handoff per batch, delivery confirmation tracking
+- ✅ **History and Results**: Recent batches per user, result download for a file or a batch, retry of failed jobs
 - ✅ **Basic Error Handling**: Unsupported file type rejection, upload size limits, failed job retry mechanism, user-facing error messages
 
 ### Out of Scope
 
+- ❌ **Vector Storage**: Embedding, vector stores and search belong to downstream applications (owner decision D-31)
 - ❌ **RAG Query Interface**: User-facing RAG query/chat interfaces are handled by downstream systems, not this ingestion UI
 - ❌ **Pipeline Implementation Details**: Internal workings of image OCR, audio transcription, document processing, and fusion pipelines are external dependencies
 - ❌ **Identity Provider Management**: Cloudflare Access configuration, OAuth provider setup, user provisioning are managed externally via Cloudflare dashboard
@@ -87,11 +88,11 @@ RAG Processor WebUI eliminates operational friction by providing a single, authe
 
 ### Technical
 
-- **Platform**: Web application (React 18 frontend, FastAPI backend gateway)
+- **Platform**: Web application (React frontend, FastAPI backend gateway)
 - **Language**: Python 3.12+ for backend services, TypeScript for frontend
 - **Performance**:
   - WebSocket latency < 2 seconds for status updates
-  - File upload handling up to 500MB per file
+  - File upload handling up to 100MB per file by default, configurable up to 500MB
   - Support 100+ concurrent users
   - Batch processing throughput: 1000+ files/hour (aggregate across pipelines)
 - **Authentication**: Must integrate with Cloudflare Access infrastructure (JWT-based)
@@ -100,16 +101,16 @@ RAG Processor WebUI eliminates operational friction by providing a single, authe
 
 ### Business
 
-- **Timeline**: MVP completion target: 4-6 weeks from kickoff
+- **Timeline**: No fixed date. The order of work is in the [project plan](PROJECT-PLAN.md)
 - **Resources**: Single developer (leveraging existing pipeline infrastructure)
 - **Dependencies**: Requires processing pipeline APIs to be stable and documented, Cloudflare Access pre-configured
 - **Operational**: Must maintain <5 second TTFB (time to first byte) for UI responsiveness, 99% uptime for ingestion gateway
 
 ## Assumptions to Validate
 
-- [ ] **Pipeline API Stability**: Processing pipeline APIs provide stable HTTP endpoints with documented request/response formats and error codes
+- [ ] **Pipeline API Stability**: Processing pipeline APIs provide stable HTTP endpoints with documented request/response formats and error codes. *Checked 2026-12-25*: the services work, but their written contracts describe a different interface (decision 1 in the [project plan](PROJECT-PLAN.md))
 - [ ] **Cloudflare Access Configuration**: Cloudflare Access is already configured with appropriate application audience tags
-- [ ] **File Size Distribution**: Typical file sizes are <100MB (with 500MB max), fitting within single HTTP request upload limits without requiring multipart chunking
+- [ ] **File Size Distribution**: Typical file sizes are <100MB, fitting within single HTTP request upload limits without requiring multipart chunking
 - [ ] **User Volume**: Peak concurrent users will not exceed 100 during MVP phase, allowing for straightforward Redis queue management without horizontal scaling
 - [ ] **Network Reliability**: Internal Docker network communication between gateway and processing pipelines is reliable (<1% packet loss), justifying synchronous HTTP calls for job submission
 - [ ] **WebSocket Scaling**: Single WebSocket server instance can handle 100 concurrent connections without requiring dedicated message broker (e.g., Redis Pub/Sub)
