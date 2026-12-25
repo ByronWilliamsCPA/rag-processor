@@ -21,6 +21,7 @@ from rq.utils import now, utcformat
 
 from rag_processor.api import batch as batch_api
 from rag_processor.core.config import settings
+from rag_processor.core.exceptions import ConfigurationError
 from rag_processor.main import app
 from rag_processor.models.batch import Batch, BatchStatus
 from rag_processor.models.job import Job, JobStatus, Pipeline, Priority
@@ -471,6 +472,17 @@ class TestFromRedis:
 
         with patch.object(
             RedisStore, "get_queue_snapshot", side_effect=RedisConnectionError
+        ):
+            assert system.estimate(batch) is None
+
+    def test_a_broken_pipeline_config_gives_no_estimate(self, system: System) -> None:
+        worker = system.worker()
+        system.ran(10)
+        batch = system.upload()
+        system.start(worker, system.jobs[batch.batch_id][0])
+
+        with patch.object(
+            jobs_module, "get_pipeline_config", side_effect=ConfigurationError("bad")
         ):
             assert system.estimate(batch) is None
 

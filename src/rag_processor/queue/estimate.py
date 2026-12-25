@@ -47,6 +47,7 @@ from redis.exceptions import RedisError
 from rq.utils import utcparse
 from rq.worker_registration import REDIS_WORKER_KEYS
 
+from rag_processor.core.exceptions import ConfigurationError
 from rag_processor.models.batch import TERMINAL_BATCH_STATUSES
 from rag_processor.models.job import JobStatus, Pipeline
 from rag_processor.queue.client import parse_run_id, run_id
@@ -304,7 +305,7 @@ def estimate_time_remaining(
         return None
     try:
         return _estimate(mine, jobs, store, queue_lists)
-    except (RedisError, ValueError, KeyError) as exc:
+    except (RedisError, ConfigurationError, ValueError, KeyError) as exc:
         logger.warning(
             "Could not estimate the time a batch needs",
             batch_id=str(batch.batch_id),
