@@ -48,6 +48,10 @@ services:
       RAG_PROCESSOR_FILE_RETENTION_DAYS: ${RAG_PROCESSOR_FILE_RETENTION_DAYS:-0}
       # How long records live. The worker needs the same value.
       RAG_PROCESSOR_JOB_RETENTION_DAYS: ${RAG_PROCESSOR_JOB_RETENTION_DAYS:-7}
+      # Largest file each processing service accepts; larger files are refused at
+      # upload. Set these to match the services. The worker needs the same values.
+      PREPARE_DOC_MAX_FILE_SIZE_MB: ${PREPARE_DOC_MAX_FILE_SIZE_MB:-50}
+      PREPARE_AUDIO_MAX_FILE_SIZE_MB: ${PREPARE_AUDIO_MAX_FILE_SIZE_MB:-500}
 
       # Sentry (error tracking)
       # SENTRY_DSN: ${SENTRY_DSN:-}
@@ -197,6 +201,8 @@ services:
       PREPARE_AUDIO_URL: ${PREPARE_AUDIO_URL:-}
       PREPARE_AUDIO_API_KEY: ${PREPARE_AUDIO_API_KEY:-}
       PREPARE_AUDIO_LANGUAGE: ${PREPARE_AUDIO_LANGUAGE:-en}
+      PREPARE_DOC_MAX_FILE_SIZE_MB: ${PREPARE_DOC_MAX_FILE_SIZE_MB:-50}
+      PREPARE_AUDIO_MAX_FILE_SIZE_MB: ${PREPARE_AUDIO_MAX_FILE_SIZE_MB:-500}
 
     volumes:
       # Shared file storage with gateway
