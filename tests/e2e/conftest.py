@@ -35,7 +35,7 @@ import pytest
 import redis
 from rq import Queue, Worker
 
-from rag_processor.queue.client import QUEUE_DEFAULT, QUEUE_HIGH, QUEUE_LOW
+from rag_processor.queue.client import ALL_QUEUES
 from tests.e2e import stand_ins
 from tests.e2e.access import AUDIENCE, TEAM_DOMAIN, LocalAccess, serve_access
 
@@ -150,9 +150,8 @@ def _refuse_redis_in_use(address: RedisAddress) -> None:
     Args:
         address (RedisAddress): The server named by `E2E_REDIS_URL`.
     """
-    queues = (QUEUE_HIGH, QUEUE_DEFAULT, QUEUE_LOW)
     with address.client() as client:
-        waiting = sum(Queue(name, connection=client).count for name in queues)
+        waiting = sum(Queue(name, connection=client).count for name in ALL_QUEUES)
         workers = len(Worker.all(connection=client))
     if waiting or workers:
         pytest.fail(

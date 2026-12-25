@@ -46,7 +46,7 @@ from rq.worker_registration import REDIS_WORKER_KEYS, WORKERS_BY_QUEUE_KEY
 from rag_processor import __version__
 from rag_processor.core.config import settings
 from rag_processor.job_outcomes import JOB_OUTCOMES_KEY, outcome_counts
-from rag_processor.queue.client import QUEUE_DEFAULT, QUEUE_HIGH, QUEUE_LOW
+from rag_processor.queue.client import ALL_QUEUES
 from rag_processor.queue.redis_store import ACTIVE_JOBS_KEY
 from rag_processor.queue.roster import ROSTER_KEY, WORKER_ALIVE_SECONDS, count_lost
 from rag_processor.utils.logging import get_logger
@@ -60,8 +60,6 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 METRICS_PATH = "/metrics"
-
-QUEUES = (QUEUE_HIGH, QUEUE_DEFAULT, QUEUE_LOW)
 
 _WORKER_STATES = ("busy", "idle", "other")
 
@@ -283,7 +281,7 @@ def _read_redis(client: redis.Redis) -> Iterator[Metric]:
     Yields:
         Metric: One metric family.
     """
-    queue_keys = [f"{Queue.redis_queue_namespace_prefix}{name}" for name in QUEUES]
+    queue_keys = [f"{Queue.redis_queue_namespace_prefix}{name}" for name in ALL_QUEUES]
     with client.pipeline(transaction=False) as pipe:
         for key in queue_keys:
             pipe.llen(key)
@@ -292,13 +290,13 @@ def _read_redis(client: redis.Redis) -> Iterator[Metric]:
         pipe.zcard(ACTIVE_JOBS_KEY)
         pipe.hgetall(JOB_OUTCOMES_KEY)
         pipe.smembers(REDIS_WORKER_KEYS)
-        for name in QUEUES:
+        for name in ALL_QUEUES:
             pipe.smembers(WORKERS_BY_QUEUE_KEY % name)
         pipe.zrange(ROSTER_KEY, 0, -1, withscores=True)
         results = pipe.execute()
     roll = cast("list[tuple[str, float]]", results.pop())
 
-    queues = len(QUEUES)
+    queues = len(ALL_QUEUES)
     depths = cast("list[int]", results[0 : 2 * queues : 2])
     heads = cast("list[str | None]", results[1 : 2 * queues : 2])
     processing = cast("int", results[2 * queues])
@@ -322,7 +320,7 @@ def _read_redis(client: redis.Redis) -> Iterator[Metric]:
         "How long the job at the front of a queue has waited; 0 for an empty one.",
         labels=["queue"],
     )
-    for name, waiting, enqueued in zip(QUEUES, depths, details, strict=False):
+    for name, waiting, enqueued in zip(ALL_QUEUES, depths, details, strict=False):
         depth.add_metric([name], waiting)
         since = now - utcparse(str(enqueued)).timestamp() if enqueued else 0.0
         age.add_metric([name], max(0.0, since))
@@ -393,7 +391,7 @@ def _worker_families(
         "Workers that are alive and take jobs from a queue.",
         labels=["queue"],
     )
-    for name, members in zip(QUEUES, by_queue, strict=True):
+    for name, members in zip(ALL_QUEUES, by_queue, strict=True):
         serving.add_metric([name], len(members & alive.keys()))
     yield serving
 

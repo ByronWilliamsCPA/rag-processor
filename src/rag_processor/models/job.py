@@ -212,6 +212,11 @@ class Job(BaseModel):
         default=None, description="Processing completion time"
     )
 
+    @property
+    def is_recording(self) -> bool:
+        """Whether the file is transcribed, which can occupy a worker for hours."""
+        return self.routed_to == Pipeline.TRANSCRIPTION
+
     def mark_processing(self) -> None:
         """Mark job as processing.
 

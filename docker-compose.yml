@@ -175,9 +175,11 @@ services:
   # RQ Worker Services (Background Job Processing)
   # =============================================================================
   # Each worker process handles one job at a time, and one transcription can keep
-  # it busy for up to two hours. So two workers take every priority, and one more
-  # takes high priority jobs only, so that those never wait behind recordings.
-  # WORKER_REPLICAS and PRIORITY_WORKER_REPLICAS change the numbers.
+  # it busy for up to two hours. So two workers take every job; one takes high
+  # priority jobs only, so that those do not wait behind other work; and one takes
+  # no recordings, so that documents keep moving however many recordings there are.
+  # WORKER_REPLICAS, PRIORITY_WORKER_REPLICAS and DOCUMENT_WORKER_REPLICAS change
+  # the numbers.
   worker: &worker
     build:
       context: .
@@ -187,8 +189,8 @@ services:
         # The release the checkout is at, for example 1.2.3 or v1.2.3.
         APP_VERSION: ${APP_VERSION:-}
     image: rag_processor:${VERSION:-latest}
-    # Takes from the high, default and low priority queues, in that order. It
-    # connects with the RAG_PROCESSOR_REDIS_* settings below.
+    # Takes documents and recordings, highest priority first. It connects with the
+    # RAG_PROCESSOR_REDIS_* settings below.
     command: python -m rag_processor.queue.worker
     # Without an init the worker is process 1, which ignores a stop signal that
     # arrives before its handlers are in place. It would then run until it is
@@ -258,6 +260,12 @@ services:
     command: python -m rag_processor.queue.worker --queues high
     deploy:
       replicas: ${PRIORITY_WORKER_REPLICAS:-1}
+
+  worker-documents:
+    <<: *worker
+    command: python -m rag_processor.queue.worker --no-recordings
+    deploy:
+      replicas: ${DOCUMENT_WORKER_REPLICAS:-1}
 
   # =============================================================================
   # Cloudflare Tunnel (Secure Ingress)

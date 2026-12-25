@@ -17,15 +17,24 @@ from rag_processor.models.job import Priority
 from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
     from uuid import UUID
 
 logger = get_logger(__name__)
 
-# Queue names by priority
+# The queue of each priority. A worker names the priorities it serves by these.
 QUEUE_HIGH = "high"
 QUEUE_DEFAULT = "default"
 QUEUE_LOW = "low"
+PRIORITY_QUEUES = (QUEUE_HIGH, QUEUE_DEFAULT, QUEUE_LOW)
+
+# Recordings can keep a worker busy for hours, so each priority has a second queue
+# for them, which a worker can leave alone (`worker --no-recordings`).
+RECORDING_QUEUES = {
+    QUEUE_HIGH: "recordings-high",
+    QUEUE_DEFAULT: "recordings-default",
+    QUEUE_LOW: "recordings-low",
+}
 
 # Priority to queue mapping
 PRIORITY_QUEUE_MAP = {
@@ -33,6 +42,48 @@ PRIORITY_QUEUE_MAP = {
     Priority.NORMAL: QUEUE_DEFAULT,
     Priority.LOW: QUEUE_LOW,
 }
+
+
+def queues_for(
+    priorities: Collection[str] = PRIORITY_QUEUES, *, recordings: bool = True
+) -> list[str]:
+    """List the queues of some priorities, in the order a worker takes from them.
+
+    Priority comes first. Within one, documents go before recordings, so that a
+    waiting recording does not hold up a document.
+
+    Args:
+        priorities (Collection[str]): Names from `PRIORITY_QUEUES`, in any order.
+        recordings (bool): Whether to include the queues for recordings.
+
+    Returns:
+        list[str]: Queue names.
+    """
+    return [
+        name
+        for queue in PRIORITY_QUEUES
+        if queue in priorities
+        for name in ((queue, RECORDING_QUEUES[queue]) if recordings else (queue,))
+    ]
+
+
+# Every queue there is. Whatever lists queues takes them from here: the sweeper
+# would fail a job that waits in a queue it does not know as lost.
+ALL_QUEUES = tuple(queues_for())
+
+
+def queue_name(priority: Priority, *, recording: bool = False) -> str:
+    """Name the queue a job waits in.
+
+    Args:
+        priority (Priority): Priority of the job.
+        recording (bool): Whether the job is a recording.
+
+    Returns:
+        str: Queue name.
+    """
+    name = PRIORITY_QUEUE_MAP.get(priority, QUEUE_DEFAULT)
+    return RECORDING_QUEUES[name] if recording else name
 
 
 def run_id(job_id: UUID | str, trace_id: UUID | str) -> str:
@@ -102,11 +153,8 @@ class QueueClient:
             # RQ requires raw (bytes) responses; use the shared raw pool.
             self._redis = get_redis_client(decode_responses=False)
 
-        # Create priority queues
         self._queues = {
-            QUEUE_HIGH: Queue(QUEUE_HIGH, connection=self._redis),
-            QUEUE_DEFAULT: Queue(QUEUE_DEFAULT, connection=self._redis),
-            QUEUE_LOW: Queue(QUEUE_LOW, connection=self._redis),
+            name: Queue(name, connection=self._redis) for name in ALL_QUEUES
         }
 
     def enqueue(
@@ -114,16 +162,18 @@ class QueueClient:
         func: Callable[..., Any],
         *args: Any,
         priority: Priority = Priority.NORMAL,
+        recording: bool = False,
         job_timeout: int | None = None,
         retry: int | None = None,
         **kwargs: Any,
     ) -> Any:
-        """Enqueue a job to the appropriate priority queue.
+        """Enqueue a job to the queue for its priority and kind.
 
         Args:
             func (Callable[..., Any]): Function to execute.
             *args (Any): Positional arguments for the function.
             priority (Priority): Job priority (determines queue).
+            recording (bool): Whether the job is a recording (determines queue).
             job_timeout (int | None): Optional timeout in seconds.
             retry (int | None): Optional number of retries on failure.
             **kwargs (Any): Keyword arguments for the function, or RQ's own
@@ -132,8 +182,8 @@ class QueueClient:
         Returns:
             Any: RQ Job instance.
         """
-        queue_name = PRIORITY_QUEUE_MAP.get(priority, QUEUE_DEFAULT)
-        queue = self._queues[queue_name]
+        name = queue_name(priority, recording=recording)
+        queue = self._queues[name]
 
         # Build job options
         job_kwargs: dict[str, Any] = {}
@@ -147,24 +197,26 @@ class QueueClient:
         logger.info(
             "Job enqueued",
             rq_job_id=rq_job.id,
-            queue=queue_name,
+            queue=name,
             priority=priority.value,
             func=func.__name__,
         )
 
         return rq_job
 
-    def get_queue(self, priority: Priority = Priority.NORMAL) -> Queue:
-        """Get the queue for a given priority.
+    def get_queue(
+        self, priority: Priority = Priority.NORMAL, *, recording: bool = False
+    ) -> Queue:
+        """Get the queue for a given priority and kind of job.
 
         Args:
             priority (Priority): Queue priority.
+            recording (bool): Whether to get the queue for recordings.
 
         Returns:
             Queue: RQ Queue instance.
         """
-        queue_name = PRIORITY_QUEUE_MAP.get(priority, QUEUE_DEFAULT)
-        return self._queues[queue_name]
+        return self._queues[queue_name(priority, recording=recording)]
 
     def holding_keys(self) -> HoldingKeys:
         """Name the Redis keys that hold the jobs of all queues.
@@ -172,7 +224,7 @@ class QueueClient:
         Returns:
             HoldingKeys: The keys.
         """
-        queues = self._queues.values()
+        queues = self._queues.values()  # Every one in ALL_QUEUES
         # #ASSUME: External Resources: RQ keeps a job that it has yet to finish
         # in one of these. Anywhere else, the sweeper would take it for lost.
         # #VERIFY: test_unstarted_jobs.py puts a job in each with RQ's own code.

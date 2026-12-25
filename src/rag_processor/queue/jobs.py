@@ -114,6 +114,7 @@ def _queue_job(client: QueueClient, job: Job, pipeline: Pipeline | None = None) 
         process_job_task,
         str(job.job_id),
         priority=job.priority,
+        recording=job.is_recording,
         job_timeout=_job_timeout(job),
         job_id=run_id(job.job_id, job.trace_id),
         pipeline=pipeline,
@@ -141,6 +142,7 @@ def enqueue_job(job: Job) -> str:
         process_job_task,
         str(job.job_id),
         priority=job.priority,
+        recording=job.is_recording,
         job_timeout=_job_timeout(job),
     )
 

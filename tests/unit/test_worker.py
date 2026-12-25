@@ -45,7 +45,15 @@ def entrypoint() -> Iterator[SimpleNamespace]:
 def test_runs_all_queues_by_priority(entrypoint: SimpleNamespace) -> None:
     worker.main(["--burst"])
 
-    assert entrypoint.worker.call_args.args[0] == ["high", "default", "low"]
+    # Recordings too: a worker started without arguments is all some people run.
+    assert entrypoint.worker.call_args.args[0] == [
+        "high",
+        "recordings-high",
+        "default",
+        "recordings-default",
+        "low",
+        "recordings-low",
+    ]
     entrypoint.worker.return_value.work.assert_called_once_with(
         burst=True, with_scheduler=True
     )
@@ -55,19 +63,40 @@ def test_runs_all_queues_by_priority(entrypoint: SimpleNamespace) -> None:
 
 @pytest.mark.parametrize(
     ("given", "served"),
-    [(["high"], ["high"]), (["low", "high"], ["high", "low"])],
+    [
+        # A priority means its recordings too, as before they had a queue.
+        (["--queues", "high"], ["high", "recordings-high"]),
+        (
+            ["--queues", "low", "high"],
+            ["high", "recordings-high", "low", "recordings-low"],
+        ),
+        (
+            ["--queues", "high", "default", "low"],
+            [
+                "high",
+                "recordings-high",
+                "default",
+                "recordings-default",
+                "low",
+                "recordings-low",
+            ],
+        ),
+        (["--no-recordings"], ["high", "default", "low"]),
+        (["--queues", "low", "high", "--no-recordings"], ["high", "low"]),
+    ],
 )
 def test_the_queues_can_be_chosen(
     entrypoint: SimpleNamespace, given: list[str], served: list[str]
 ) -> None:
-    worker.main(["--queues", *given])
+    worker.main(given)
 
     assert entrypoint.worker.call_args.args[0] == served
 
 
-def test_an_unknown_queue_is_refused(entrypoint: SimpleNamespace) -> None:
+@pytest.mark.parametrize("name", ["urgent", "recordings-default"])
+def test_an_unknown_queue_is_refused(entrypoint: SimpleNamespace, name: str) -> None:
     with pytest.raises(SystemExit):
-        worker.main(["--queues", "urgent"])
+        worker.main(["--queues", name])
 
     entrypoint.worker.assert_not_called()
 
