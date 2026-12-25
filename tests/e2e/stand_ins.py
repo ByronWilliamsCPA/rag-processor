@@ -679,12 +679,15 @@ def audio_app(stand_in: AudioStandIn) -> FastAPI:
 
 
 @contextmanager
-def serve(app: FastAPI, stand_in: StandIn) -> Generator[None, None, None]:
-    """Serve a stand-in on a free loopback port while the block runs.
+def serve(
+    app: FastAPI, stand_in: StandIn, port: int = 0
+) -> Generator[None, None, None]:
+    """Serve a stand-in on a loopback port while the block runs.
 
     Args:
         app (FastAPI): The application.
         stand_in (StandIn): Gets the base URL.
+        port (int): Port to listen on, or 0 for any free one.
 
     Yields:
         None: While the server is up.
@@ -693,7 +696,7 @@ def serve(app: FastAPI, stand_in: StandIn) -> Generator[None, None, None]:
         RuntimeError: If the server does not start.
     """
     listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
+    listener.bind(("127.0.0.1", port))
     # No logging setup: by default uvicorn reconfigures the `uvicorn.*` loggers of
     # this whole pytest process, which breaks the tests that run after this one.
     server = uvicorn.Server(uvicorn.Config(app, log_config=None, lifespan="off"))

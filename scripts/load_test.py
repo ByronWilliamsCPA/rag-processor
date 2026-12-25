@@ -1,0 +1,1753 @@
+#!/usr/bin/env python
+"""Load test of the gateway, workers and Redis against the targets of the tech spec.
+
+Starts a real Redis, the gateway, RQ workers and stand-ins for Prepare-Doc and
+Prepare-Audio on this machine, on ports 18800 to 18899. Simulated users, each
+with its own signed Cloudflare Access token and client address, upload files and
+follow their batches the way the web UI does. Prints what was measured against
+each row of docs/planning/tech-spec.md section 7.
+
+Usage:
+    uv run python scripts/load_test.py
+    uv run python scripts/load_test.py --users 10 --files 40 --processing-seconds 0.5
+    uv run python scripts/load_test.py --report load-test.md
+
+Needs Linux, `redis-server` and the development dependencies (it reuses the
+helpers in tests/e2e). How to read the result: docs/guides/load-testing.md.
+
+Exit code 0: every file was processed and no request failed. 1: something did
+not; see the errors in the report. A missed target alone does not change it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import io
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+import wave
+import zlib
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import httpx
+import redis
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Sequence
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+MIB = 1024 * 1024
+PORT_RANGE = range(18800, 18900)
+
+# docs/planning/tech-spec.md section 7
+TARGET_UPLOAD_P95_SECONDS = 2.0
+TARGET_DELAY_P95_SECONDS = 2.0
+TARGET_USERS = 100
+TARGET_FILES_PER_HOUR = 1000
+TARGET_GATEWAY_CPU = 0.70
+TARGET_GATEWAY_BYTES = 512 * MIB
+
+# How the status page asks, frontend/src/hooks/useBatchStatus.ts.
+# #ASSUME: UI state: the simulated users are only as real as these values.
+# #VERIFY: tests/unit/test_load_test.py compares them with the hook.
+UI_POLL_SECONDS = 5.0
+UI_LIVE_POLL_SECONDS = 30.0
+UI_EVENT_DELAY_SECONDS = 0.3
+UI_EVENT_MIN_GAP_SECONDS = 3.0
+UI_PING_SECONDS = 25.0
+
+# Gateway processor use is judged over the busiest stretch of this length, so that
+# neither one spike nor a long quiet drain decides it.
+BUSY_WINDOW_SECONDS = 10.0
+SAMPLE_SECONDS = 0.5
+# How long a socket stays open after its batch finished, for events still on the way.
+LAST_EVENT_SECONDS = 5.0
+UPLOAD_ATTEMPTS = 3
+TOKEN_SECONDS = 24 * 60 * 60
+
+FINISHED_BATCH = frozenset({"completed", "partial", "failed"})
+FINISHED_JOB = frozenset({"completed", "failed"})
+STATUS_EVENTS = frozenset({"job_processing", "job_completed", "job_failed"})
+QUEUE_KEYS = ("rq:queue:high", "rq:queue:default", "rq:queue:low")
+DOC_KEY = "load-doc-key"
+AUDIO_KEY = "load-audio-key"
+
+
+# --- Files --------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Kind:
+    """One sort of file the users upload.
+
+    Attributes:
+        name (str): Short name, used in file names.
+        extension (str): File name ending.
+        mime_type (str): Declared type.
+        size (int): Size in bytes.
+        share (float): Share of the files of its size group (large or not).
+        large (bool): Whether it is one of the 10 MB files, which are uploaded
+            one per request so that their latency can be measured.
+    """
+
+    name: str
+    extension: str
+    mime_type: str
+    size: int
+    share: float
+    large: bool = False
+
+
+# No office or text files: no service accepts them yet, so their jobs always fail.
+SMALL_KINDS = (
+    Kind("pdf-100k", ".pdf", "application/pdf", 100 * 1024, 0.45),
+    Kind("pdf-1m", ".pdf", "application/pdf", MIB, 0.22),
+    Kind("png-500k", ".png", "image/png", 500 * 1024, 0.17),
+    Kind("wav-1m", ".wav", "audio/wav", MIB, 0.16),
+)
+LARGE_KINDS = (
+    Kind("scan-10m", ".pdf", "application/pdf", 10 * MIB, 0.7, large=True),
+    Kind("wav-10m", ".wav", "audio/wav", 10 * MIB, 0.3, large=True),
+)
+KINDS = {kind.name: kind for kind in (*SMALL_KINDS, *LARGE_KINDS)}
+
+
+def _pdf(objects: list[bytes]) -> bytes:
+    """Write numbered objects as a PDF with a cross-reference table.
+
+    Object 1 must be the catalog.
+
+    Args:
+        objects (list[bytes]): Object bodies, numbered from 1.
+
+    Returns:
+        bytes: The document.
+    """
+    document = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(document))
+        document += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(document)
+    size = len(objects) + 1
+    document += f"xref\n0 {size}\n0000000000 65535 f \n".encode()
+    document += b"".join(f"{offset:010d} 00000 n \n".encode() for offset in offsets)
+    document += (
+        f"trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+    ).encode()
+    return bytes(document)
+
+
+def _stream(entries: str, data: bytes) -> bytes:
+    head = f"<< {entries} /Length {len(data)} >>\nstream\n".encode()
+    return head + data + b"\nendstream"
+
+
+def _picture(size: int, rng: random.Random) -> bytes:
+    """Return a grey image object of roughly `size` bytes of random pixels."""
+    width = 1024
+    height = max(size // width, 1)
+    entries = (
+        f"/Type /XObject /Subtype /Image /Width {width} /Height {height} "
+        "/ColorSpace /DeviceGray /BitsPerComponent 8"
+    )
+    return _stream(entries, rng.randbytes(width * height))
+
+
+def _pages_pdf(pages: list[tuple[bytes, bytes | None]]) -> bytes:
+    """Build a PDF from the content stream and picture, if any, of each page."""
+    # 1 catalog, 2 page tree, 3 font, then the objects of each page.
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    kids: list[str] = []
+    for content, picture in pages:
+        page_id = len(objects) + 1
+        kids.append(f"{page_id} 0 R")
+        resources = "/Font << /F1 3 0 R >>"
+        if picture is not None:
+            resources += f" /XObject << /Im1 {page_id + 2} 0 R >>"
+        objects.append(
+            (
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                f"/Resources << {resources} >> /Contents {page_id + 1} 0 R >>"
+            ).encode()
+        )
+        objects.append(_stream("", content))
+        if picture is not None:
+            objects.append(picture)
+    objects[1] = (
+        f"<< /Type /Pages /Kids [{' '.join(kids)}] /Count {len(kids)} >>".encode()
+    )
+    return _pdf(objects)
+
+
+def text_pdf(size: int, rng: random.Random) -> bytes:
+    """Return a born-digital PDF: pages of text and one small figure."""
+    text = "".join(
+        f"BT /F1 10 Tf 50 {750 - 14 * line} Td "
+        f"(Line {line}: the quick brown fox jumps over the lazy dog) Tj ET\n"
+        for line in range(30)
+    ).encode()
+    # The figure is 2% of the page, too small to make the page look scanned.
+    figure = text + b"q 100 0 0 100 450 60 cm /Im1 Do Q\n"
+    pages = 8
+    padding = max(size - pages * len(text) - 4096, 1024)
+    return _pages_pdf([(figure, _picture(padding, rng)), *[(text, None)] * (pages - 1)])
+
+
+def scanned_pdf(size: int, rng: random.Random) -> bytes:
+    """Return a scan: pages that are one picture each, with no text."""
+    pages = 5
+    full_page = b"q 612 0 0 792 0 0 cm /Im1 Do Q\n"
+    each = max((size - 4096) // pages, 1024)
+    return _pages_pdf([(full_page, _picture(each, rng)) for _ in range(pages)])
+
+
+def png_image(size: int, rng: random.Random) -> bytes:
+    """Return a grey PNG of roughly `size` bytes of random pixels."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + kind
+            + data
+            + struct.pack(">I", zlib.crc32(kind + data))
+        )
+
+    width = 1024
+    height = max(size // (width + 1), 1)
+    rows = b"".join(b"\0" + rng.randbytes(width) for _ in range(height))
+    header = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(rows, level=0))
+        + chunk(b"IEND", b"")
+    )
+
+
+def wav_audio(size: int, rng: random.Random) -> bytes:
+    """Return a PCM WAV file of `size` bytes: 8 kHz, 16 bit, mono."""
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(8000)
+        writer.writeframes(rng.randbytes((size - 44) // 2 * 2))
+    return buffer.getvalue()
+
+
+def make_content(kind: Kind, seed: int = 1) -> bytes:
+    """Build the content of one kind of file.
+
+    Args:
+        kind (Kind): What to build.
+        seed (int): Makes the random parts repeatable.
+
+    Returns:
+        bytes: The file. All uploads of a kind share it.
+    """
+    rng = random.Random(f"{seed}-{kind.name}")
+    if kind.name.startswith("pdf"):
+        return text_pdf(kind.size, rng)
+    if kind.name.startswith("scan"):
+        return scanned_pdf(kind.size, rng)
+    if kind.name.startswith("png"):
+        return png_image(kind.size, rng)
+    return wav_audio(kind.size, rng)
+
+
+# --- Plan ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PlannedFile:
+    """One file a user will upload.
+
+    Attributes:
+        name (str): File name, unique in the run.
+        kind (Kind): What it is.
+    """
+
+    name: str
+    kind: Kind
+
+
+def allocate(total: int, shares: Sequence[float]) -> list[int]:
+    """Split a number by shares so that the parts add up to it exactly.
+
+    Args:
+        total (int): What to split.
+        shares (Sequence[float]): Relative weight of each part.
+
+    Returns:
+        list[int]: The parts, by largest remainder.
+    """
+    exact = [total * share / sum(shares) for share in shares]
+    parts = [int(value) for value in exact]
+    by_remainder = sorted(
+        range(len(shares)), key=lambda i: exact[i] - parts[i], reverse=True
+    )
+    for i in by_remainder[: total - sum(parts)]:
+        parts[i] += 1
+    return parts
+
+
+def plan_uploads(
+    users: int,
+    files: int,
+    *,
+    large_share: float,
+    per_upload: int,
+    seed: int,
+) -> list[list[list[PlannedFile]]]:
+    """Decide who uploads what, and in which requests.
+
+    Every kind gets its share of the files exactly, the files are shuffled and
+    dealt to the users. A 10 MB file is a request of its own; the others go in
+    groups of up to `per_upload`.
+
+    Args:
+        users (int): Number of users.
+        files (int): Number of files in total.
+        large_share (float): Share of the files that are 10 MB.
+        per_upload (int): Most small files in one request.
+        seed (int): Makes the plan repeatable.
+
+    Returns:
+        list[list[list[PlannedFile]]]: For each user, the requests in order, and
+        in each the files.
+    """
+    rng = random.Random(seed)
+    large = round(files * large_share)
+    counts = [
+        *allocate(files - large, [kind.share for kind in SMALL_KINDS]),
+        *allocate(large, [kind.share for kind in LARGE_KINDS]),
+    ]
+    kinds = [
+        kind
+        for kind, count in zip((*SMALL_KINDS, *LARGE_KINDS), counts, strict=True)
+        for _ in range(count)
+    ]
+    rng.shuffle(kinds)
+    plan: list[list[list[PlannedFile]]] = []
+    for user in range(users):
+        mine = [
+            PlannedFile(f"u{user:03d}-{i:03d}-{kind.name}{kind.extension}", kind)
+            for i, kind in enumerate(kinds[user::users])
+        ]
+        small = [file for file in mine if not file.kind.large]
+        requests = [[file] for file in mine if file.kind.large]
+        requests += [
+            small[i : i + per_upload] for i in range(0, len(small), per_upload)
+        ]
+        rng.shuffle(requests)
+        plan.append(requests)
+    return plan
+
+
+def client_address(user: int, users_per_address: int) -> str:
+    """Return the address a user's requests appear to come from.
+
+    Args:
+        user (int): User number.
+        users_per_address (int): How many users share one address, as behind one
+            office router.
+
+    Returns:
+        str: An address in 198.18.0.0/15, which is reserved for benchmarking.
+    """
+    number = user // users_per_address
+    return f"198.18.{number // 250}.{number % 250 + 1}"
+
+
+# --- Arithmetic ---------------------------------------------------------------
+
+
+def percentile(values: Sequence[float], percent: float) -> float | None:
+    """Return a percentile, interpolating between the two nearest values.
+
+    Args:
+        values (Sequence[float]): Samples in any order.
+        percent (float): From 0 to 100.
+
+    Returns:
+        float | None: The percentile, or None without samples.
+    """
+    if not values:
+        return None
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * percent / 100
+    low = int(position)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+
+
+def busiest_rate(points: Sequence[tuple[float, float]], window: float) -> float:
+    """Return the fastest growth of a running total over any window.
+
+    Args:
+        points (Sequence[tuple[float, float]]): Time and running total, in order.
+        window (float): Shortest stretch to average over, in seconds. A series
+            shorter than this is averaged as a whole.
+
+    Returns:
+        float: Growth per second. 0 with fewer than two points.
+    """
+    if len(points) < 2:
+        return 0.0
+    best: float | None = None
+    end = 0
+    for start_time, start_total in points:
+        while end < len(points) and points[end][0] - start_time < window:
+            end += 1
+        if end == len(points):
+            break
+        rate = (points[end][1] - start_total) / (points[end][0] - start_time)
+        best = rate if best is None else max(best, rate)
+    if best is None:
+        elapsed = points[-1][0] - points[0][0]
+        best = (points[-1][1] - points[0][1]) / elapsed if elapsed else 0.0
+    return best
+
+
+def refetch_delay(now: float, requested_at: float) -> float:
+    """Return how long the status page waits after an event before it asks.
+
+    Args:
+        now (float): When the event arrived.
+        requested_at (float): When the page last asked, on the same clock.
+
+    Returns:
+        float: Seconds.
+    """
+    return max(UI_EVENT_DELAY_SECONDS, requested_at + UI_EVENT_MIN_GAP_SECONDS - now)
+
+
+def describe_status(response: httpx.Response) -> str:
+    """Name a refused request by its status, and for 429 by the limit hit.
+
+    Args:
+        response (httpx.Response): The answer.
+
+    Returns:
+        str: For the error table.
+    """
+    name = f"HTTP {response.status_code}"
+    if response.status_code != 429:
+        return name
+    try:
+        return f"{name} ({response.json()['message']})"
+    except (ValueError, KeyError, TypeError):
+        return name
+
+
+def _timestamp(value: str) -> float:
+    return datetime.fromisoformat(value).timestamp()
+
+
+# --- What was measured --------------------------------------------------------
+
+
+@dataclass
+class Measured:
+    """The figures of one run that the targets are judged by.
+
+    Attributes:
+        users (int): Users asked for.
+        upload_large (list[float]): Seconds per upload of one 10 MB file.
+        screen_live (list[float]): Seconds from a job finishing to a user with a
+            live connection seeing it.
+        event_delay (list[float]): Seconds from a status change to its event
+            arriving on the socket.
+        peak_sessions (int): Most users active at the same time.
+        failed_requests (int): Requests and connections that failed.
+        completed_jobs (int): Files processed successfully.
+        lost_files (int): Planned files that did not end as completed.
+        processing_window (float): Seconds from the first upload to the last job.
+        gateway_cpu_busiest (float): Busiest stretch, as a share of one CPU.
+        gateway_cpu_mean (float): Whole run, as a share of one CPU.
+        gateway_peak_bytes (int): Most memory of the gateway and its children.
+    """
+
+    users: int
+    upload_large: list[float] = field(default_factory=list)
+    screen_live: list[float] = field(default_factory=list)
+    event_delay: list[float] = field(default_factory=list)
+    peak_sessions: int = 0
+    failed_requests: int = 0
+    completed_jobs: int = 0
+    lost_files: int = 0
+    processing_window: float = 0.0
+    gateway_cpu_busiest: float = 0.0
+    gateway_cpu_mean: float = 0.0
+    gateway_peak_bytes: int = 0
+
+    @property
+    def files_per_hour(self) -> float:
+        """Return the rate at which files were processed.
+
+        Returns:
+            float: Completed files per hour, 0 if none.
+        """
+        if not self.processing_window:
+            return 0.0
+        return self.completed_jobs * 3600 / self.processing_window
+
+
+def _seconds(value: float | None) -> str:
+    if value is None:
+        return "-"
+    return f"{value * 1000:.0f} ms" if value < 1 else f"{value:.2f} s"
+
+
+def _spread(values: Sequence[float]) -> str:
+    if not values:
+        return "no samples"
+    return (
+        f"p50 {_seconds(percentile(values, 50))}, "
+        f"p95 {_seconds(percentile(values, 95))}, "
+        f"max {_seconds(max(values))} (n={len(values)})"
+    )
+
+
+def _verdict(met: bool) -> str:
+    return "met" if met else "NOT MET"
+
+
+def target_rows(m: Measured) -> list[tuple[str, str, str, str]]:
+    """Judge a run against each row of tech spec section 7.
+
+    Args:
+        m (Measured): The run's figures.
+
+    Returns:
+        list[tuple[str, str, str, str]]: Measure, target, measured and result.
+    """
+    upload = percentile(m.upload_large, 95)
+    screen = percentile(m.screen_live, 95)
+    if m.users >= TARGET_USERS and (m.failed_requests or m.lost_files):
+        users = _verdict(met=False)
+    elif m.peak_sessions >= TARGET_USERS:
+        users = _verdict(met=True)
+    else:
+        users = f"not tested (at most {m.peak_sessions} at once)"
+    delay = f"{_spread(m.screen_live)}"
+    if m.event_delay:
+        delay += f"; the event arrives in p95 {_seconds(percentile(m.event_delay, 95))}"
+    return [
+        (
+            "Upload of a 10 MB file, p95",
+            f"under {TARGET_UPLOAD_P95_SECONDS:.0f} s",
+            _spread(m.upload_large),
+            "not measured"
+            if upload is None
+            else _verdict(upload < TARGET_UPLOAD_P95_SECONDS),
+        ),
+        (
+            "Status change to user's screen, p95 (live connection)",
+            f"under {TARGET_DELAY_P95_SECONDS:.0f} s",
+            delay,
+            "not measured"
+            if screen is None
+            else _verdict(screen < TARGET_DELAY_P95_SECONDS),
+        ),
+        (
+            "Users at the same time",
+            str(TARGET_USERS),
+            (
+                f"{m.peak_sessions} active at once, {m.failed_requests} failed requests, "
+                f"{m.lost_files} files not completed"
+            ),
+            users,
+        ),
+        (
+            "Files per hour, all services together",
+            f"{TARGET_FILES_PER_HOUR:,}",
+            (
+                f"{m.files_per_hour:,.0f} ({m.completed_jobs} files in "
+                f"{m.processing_window:.0f} s)"
+            ),
+            _verdict(m.files_per_hour >= TARGET_FILES_PER_HOUR),
+        ),
+        (
+            "Gateway processor use",
+            f"under {TARGET_GATEWAY_CPU:.0%} of one CPU",
+            (
+                f"busiest {BUSY_WINDOW_SECONDS:.0f} s {m.gateway_cpu_busiest:.0%}, "
+                f"whole run {m.gateway_cpu_mean:.0%}"
+            ),
+            _verdict(m.gateway_cpu_busiest < TARGET_GATEWAY_CPU),
+        ),
+        (
+            "Gateway memory use",
+            f"under {TARGET_GATEWAY_BYTES // MIB} MB",
+            f"peak {m.gateway_peak_bytes / MIB:.0f} MB",
+            _verdict(m.gateway_peak_bytes < TARGET_GATEWAY_BYTES),
+        ),
+    ]
+
+
+def markdown_table(header: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
+    """Write rows as a Markdown table.
+
+    Args:
+        header (Sequence[str]): Column titles.
+        rows (Sequence[Sequence[str]]): Cells.
+
+    Returns:
+        str: The table.
+    """
+    lines = [header, ["---"] * len(header), *rows]
+    return "\n".join(f"| {' | '.join(cells)} |" for cells in lines)
+
+
+# --- Processes ----------------------------------------------------------------
+
+
+def free_ports(count: int) -> list[int]:
+    """Find ports in the range that nothing listens on.
+
+    Args:
+        count (int): How many.
+
+    Returns:
+        list[int]: The ports.
+
+    Raises:
+        RuntimeError: If the range has too few.
+    """
+    ports = list(PORT_RANGE)
+    random.SystemRandom().shuffle(ports)
+    found: list[int] = []
+    for port in ports:
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        found.append(port)
+        if len(found) == count:
+            return found
+    raise RuntimeError(f"fewer than {count} free ports in {PORT_RANGE}")
+
+
+def _wait_until(what: str, check: Callable[[], bool], timeout: float = 30) -> None:
+    deadline = time.monotonic() + timeout
+    while not check():
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"timed out waiting for {what}")
+        time.sleep(0.05)
+
+
+def owns_port(pid: int, port: int) -> bool:
+    """Tell whether a process is the one listening on a port.
+
+    Other programs on the machine may use the same range, so that something
+    answers on a port does not say it is the process started here.
+
+    Args:
+        pid (int): The process.
+        port (int): The TCP port.
+
+    Returns:
+        bool: True if the process holds the listening socket.
+    """
+    listening = "0A"
+    inodes = {
+        f"socket:[{fields[9]}]"
+        for fields in (
+            line.split() for line in Path("/proc/net/tcp").read_text().splitlines()[1:]
+        )
+        if fields[3] == listening and int(fields[1].rsplit(":", 1)[1], 16) == port
+    }
+    for handle in Path(f"/proc/{pid}/fd").glob("*"):
+        with contextlib.suppress(OSError):
+            if str(handle.readlink()) in inodes:
+                return True
+    return False
+
+
+@dataclass
+class System:
+    """The running system under test.
+
+    Attributes:
+        url (str): Base URL of the gateway.
+        access (Any): Signs the users' tokens (tests.e2e.access.LocalAccess).
+        gateway (Any): The gateway (tests.e2e.conftest.Process).
+        workers (list[Any]): The RQ workers.
+        stand_ins (Any): The process that serves both stand-ins.
+        redis_server (subprocess.Popen[bytes]): Redis.
+        redis_port (int): Its port.
+    """
+
+    url: str
+    access: Any
+    gateway: Any
+    workers: list[Any]
+    stand_ins: Any
+    redis_server: subprocess.Popen[bytes]
+    redis_port: int
+
+    def exited(self) -> list[str]:
+        """Name the processes that have ended, which none should.
+
+        Returns:
+            list[str]: Names.
+        """
+        dead = [
+            process.name
+            for process in (self.gateway, self.stand_ins, *self.workers)
+            if process.popen.poll() is not None
+        ]
+        if self.redis_server.poll() is not None:
+            dead.append("redis")
+        return dead
+
+
+@contextlib.contextmanager
+def running_system(args: argparse.Namespace, root: Path) -> Iterator[System]:
+    """Start Redis, the stand-ins, the gateway and the workers; stop them after.
+
+    Args:
+        args (argparse.Namespace): The command line.
+        root (Path): Directory for data and logs.
+
+    Yields:
+        System: Ready to take uploads.
+
+    Raises:
+        RuntimeError: If something does not start.
+    """
+    # Imported here: they read settings, which must not come from a .env file.
+    from rq import Worker
+
+    from tests.e2e.access import AUDIENCE, TEAM_DOMAIN, serve_access
+    from tests.e2e.conftest import Process, clean_environment
+
+    binary = shutil.which("redis-server")
+    if binary is None:
+        raise RuntimeError("redis-server is not installed")
+    redis_port, gateway_port, doc_port, audio_port, access_port = free_ports(5)
+    (root / "redis").mkdir()
+    (root / "access").mkdir()
+    shared = clean_environment() | {
+        "RAG_PROCESSOR_REDIS_HOST": "127.0.0.1",
+        "RAG_PROCESSOR_REDIS_PORT": str(redis_port),
+        "RAG_PROCESSOR_REDIS_PASSWORD": "",
+        "RAG_PROCESSOR_REDIS_DB": "0",
+        "RAG_PROCESSOR_UPLOAD_DIR": str(root / "uploads"),
+        "RAG_PROCESSOR_RESULT_DIR": str(root / "results"),
+        "RAG_PROCESSOR_ENQUEUE_ENABLED": "true",
+        # As in docker-compose.prod.yml
+        "RAG_PROCESSOR_JSON_LOGS": "true",
+        "RAG_PROCESSOR_LOG_LEVEL": args.log_level,
+    }
+    processes: list[Any] = []
+    with (root / "redis.log").open("wb") as output:
+        # Persistence and memory limit as in docker-compose.yml.
+        redis_server = subprocess.Popen(
+            [
+                binary,
+                *("--port", str(redis_port), "--bind", "127.0.0.1"),
+                *("--dir", str(root / "redis")),
+                *("--appendonly", "yes", "--appendfsync", "everysec"),
+                *("--maxmemory", "256mb", "--maxmemory-policy", "noeviction"),
+            ],
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    try:
+        client = redis.Redis(port=redis_port, socket_timeout=5)
+
+        def own_redis() -> bool:
+            # #CRITICAL: Data Integrity: the workers take jobs from whatever
+            # answers on this port, and another program may own it.
+            # #VERIFY: the server that answers must be the process started here.
+            try:
+                return client.info("server")["process_id"] == redis_server.pid
+            except redis.RedisError:
+                return False
+
+        _wait_until("our redis-server", own_redis, 10)
+
+        with serve_access(root / "access", port=access_port) as access:
+            stand_ins = Process(
+                "stand-ins",
+                [
+                    str(Path(__file__).resolve()),
+                    *("--serve-stand-ins", str(doc_port), str(audio_port)),
+                    *("--processing-seconds", str(args.processing_seconds)),
+                ],
+                shared,
+                root / "stand-ins.log",
+            )
+            processes.append(stand_ins)
+            _wait_until(
+                "the stand-ins",
+                lambda: all(
+                    owns_port(stand_ins.popen.pid, port)
+                    for port in (doc_port, audio_port)
+                ),
+            )
+
+            gateway_env = shared | {
+                "RAG_PROCESSOR_ENVIRONMENT": "production",
+                "RAG_PROCESSOR_DOCS_ENABLED": "false",
+                "RAG_PROCESSOR_CLOUDFLARE_ENABLED": "true",
+                "RAG_PROCESSOR_CLOUDFLARE_TEAM_DOMAIN": TEAM_DOMAIN,
+                "RAG_PROCESSOR_CLOUDFLARE_AUDIENCE_TAG": AUDIENCE,
+                # Rate limiting stays on with its real limits. As in production,
+                # the gateway believes the proxy in front of it about who the
+                # client is; here the load generator on loopback is that proxy.
+                "RAG_PROCESSOR_RATE_LIMIT_TRUSTED_PROXIES": '["127.0.0.1/32"]',
+                "RAG_PROCESSOR_RATE_LIMIT_CLIENT_IP_HEADER": "X-Forwarded-For",
+                "FORWARDED_ALLOW_IPS": "127.0.0.1",
+                "HTTPS_PROXY": access.proxy_url,
+                "SSL_CERT_FILE": str(access.ca_file),
+            }
+            gateway = Process(
+                "gateway",
+                [
+                    *("-m", "uvicorn", "rag_processor.main:app"),
+                    *("--host", "127.0.0.1", "--port", str(gateway_port)),
+                ],
+                gateway_env,
+                root / "gateway.log",
+            )
+            processes.append(gateway)
+            if args.gateway_cpus:
+                # Before it has started threads or children, which inherit it.
+                allowed = sorted(os.sched_getaffinity(0))[: args.gateway_cpus]
+                os.sched_setaffinity(gateway.popen.pid, allowed)
+            url = f"http://127.0.0.1:{gateway_port}"
+
+            def ready() -> bool:
+                if gateway.popen.poll() is not None:
+                    raise RuntimeError(f"gateway exited:\n{gateway.tail()}")
+                if not owns_port(gateway.popen.pid, gateway_port):
+                    return False
+                try:
+                    response = httpx.get(
+                        f"{url}/health/ready", timeout=2, trust_env=False
+                    )
+                except httpx.TransportError:
+                    return False
+                checks = response.json().get("checks", [])
+                healthy = {c["name"] for c in checks if c["healthy"]}
+                return {"redis", "event_bridge"} <= healthy
+
+            _wait_until("the gateway", ready)
+
+            worker_env = shared | {
+                "PREPARE_DOC_URL": f"http://127.0.0.1:{doc_port}",
+                "PREPARE_DOC_API_KEY": DOC_KEY,
+                "PREPARE_AUDIO_URL": f"http://127.0.0.1:{audio_port}",
+                "PREPARE_AUDIO_API_KEY": AUDIO_KEY,
+            }
+            workers = [
+                Process(
+                    f"worker-{number}",
+                    ["-m", "rag_processor.queue.worker"],
+                    worker_env,
+                    root / f"worker-{number}.log",
+                )
+                for number in range(1, args.workers + 1)
+            ]
+            processes.extend(workers)
+
+            def registered() -> bool:
+                for worker in workers:
+                    if worker.popen.poll() is not None:
+                        raise RuntimeError(f"worker exited:\n{worker.tail()}")
+                pids = {w.pid for w in Worker.all(connection=client)}
+                return {worker.popen.pid for worker in workers} <= pids
+
+            _wait_until("the workers", registered)
+            yield System(
+                url, access, gateway, workers, stand_ins, redis_server, redis_port
+            )
+    finally:
+        # Only what was started here: workers first, then gateway and stand-ins.
+        for process in reversed(processes):
+            process.stop()
+        redis_server.terminate()
+        try:
+            redis_server.wait(10)
+        except subprocess.TimeoutExpired:
+            redis_server.kill()
+
+
+def serve_stand_ins(doc_port: int, audio_port: int, seconds: float) -> None:
+    """Run both stand-ins until the process is stopped.
+
+    Args:
+        doc_port (int): Port for Prepare-Doc.
+        audio_port (int): Port for Prepare-Audio.
+        seconds (float): How long each file takes to process.
+    """
+    from tests.e2e import stand_ins
+
+    class TimedDoc(stand_ins.StandIn):
+        # Prepare-Doc answers the upload when the document is done.
+        async def wait_if_held(self, filename: str) -> None:  # noqa: ARG002
+            await asyncio.sleep(seconds)
+
+    class TimedAudio(stand_ins.AudioStandIn):
+        # Prepare-Audio takes the recording at once and is polled until done.
+        def __init__(self, api_key: str) -> None:
+            super().__init__(api_key)
+            self.submitted: dict[str, float] = {}
+
+        async def wait_if_held(self, filename: str) -> None:
+            self.submitted[filename] = time.monotonic()
+
+        def poll(self, job_id: str) -> str:
+            if time.monotonic() - self.submitted[self.jobs[job_id]] >= seconds:
+                return super().poll(job_id)
+            self.statuses[job_id] = "transcribing"
+            return "transcribing"
+
+    doc = TimedDoc(DOC_KEY)
+    audio = TimedAudio(AUDIO_KEY)
+    with (
+        stand_ins.serve(stand_ins.doc_app(doc), doc, port=doc_port),
+        stand_ins.serve(stand_ins.audio_app(audio), audio, port=audio_port),
+    ):
+        signal.pause()
+
+
+# --- Resource use -------------------------------------------------------------
+
+
+def _process_table() -> dict[int, tuple[int, float, float]]:
+    """Read parent, own CPU seconds and reaped children's CPU seconds of all."""
+    ticks = os.sysconf("SC_CLK_TCK")
+    table: dict[int, tuple[int, float, float]] = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+        except OSError:
+            continue
+        # The command name is in brackets and may hold spaces.
+        fields = stat.rsplit(")", 1)[1].split()
+        own = (int(fields[11]) + int(fields[12])) / ticks
+        children = (int(fields[13]) + int(fields[14])) / ticks
+        table[int(entry.name)] = (int(fields[1]), own, children)
+    return table
+
+
+def _tree(root: int, table: dict[int, tuple[int, float, float]]) -> list[int]:
+    members = [root] if root in table else []
+    for pid in members:
+        members.extend(child for child, row in table.items() if row[0] == pid)
+    return members
+
+
+def _memory_field(path: str, name: str) -> int:
+    try:
+        text = Path(path).read_text()
+    except OSError:
+        return 0
+    found = re.search(rf"^{name}:\s+(\d+) kB", text, re.MULTILINE)
+    return int(found.group(1)) * 1024 if found else 0
+
+
+def _machine_cpu() -> tuple[float, float]:
+    """Return busy and total CPU time of the machine, in ticks."""
+    values = [
+        int(v) for v in Path("/proc/stat").read_text().split("\n")[0].split()[1:9]
+    ]
+    idle = values[3] + values[4]
+    return float(sum(values) - idle), float(sum(values))
+
+
+def busy_share(seconds: float = 2.0) -> float:
+    """Measure how much of the machine is in use.
+
+    Args:
+        seconds (float): How long to watch.
+
+    Returns:
+        float: Share of all CPUs that was busy.
+    """
+    busy, total = _machine_cpu()
+    time.sleep(seconds)
+    busy_after, total_after = _machine_cpu()
+    return (busy_after - busy) / max(total_after - total, 1)
+
+
+class Sampler(threading.Thread):
+    """Watches memory and CPU of the processes, Redis and the queue.
+
+    A process group is a process and everything it started. Memory is the
+    proportional set size, which counts pages shared inside a group once, as a
+    container's memory limit does.
+
+    Args:
+        system (System): What to watch.
+    """
+
+    def __init__(self, system: System) -> None:
+        super().__init__(daemon=True)
+        self.roots = {"gateway": system.gateway.popen.pid}
+        self.roots |= {w.name: w.popen.pid for w in system.workers}
+        self.roots["stand-ins"] = system.stand_ins.popen.pid
+        self.redis = redis.Redis(port=system.redis_port, socket_timeout=5)
+        self.peak_bytes: Counter[str] = Counter()
+        self.cpu: dict[str, list[tuple[float, float]]] = {}
+        self.redis_peak = 0
+        self.queue_peak = 0
+        self.gateway_main_peak = 0
+        self._done = threading.Event()
+        self._machine = _machine_cpu()
+        self._machine_total = 0.0
+        self.sample()
+
+    def sample(self) -> None:
+        """Take one reading."""
+        now = time.monotonic()
+        table = _process_table()
+        for name, root in self.roots.items():
+            members = _tree(root, table)
+            if not members:
+                continue
+            memory = sum(
+                _memory_field(f"/proc/{pid}/smaps_rollup", "Pss") for pid in members
+            )
+            self.peak_bytes[name] = max(self.peak_bytes[name], memory)
+            # Reaped children are in their parent's total, so short-lived work
+            # such as a PDF probe or an RQ job is counted too.
+            used = sum(table[pid][1] + table[pid][2] for pid in members)
+            self.cpu.setdefault(name, []).append((now, used))
+        self.cpu.setdefault("load generator", []).append((now, time.process_time()))
+        busy, total = _machine_cpu()
+        self._machine_total += busy - self._machine[0]
+        self._machine = (busy, total)
+        self.cpu.setdefault("machine", []).append(
+            (now, self._machine_total / os.sysconf("SC_CLK_TCK"))
+        )
+        self.gateway_main_peak = max(
+            self.gateway_main_peak,
+            _memory_field(f"/proc/{self.roots['gateway']}/status", "VmHWM"),
+        )
+        with contextlib.suppress(redis.RedisError):
+            self.redis_peak = max(
+                self.redis_peak, self.redis.info("memory")["used_memory_peak"]
+            )
+            waiting = sum(self.redis.llen(key) for key in QUEUE_KEYS)
+            self.queue_peak = max(self.queue_peak, waiting)
+
+    def run(self) -> None:
+        """Sample until `stop` is called."""
+        while not self._done.wait(SAMPLE_SECONDS):
+            self.sample()
+
+    def stop(self) -> None:
+        """Take a last reading and end."""
+        self._done.set()
+        self.join()
+        self.sample()
+
+    def busiest(self, name: str) -> float:
+        """Return the CPU use of a group over its busiest stretch.
+
+        Args:
+            name (str): Group.
+
+        Returns:
+            float: CPUs in use.
+        """
+        return busiest_rate(self.cpu.get(name, []), BUSY_WINDOW_SECONDS)
+
+    def mean(self, name: str) -> float:
+        """Return the CPU use of a group over the whole run.
+
+        Args:
+            name (str): Group.
+
+        Returns:
+            float: CPUs in use.
+        """
+        points = self.cpu.get(name, [])
+        if len(points) < 2:
+            return 0.0
+        (start, first), (end, last) = points[0], points[-1]
+        return (last - first) / (end - start)
+
+
+# --- Simulated users ----------------------------------------------------------
+
+
+class Load:
+    """The users and everything they observed.
+
+    Args:
+        args (argparse.Namespace): The command line.
+        system (System): What they use.
+    """
+
+    def __init__(self, args: argparse.Namespace, system: System) -> None:
+        self.args = args
+        self.system = system
+        self.plan = plan_uploads(
+            args.users,
+            args.files,
+            large_share=args.large_share,
+            per_upload=args.files_per_upload,
+            seed=args.seed,
+        )
+        self.content = {
+            name: make_content(kind, args.seed) for name, kind in KINDS.items()
+        }
+        self.errors: Counter[str] = Counter()
+        self.job_failures: Counter[str] = Counter()
+        self.jobs: dict[str, tuple[str, float | None]] = {}
+        self.accepted = 0
+        self.upload_all: list[float] = []
+        self.upload_large: list[float] = []
+        self.screen_live: list[float] = []
+        self.screen_polled: list[float] = []
+        self.event_delay: list[float] = []
+        self.events_expected = 0
+        self.events_missed = 0
+        self.status_requests = 0
+        self.job_seconds: list[float] = []
+        self.sessions = 0
+        self.peak_sessions = 0
+        self.uploading = 0
+        self.peak_uploading = 0
+        self.first_upload = 0.0
+        self.last_upload = 0.0
+
+    async def run(self) -> None:
+        """Let every user do their uploads and follow them to the end."""
+        rng = random.Random(self.args.seed)
+        await asyncio.gather(
+            *(
+                self._user(number, requests, rng.uniform(0, self.args.ramp_up))
+                for number, requests in enumerate(self.plan)
+            )
+        )
+
+    async def _user(
+        self, number: int, requests: list[list[PlannedFile]], start: float
+    ) -> None:
+        await asyncio.sleep(start)
+        rng = random.Random(f"{self.args.seed}-{number}")
+        token = self.system.access.token(
+            f"load-user-{number:03d}@example.com", lifetime_seconds=TOKEN_SECONDS
+        )
+        headers = {
+            "Cf-Access-Jwt-Assertion": token,
+            "X-Forwarded-For": client_address(number, self.args.users_per_address),
+        }
+        async with httpx.AsyncClient(
+            base_url=self.system.url,
+            headers=headers,
+            # The UI allows an upload five minutes.
+            timeout=httpx.Timeout(30, read=300, write=300),
+            trust_env=False,
+        ) as client:
+            self.sessions += 1
+            self.peak_sessions = max(self.peak_sessions, self.sessions)
+            try:
+                # What the upload page asks for when it opens.
+                await self._get(client, "/api/v1/user/me", "page")
+                await self._get(client, "/api/v1/ingest/limits", "page")
+                followers: list[asyncio.Task[None]] = []
+                for index, files in enumerate(requests):
+                    if index:
+                        pause = rng.uniform(0.5, 1.5) * self.args.think_seconds
+                        await asyncio.sleep(pause)
+                    batch_id = await self._upload(client, files)
+                    if batch_id is None:
+                        continue
+                    view = BatchView(batch_id, live=number < self.args.ws_listeners)
+                    follow = (
+                        self._follow_live(client, view, headers)
+                        if view.live
+                        else self._follow_polling(client, view)
+                    )
+                    followers.append(asyncio.create_task(follow))
+                await asyncio.gather(*followers)
+            finally:
+                self.sessions -= 1
+
+    async def _get(
+        self, client: httpx.AsyncClient, path: str, what: str
+    ) -> httpx.Response | None:
+        try:
+            response = await client.get(path)
+        except httpx.HTTPError as exc:
+            self.errors[f"{what}: {type(exc).__name__}"] += 1
+            return None
+        if response.status_code != 200:
+            self.errors[f"{what}: {describe_status(response)}"] += 1
+            return None
+        return response
+
+    async def _upload(
+        self, client: httpx.AsyncClient, files: list[PlannedFile]
+    ) -> str | None:
+        parts = [
+            ("files", (f.name, self.content[f.kind.name], f.kind.mime_type))
+            for f in files
+        ]
+        # One key for all attempts, as the UI does.
+        key = str(uuid.uuid4())
+        for _ in range(UPLOAD_ATTEMPTS):
+            self.first_upload = self.first_upload or time.time()
+            self.uploading += 1
+            self.peak_uploading = max(self.peak_uploading, self.uploading)
+            started = time.perf_counter()
+            try:
+                response = await client.post(
+                    "/api/v1/ingest",
+                    files=parts,
+                    data={"priority": "normal"},
+                    headers={"Idempotency-Key": key},
+                )
+            except httpx.HTTPError as exc:
+                self.errors[f"upload: {type(exc).__name__}"] += 1
+                return None
+            finally:
+                self.uploading -= 1
+            seconds = time.perf_counter() - started
+            if response.status_code == 201:
+                body = response.json()
+                self.last_upload = time.time()
+                self.accepted += len(body["jobs"])
+                for rejected in body["rejected"]:
+                    self.errors[f"upload: file rejected: {rejected['reason']}"] += 1
+                self.upload_all.append(seconds)
+                if len(files) == 1 and files[0].kind.large:
+                    self.upload_large.append(seconds)
+                return str(body["batch_id"])
+            self.errors[f"upload: {describe_status(response)}"] += 1
+            if response.status_code != 429:
+                return None
+            await asyncio.sleep(float(response.headers.get("Retry-After", "60")))
+        return None
+
+    async def _status(self, view: BatchView, client: httpx.AsyncClient) -> None:
+        view.requested_at = time.monotonic()
+        self.status_requests += 1
+        response = await self._get(client, f"/api/v1/batch/{view.batch_id}", "status")
+        if response is None:
+            return
+        body = response.json()
+        delays = view.update(body, time.time())
+        (self.screen_live if view.live else self.screen_polled).extend(delays)
+        for job in body["jobs"]:
+            done = job["completed_at"]
+            finished = _timestamp(done) if done else None
+            known = self.jobs.get(job["job_id"], ("", None))[0]
+            if job["status"] in FINISHED_JOB and known not in FINISHED_JOB:
+                if job["status"] == "failed":
+                    self.job_failures[str(job["error_code"])] += 1
+                if finished and job["started_at"]:
+                    self.job_seconds.append(finished - _timestamp(job["started_at"]))
+            self.jobs[job["job_id"]] = (job["status"], finished)
+
+    async def _follow_polling(self, client: httpx.AsyncClient, view: BatchView) -> None:
+        """Ask for the status until the batch has finished."""
+        while not view.finished:
+            await self._status(view, client)
+            if not view.finished:
+                await asyncio.sleep(UI_POLL_SECONDS)
+
+    async def _follow_live(
+        self,
+        client: httpx.AsyncClient,
+        view: BatchView,
+        headers: dict[str, str],
+    ) -> None:
+        """Follow a batch as the status page does, with a WebSocket."""
+        from websockets.asyncio.client import connect
+        from websockets.exceptions import InvalidStatus, WebSocketException
+
+        # The page connects only once it has had an answer.
+        await self._status(view, client)
+        while not view.answered:
+            await asyncio.sleep(UI_POLL_SECONDS)
+            await self._status(view, client)
+        if view.finished:
+            return
+        url = f"{self.system.url.replace('http', 'ws', 1)}/ws/batch/{view.batch_id}"
+        wake = asyncio.Event()
+        last_event = asyncio.Event()
+        received: set[str] = set()
+        connected_at: float | None = None
+        pending: asyncio.Task[None] | None = None
+
+        async def ask_later() -> None:
+            nonlocal pending
+            delay = refetch_delay(time.monotonic(), view.requested_at)
+            while delay > 0:
+                await asyncio.sleep(delay)
+                # A poll in the meantime moves the earliest next request.
+                delay = view.requested_at + UI_EVENT_MIN_GAP_SECONDS - time.monotonic()
+            pending = None
+            wake.set()
+
+        async def read(socket_: Any) -> None:
+            nonlocal connected_at, pending
+            try:
+                async for raw in socket_:
+                    arrived = time.time()
+                    message = json.loads(raw)
+                    if message.get("type") == "connected":
+                        connected_at = arrived
+                        wake.set()
+                    if message.get("type") == "ping":
+                        await socket_.send(json.dumps({"type": "pong"}))
+                    event = message.get("event_type")
+                    if event is None:
+                        continue
+                    if event in STATUS_EVENTS:
+                        self.event_delay.append(
+                            arrived - _timestamp(message["timestamp"])
+                        )
+                    if event in {"job_completed", "job_failed"}:
+                        received.add(message["job_id"])
+                    if event in {"batch_completed", "batch_failed"}:
+                        last_event.set()
+                    if pending is None:
+                        pending = asyncio.create_task(ask_later())
+            finally:
+                wake.set()
+
+        async def ping(socket_: Any) -> None:
+            while True:
+                await asyncio.sleep(UI_PING_SECONDS)
+                await socket_.send(json.dumps({"type": "ping"}))
+
+        try:
+            async with connect(
+                url, additional_headers=headers, proxy=None, open_timeout=30
+            ) as socket_:
+                reader = asyncio.create_task(read(socket_))
+                pinger = asyncio.create_task(ping(socket_))
+                try:
+                    while not view.finished and not reader.done():
+                        interval = (
+                            UI_LIVE_POLL_SECONDS if connected_at else UI_POLL_SECONDS
+                        )
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(wake.wait(), interval)
+                        wake.clear()
+                        await self._status(view, client)
+                    if not reader.done():
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(
+                                last_event.wait(), LAST_EVENT_SECONDS
+                            )
+                    if reader.done():
+                        self.errors[f"websocket: closed {socket_.close_code}"] += 1
+                    elif connected_at is not None:
+                        expected = view.finished_after(connected_at)
+                        self.events_expected += len(expected)
+                        missed = len(expected - received)
+                        self.events_missed += missed
+                        if missed:
+                            self.errors["websocket: event missed"] += missed
+                finally:
+                    tasks = [t for t in (reader, pinger, pending) if t is not None]
+                    for task in tasks:
+                        task.cancel()
+                    for result in await asyncio.gather(*tasks, return_exceptions=True):
+                        if isinstance(result, Exception):
+                            self.errors[f"websocket: {type(result).__name__}"] += 1
+        except InvalidStatus as exc:
+            # A refused handshake, for example by the rate limiter.
+            self.errors[f"websocket: HTTP {exc.response.status_code}"] += 1
+        except (OSError, TimeoutError, WebSocketException) as exc:
+            self.errors[f"websocket: {type(exc).__name__}"] += 1
+        # The page keeps polling when the connection cannot be had or is lost.
+        await self._follow_polling(client, view)
+
+
+class BatchView:
+    """What one user's status panel has seen of one batch.
+
+    Args:
+        batch_id (str): The batch.
+        live (bool): Whether this panel uses a WebSocket.
+    """
+
+    def __init__(self, batch_id: str, *, live: bool) -> None:
+        self.batch_id = batch_id
+        self.live = live
+        self.requested_at = 0.0
+        self.finished = False
+        self._done_at: dict[str, float] = {}
+        self._first = True
+
+    @property
+    def answered(self) -> bool:
+        """Tell whether a status answer has arrived yet.
+
+        Returns:
+            bool: True after the first one.
+        """
+        return not self._first
+
+    def update(self, body: dict[str, Any], now: float) -> list[float]:
+        """Take in a status answer.
+
+        Args:
+            body (dict[str, Any]): The batch as the API returns it.
+            now (float): When it arrived.
+
+        Returns:
+            list[float]: For each job that this answer shows as finished for the
+            first time, how long ago it finished. Jobs that were finished in the
+            first answer are not a change the user waited for.
+        """
+        delays: list[float] = []
+        for job in body["jobs"]:
+            job_id = job["job_id"]
+            if job["status"] not in FINISHED_JOB or job_id in self._done_at:
+                continue
+            done = _timestamp(job["completed_at"])
+            self._done_at[job_id] = done
+            if not self._first:
+                delays.append(now - done)
+        self._first = False
+        self.finished = body["status"] in FINISHED_BATCH
+        return delays
+
+    def finished_after(self, moment: float) -> set[str]:
+        """List the jobs that finished after a moment.
+
+        Args:
+            moment (float): Time in seconds since the epoch.
+
+        Returns:
+            set[str]: Job IDs.
+        """
+        return {job for job, done in self._done_at.items() if done > moment}
+
+
+# --- Run and report -----------------------------------------------------------
+
+
+async def _watch(load: Load) -> None:
+    """Report progress, and fail if part of the system ends."""
+    started = time.monotonic()
+    reported = started
+    while True:
+        await asyncio.sleep(1)
+        if dead := load.system.exited():
+            raise RuntimeError(f"exited during the run: {', '.join(dead)}")
+        if time.monotonic() - reported >= 15:
+            reported = time.monotonic()
+            done = sum(s in FINISHED_JOB for s, _ in load.jobs.values())
+            print(
+                f"  {reported - started:5.0f} s: {load.accepted} of "
+                f"{load.args.files} files uploaded, {done} seen finished, "
+                f"{sum(load.errors.values())} errors",
+                file=sys.stderr,
+                flush=True,
+            )
+
+
+async def _drive(load: Load, limit_seconds: float) -> None:
+    users = asyncio.create_task(load.run())
+    watch = asyncio.create_task(_watch(load))
+    done, _ = await asyncio.wait(
+        {users, watch}, timeout=limit_seconds, return_when=asyncio.FIRST_COMPLETED
+    )
+    for task in (users, watch):
+        task.cancel()
+    results = await asyncio.gather(users, watch, return_exceptions=True)
+    if not done:
+        load.errors[f"run: not finished within {limit_seconds:.0f} s"] += 1
+    for result in results:
+        if isinstance(result, Exception):
+            load.errors[f"run: {type(result).__name__}: {result}"] += 1
+
+
+def _log_errors(root: Path) -> Counter[str]:
+    """Count error entries in the gateway's and workers' logs."""
+    counts: Counter[str] = Counter()
+    for log in (*root.glob("gateway.log"), *root.glob("worker-*.log")):
+        found = sum(
+            bool(re.search(r'"level": ?"(error|critical)"|^ERROR|^Traceback', line))
+            for line in log.read_text(errors="replace").splitlines()
+        )
+        if found:
+            counts[f"log: error entries in {log.name}"] += found
+    return counts
+
+
+def measure(load: Load, sampler: Sampler) -> Measured:
+    """Collect the figures the targets are judged by.
+
+    Args:
+        load (Load): What the users observed.
+        sampler (Sampler): What the processes used.
+
+    Returns:
+        Measured: The figures.
+    """
+    finished = [done for _, done in load.jobs.values() if done]
+    completed = sum(status == "completed" for status, _ in load.jobs.values())
+    failed_requests = sum(
+        count
+        for name, count in load.errors.items()
+        if not name.startswith(("log:", "run:"))
+    )
+    return Measured(
+        users=load.args.users,
+        upload_large=load.upload_large,
+        screen_live=load.screen_live,
+        event_delay=load.event_delay,
+        peak_sessions=load.peak_sessions,
+        failed_requests=failed_requests,
+        completed_jobs=completed,
+        lost_files=load.args.files - completed,
+        processing_window=max(finished, default=load.first_upload) - load.first_upload,
+        gateway_cpu_busiest=sampler.busiest("gateway"),
+        gateway_cpu_mean=sampler.mean("gateway"),
+        gateway_peak_bytes=sampler.peak_bytes["gateway"],
+    )
+
+
+def report(load: Load, sampler: Sampler, busy_before: float) -> str:
+    """Write the result of a run as Markdown.
+
+    Args:
+        load (Load): What the users observed.
+        sampler (Sampler): What the processes used.
+        busy_before (float): Share of the machine in use before the run.
+
+    Returns:
+        str: The report.
+    """
+    args = load.args
+    m = measure(load, sampler)
+    finished = [done for _, done in load.jobs.values() if done]
+    drain = max(finished, default=load.last_upload) - load.last_upload
+    workers = [f"worker-{n}" for n in range(1, args.workers + 1)]
+    cpus = os.cpu_count() or 1
+    other = [
+        ("Files accepted / completed", f"{load.accepted} / {m.completed_jobs}"),
+        ("Queue drain time after the last upload", f"{drain:.1f} s"),
+        ("Most jobs waiting in the queue", str(sampler.queue_peak)),
+        ("Time a worker had a job, started to completed", _spread(load.job_seconds)),
+        ("Upload request, all sizes", _spread(load.upload_all)),
+        ("Most uploads in progress at once", str(load.peak_uploading)),
+        ("Status event over the WebSocket", _spread(load.event_delay)),
+        (
+            "Finish events expected / missed",
+            f"{load.events_expected} / {load.events_missed}",
+        ),
+        ("Finish seen on screen, polling only", _spread(load.screen_polled)),
+        ("Status requests", str(load.status_requests)),
+        (
+            "Gateway memory, main process peak RSS",
+            f"{sampler.gateway_main_peak / MIB:.0f} MB",
+        ),
+        (
+            "Worker memory, peak (largest / all)",
+            (
+                f"{max(sampler.peak_bytes[w] for w in workers) / MIB:.0f} MB / "
+                f"{sum(sampler.peak_bytes[w] for w in workers) / MIB:.0f} MB"
+            ),
+        ),
+        ("Redis memory, peak", f"{sampler.redis_peak / MIB:.1f} MB"),
+        (
+            f"CPUs in use, busiest {BUSY_WINDOW_SECONDS:.0f} s (of {cpus})",
+            (
+                f"machine {sampler.busiest('machine'):.1f}, "
+                f"load generator {sampler.busiest('load generator'):.1f}, "
+                f"workers {sum(sampler.busiest(w) for w in workers):.1f}, "
+                f"stand-ins {sampler.busiest('stand-ins'):.1f}"
+            ),
+        ),
+        ("Machine CPU in use before the run", f"{busy_before:.0%}"),
+    ]
+    errors = load.errors + Counter(
+        {f"job failed: {code}": n for code, n in load.job_failures.items()}
+    )
+    pinned = f", gateway pinned to {args.gateway_cpus} CPU" if args.gateway_cpus else ""
+    settings = (
+        f"{args.users} users, {args.files} files ({args.large_share:.0%} of them "
+        f"10 MB), {args.workers} worker(s), {args.processing_seconds} s processing "
+        f"per file, {min(args.ws_listeners, args.users)} users with a WebSocket, "
+        f"users start over {args.ramp_up:.0f} s, {args.users_per_address} user(s) "
+        f"per client address, {cpus} CPUs{pinned}."
+    )
+    warning = ""
+    if busy_before > 0.2 or sampler.busiest("machine") > 0.85 * cpus:
+        warning = (
+            "\n**Caution:** the machine was busy with other work or saturated, so "
+            "latency and processor figures are not reliable.\n"
+        )
+    return "\n".join(
+        [
+            "# Load test result",
+            "",
+            f"{datetime.now(tz=UTC):%Y-%m-%d %H:%M} UTC. {settings}",
+            warning,
+            "## Targets (tech spec section 7)",
+            "",
+            markdown_table(("Measure", "Target", "Measured", "Result"), target_rows(m)),
+            "",
+            "## Other figures",
+            "",
+            markdown_table(("Figure", "Value"), other),
+            "",
+            "## Errors",
+            "",
+            markdown_table(
+                ("Type", "Count"),
+                [(name, str(count)) for name, count in errors.most_common()],
+            )
+            if errors
+            else "None.",
+            "",
+        ]
+    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Read the command line.
+
+    Args:
+        argv (list[str] | None): Arguments. Defaults to `sys.argv`.
+
+    Returns:
+        argparse.Namespace: The settings of the run.
+    """
+    parser = argparse.ArgumentParser(description="Load test the upload gateway.")
+    add = parser.add_argument
+    add("--users", type=int, default=TARGET_USERS, help="default %(default)s")
+    add("--files", type=int, default=TARGET_FILES_PER_HOUR, help="in total")
+    add("--workers", type=int, default=1, help="RQ workers (compose runs 1)")
+    add(
+        "--processing-seconds",
+        type=float,
+        default=2.0,
+        help="time a stand-in takes for each file (default %(default)s)",
+    )
+    add("--ws-listeners", type=int, default=10, help="users with a WebSocket")
+    add("--files-per-upload", type=int, default=5, help="small files per request")
+    add("--large-share", type=float, default=0.1, help="share of 10 MB files")
+    add("--users-per-address", type=int, default=1, help="users behind one address")
+    add("--ramp-up", type=float, default=30.0, help="seconds until all have started")
+    add("--think-seconds", type=float, default=5.0, help="mean pause between uploads")
+    add("--gateway-cpus", type=int, default=0, help="pin the gateway; 0: do not")
+    add("--timeout", type=float, help="give up after this many seconds")
+    add("--seed", type=int, default=1)
+    add("--log-level", default="WARNING", help="of the gateway and workers")
+    add("--report", type=Path, help="also write the result to this file")
+    add("--work-dir", type=Path, help="parent of the run's data and logs")
+    add("--keep", action="store_true", help="keep the run's data and logs")
+    add("--serve-stand-ins", nargs=2, type=int, help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    for name in ("users", "files", "workers", "files_per_upload", "users_per_address"):
+        if getattr(args, name) < 1:
+            parser.error(f"--{name.replace('_', '-')} must be at least 1")
+    if args.files < args.users:
+        parser.error("--files must be at least --users, so that everyone uploads")
+    if not 0 <= args.large_share <= 1:
+        parser.error("--large-share must be between 0 and 1")
+    if args.timeout is None:
+        # Twice what the workers need, with room for audio, which is first asked
+        # about after 2 s.
+        per_file = max(args.processing_seconds, 2.5)
+        args.timeout = 2 * args.files * per_file / args.workers + args.ramp_up + 300
+    return args
+
+
+def _interrupt(*_: object) -> None:
+    raise KeyboardInterrupt
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the load test.
+
+    Args:
+        argv (list[str] | None): Arguments. Defaults to `sys.argv`.
+
+    Returns:
+        int: Exit code.
+    """
+    args = parse_args(argv)
+    # For tests.e2e, and so that no developer's .env configures the run.
+    sys.path.insert(0, str(PROJECT_ROOT))
+    os.environ["RAG_PROCESSOR_ENV_FILE"] = ""
+    if args.serve_stand_ins:
+        serve_stand_ins(*args.serve_stand_ins, args.processing_seconds)
+        return 0
+
+    # So that `kill` also stops the processes started here.
+    signal.signal(signal.SIGTERM, _interrupt)
+    if args.work_dir:
+        args.work_dir.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="rag-load-", dir=args.work_dir))
+    failed = True
+    try:
+        busy_before = busy_share()
+        with running_system(args, root) as system:
+            load = Load(args, system)
+            sampler = Sampler(system)
+            sampler.start()
+            try:
+                asyncio.run(_drive(load, args.timeout))
+            finally:
+                sampler.stop()
+        # The processes have stopped, so their logs are complete.
+        load.errors.update(_log_errors(root))
+        text = report(load, sampler, busy_before)
+        print(text)
+        if args.report:
+            args.report.write_text(text, encoding="utf-8")
+        completed = sum(status == "completed" for status, _ in load.jobs.values())
+        failed = bool(load.errors) or completed != args.files
+    finally:
+        # Uploads and results are large; the logs are kept when something failed.
+        if not args.keep:
+            for data in ("uploads", "results", "redis"):
+                shutil.rmtree(root / data, ignore_errors=True)
+        if args.keep or failed:
+            print(f"Logs are in {root}", file=sys.stderr)
+        else:
+            shutil.rmtree(root, ignore_errors=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("Interrupted; what this run started has been stopped.", file=sys.stderr)
+        sys.exit(130)
