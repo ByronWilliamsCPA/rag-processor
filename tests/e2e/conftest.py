@@ -169,10 +169,34 @@ def _free_port() -> int:
 
 
 @pytest.fixture(scope="package")
-def redis_address(tmp_path_factory: pytest.TempPathFactory) -> Iterator[RedisAddress]:
+def stop_on_sigterm() -> Iterator[None]:
+    """Make SIGTERM end the run like Ctrl-C, so that the teardown still happens.
+
+    Python's default for SIGTERM (from `timeout`, `kill` or an IDE's stop button)
+    ends pytest at once and would leave the gateway, the worker and Redis running.
+
+    Yields:
+        None: While the handler is installed.
+    """
+
+    def interrupt(*_: object) -> None:
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@pytest.fixture(scope="package")
+def redis_address(
+    stop_on_sigterm: None, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[RedisAddress]:
     """Provide a real Redis.
 
     Args:
+        stop_on_sigterm (None): So that a private server is stopped on SIGTERM.
         tmp_path_factory (pytest.TempPathFactory): For a private server's files.
 
     Yields:
@@ -198,15 +222,16 @@ def redis_address(tmp_path_factory: pytest.TempPathFactory) -> Iterator[RedisAdd
         _no_redis("E2E_REDIS_URL is not set and redis-server is not installed")
     address = RedisAddress("127.0.0.1", _free_port())
     directory = tmp_path_factory.mktemp("redis")
-    server = subprocess.Popen(  # noqa: S603 - fixed arguments, found on PATH
-        [
-            binary,
-            *("--port", str(address.port), "--bind", address.host),
-            *("--dir", str(directory), "--save", "", "--appendonly", "no"),
-        ],
-        stdout=(directory / "redis.log").open("wb"),
-        stderr=subprocess.STDOUT,
-    )
+    with (directory / "redis.log").open("wb") as output:
+        server = subprocess.Popen(  # noqa: S603 - fixed arguments, found on PATH
+            [
+                binary,
+                *("--port", str(address.port), "--bind", address.host),
+                *("--dir", str(directory), "--save", "", "--appendonly", "no"),
+            ],
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        )
     try:
         wait_for("redis-server to start", address.answers, timeout=10)
         yield address
@@ -262,15 +287,20 @@ class Process:
             )
 
     def stop(self) -> None:
-        """Stop the process and whatever it started."""
-        # RQ runs a scheduler and each job in further processes.
-        with suppress(ProcessLookupError):
-            os.killpg(self.popen.pid, signal.SIGTERM)
-        try:
-            self.popen.wait(10)
-        except subprocess.TimeoutExpired:
-            os.killpg(self.popen.pid, signal.SIGKILL)
-            self.popen.wait(5)
+        """Stop the process and whatever it started.
+
+        # #EDGE: Concurrency: RQ runs each job in a process group of its own,
+        # which a signal to the worker's group does not reach. The first SIGTERM
+        # lets a running job finish; the second makes the worker kill it.
+        # #VERIFY: a test that fails while a job is running leaves no process.
+        """
+        # More than a second apart, or RQ ignores the second one.
+        for signum in (signal.SIGTERM, signal.SIGTERM, signal.SIGKILL):
+            with suppress(ProcessLookupError):
+                os.killpg(self.popen.pid, signum)
+            with suppress(subprocess.TimeoutExpired):
+                self.popen.wait(5)
+                return
 
 
 @dataclass
@@ -340,7 +370,7 @@ def _wait_until_ready(url: str, gateway: Process) -> None:
             return False
         # Live events published before the bridge subscribed would be lost.
         checks = {c["name"]: c["healthy"] for c in response.json()["checks"]}
-        return checks == {"redis": True, "event_bridge": True}
+        return bool(checks.get("redis") and checks.get("event_bridge"))
 
     wait_for("the gateway to be ready", ready)
 
@@ -426,8 +456,13 @@ def stack(
                 wait_for("the worker to register", registered)
             yield Stack(url, doc, audio, access, processes)
         finally:
+            # A request still held would keep its job, and the worker, running.
+            doc.release_all()
+            audio.release_all()
             for process in reversed(processes):
                 process.stop()
+                # Shown when setting up failed; a failed test has its own report.
+                sys.stderr.write(f"--- {process.name} output ---\n{process.tail()}\n")
 
 
 @pytest.hookimpl(wrapper=True)
