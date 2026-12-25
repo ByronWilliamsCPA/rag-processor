@@ -7,11 +7,13 @@ Service: https://github.com/ByronWilliamsCPA/audio-processor
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from rag_processor.models.job_errors import JobErrorCode
+from rag_processor.models.job_warnings import transcript_files_missing
 from rag_processor.pipelines.client import json_object
 from rag_processor.pipelines.errors import PipelineError
 from rag_processor.pipelines.outcome import AdapterResult
@@ -42,7 +44,7 @@ def run(job: Job, client: ServiceClient, options: Mapping[str, str]) -> AdapterR
         options (Mapping[str, str]): Extra form fields, for example `language`.
 
     Returns:
-        AdapterResult: The result files.
+        AdapterResult: The result files, and what they are missing.
 
     Raises:
         PipelineError: If the recording could not be transcribed.
@@ -63,8 +65,10 @@ def run(job: Job, client: ServiceClient, options: Mapping[str, str]) -> AdapterR
     # The full result is required. The other formats are generated from it, and
     # the service may finish without some of them.
     results = _get_accepted_job(client, f"/api/v1/results/{remote_id}")
-    _require_transcript(json_object(results))
+    body = json_object(results)
+    transcription = _require_transcript(body)
     files = {"result.json": results.content}
+    missing: list[str] = []
     for name in ARTIFACTS:
         try:
             files[name] = client.get(f"/api/v1/artifacts/{remote_id}/{name}").content
@@ -73,7 +77,22 @@ def run(job: Job, client: ServiceClient, options: Mapping[str, str]) -> AdapterR
             if exc.status != 404:
                 raise
             logger.warning("Artifact not available", artifact=name, problem=exc.detail)
-    return AdapterResult(files)
+            missing.append(name)
+    if not missing:
+        return AdapterResult(files)
+
+    # #CRITICAL: Data integrity: the service completes a job whose transcript
+    # files it failed to generate, and then answers 404 for them. Without a
+    # warning the recording looks complete.
+    # #VERIFY: test_incomplete_results.py, and the end-to-end test.
+    text = transcription.get("transcript")
+    warning = transcript_files_missing(
+        missing, text_in_result=isinstance(text, str) and bool(text.strip())
+    )
+    # Whoever reads the stored result later must be able to tell.
+    body["gateway_warnings"] = [warning.model_dump(exclude_none=True)]
+    files["result.json"] = json.dumps(body, indent=2, ensure_ascii=False).encode()
+    return AdapterResult(files, (warning,))
 
 
 def _get_accepted_job(client: ServiceClient, path: str) -> httpx.Response:
@@ -123,7 +142,7 @@ def _remote_job_id(body: dict[str, Any]) -> str:
         ) from exc
 
 
-def _require_transcript(body: dict[str, Any]) -> None:
+def _require_transcript(body: dict[str, Any]) -> dict[str, Any]:
     """Reject a result that holds no transcript.
 
     Prepare-Audio reports a job as completed, with `result.transcription` set to
@@ -132,16 +151,21 @@ def _require_transcript(body: dict[str, Any]) -> None:
     Args:
         body (dict[str, Any]): Parsed results response.
 
+    Returns:
+        dict[str, Any]: The transcription.
+
     Raises:
         PipelineError: If there is no transcript.
     """
     result = body.get("result")
     result = result if isinstance(result, dict) else {}
-    if not isinstance(result.get("transcription"), dict):
+    transcription = result.get("transcription")
+    if not isinstance(transcription, dict):
         raise PipelineError(
             JobErrorCode.PIPELINE_NOT_CONFIGURED,
             f"completed without a transcript: {result.get('warning')}",
         )
+    return transcription
 
 
 def _wait_until_done(client: ServiceClient, remote_id: str) -> None:

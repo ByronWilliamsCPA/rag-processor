@@ -315,10 +315,13 @@ is the `error_code` in the batch ZIP's `metadata.json`.
 ## Incomplete results
 
 These appear on a **Completed** file and start with "Incomplete result:". The result is usable,
-but pages are missing from it. There is no **Retry** button, because the same file would be cut
-off in the same place. For a PDF, the "What to do:" line says: "Split the document into
-smaller files and upload them again, or ask your administrator to raise the page limit of the
-processing service."
+but something is missing from it. There is no **Retry** button on a completed file.
+
+### Missing pages
+
+The same file would be cut off in the same place. For a PDF, the "What to do:" line says: "Split
+the document into smaller files and upload them again, or ask your administrator to raise the page
+limit of the processing service."
 
 - **"Only the first P of T pages were processed. The other M page(s) are not in the result."**
   or **"Only the first of T pages was processed. The other M page(s) are not in the result."**
@@ -334,6 +337,23 @@ processing service."
 - **"The processing service left out pages of the document, but did not say how many."**
 
   Split the document into smaller files and upload them again.
+
+### Missing transcript files
+
+The transcription service finished the recording but did not provide one or more of
+`docling_dom.json`, `transcript.txt`, `transcript.srt` and `transcript.vtt`.
+
+- **"The transcription service did not provide these transcript files: NAMES. The text of the
+  transcript is in result.json."**
+
+  Open `result.json` and take the text from `result`, `transcription`, `transcript`. If you need
+  the text or subtitle files, upload the recording again. If they are still missing, tell your
+  operator.
+
+- **"The transcription service did not provide these transcript files: NAMES. result.json holds no
+  transcript text either."**
+
+  Upload the recording again. If the transcript is still missing, tell your operator.
 
 ## Status panel and batch page
 

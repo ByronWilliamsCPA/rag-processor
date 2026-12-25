@@ -144,6 +144,10 @@ document is `completed` with a `pages_truncated` warning that says how many page
 Of a TIFF with several pages, Prepare-Doc processes only the first and does not say so. The worker counts the pages
 itself and adds the same warning.
 
+Prepare-Audio completes a job even when it cannot generate the transcript files, and then answers 404 for them. The
+job is `completed` with a `transcript_files_missing` warning that names the files. The service records the cause as
+`artifacts_error` in `result.json` and in its own log.
+
 ## Error reporting
 
 Set `SENTRY_DSN` to report unhandled errors and error log entries of the API and the workers to Sentry, or a server

@@ -338,6 +338,7 @@ class TestPrepareAudio:
 
         assert path == f"{job.trace_id}/02-transcribed"
         folder = tmp_path / "results" / path
+        # What was left out is reported, see test_incomplete_results.py.
         assert {f.name for f in folder.iterdir()} == {"result.json", "transcript.txt"}
         assert (folder / "transcript.txt").read_text() == "hola"
         assert calls.count(f"GET /api/v1/status/{self.remote_id}") == 3

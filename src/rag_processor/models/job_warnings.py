@@ -16,9 +16,12 @@ class JobWarningCode(StrEnum):
 
     Attributes:
         PAGES_TRUNCATED: The service processed only the first pages of a document.
+        TRANSCRIPT_FILES_MISSING: The service did not provide some or all of the
+            transcript files of a recording.
     """
 
     PAGES_TRUNCATED = "pages_truncated"
+    TRANSCRIPT_FILES_MISSING = "transcript_files_missing"
 
 
 class JobWarning(BaseModel):
@@ -87,6 +90,40 @@ def pages_truncated(
         ),
         pages_processed=processed,
         pages_missing=missing,
+    )
+
+
+def transcript_files_missing(names: list[str], *, text_in_result: bool) -> JobWarning:
+    """Say that transcript files of a recording are not in the result.
+
+    Args:
+        names (list[str]): The files that the service did not provide.
+        text_in_result (bool): Whether `result.json` holds the transcribed text.
+
+    Returns:
+        JobWarning: The warning.
+    """
+    missing = (
+        "The transcription service did not provide these transcript files: "
+        f"{', '.join(names)}."
+    )
+    check = (
+        "If they are still missing, ask your administrator to check the "
+        "transcription service."
+    )
+    if text_in_result:
+        message = f"{missing} The text of the transcript is in result.json."
+        action = (
+            "Take the text from result.json, or upload the recording again to get "
+            f"the files. {check}"
+        )
+    else:
+        message = f"{missing} result.json holds no transcript text either."
+        action = f"Upload the recording again. {check}"
+    return JobWarning(
+        code=JobWarningCode.TRANSCRIPT_FILES_MISSING.value,
+        message=message,
+        suggested_action=action,
     )
 
 

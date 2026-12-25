@@ -1,14 +1,18 @@
 """A result that is missing something must say so.
 
 Prepare-Doc reads only the first pages of a long PDF and reports how many it left
-out in `pages_truncated`. Such a job has a result worth downloading, but the user
-must be told in the API, and the stored result must say it too.
+out in `pages_truncated`. Prepare-Audio completes a job whose transcript files it
+could not generate, and answers 404 for them. Such a job has a result worth
+downloading, but the user must be told in the API, and the stored result must say
+it too.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import struct
+import zipfile
 from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
@@ -327,3 +331,123 @@ def test_records_written_before_warnings_existed_still_load(
     assert Job.from_redis_dict(record).warnings == []
     assert Batch.from_redis_dict(batch_record).warning_files == 0
     assert load_warnings("") == []
+
+
+ARTIFACT_NAMES = [
+    "docling_dom.json",
+    "transcript.txt",
+    "transcript.srt",
+    "transcript.vtt",
+]
+REMOTE_ID = "6f9d0c52-9a53-4d0b-9e0c-0b3f3f0c8a11"
+
+
+def _process_recording(
+    store: RedisStore,
+    tmp_path: Path,
+    *,
+    missing: list[str],
+    transcript: Any = "h\u00e9llo there",
+) -> tuple[Batch, Job, bytes]:
+    """Run a recording, with Prepare-Audio answering 404 for `missing`.
+
+    Returns:
+        tuple[Batch, Job, bytes]: The batch, the job and the body of the results
+            response.
+    """
+    batch, job = _queued_job(store, tmp_path, content=b"RIFF", file_type="audio/wav")
+    store.delete_batch(batch.batch_id)
+    job.routed_to = Pipeline.TRANSCRIPTION
+    store.save_batch(batch)
+    store.save_job(job)
+    results = json.dumps(
+        {"job_id": REMOTE_ID, "result": {"transcription": {"transcript": transcript}}}
+    ).encode()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/v1/process":
+            return httpx.Response(202, json={"job_id": REMOTE_ID})
+        if path.startswith("/api/v1/status/"):
+            return httpx.Response(200, json={"status": "completed"})
+        if path.startswith("/api/v1/results/"):
+            return httpx.Response(200, content=results)
+        if path.rsplit("/", 1)[1] in missing:
+            return httpx.Response(404, json={"detail": "Artifacts not available"})
+        return httpx.Response(200, text="words")
+
+    audio = PipelineConfig(name="Prepare-Audio", url="http://audio")
+    config = PipelineConfiguration(pipelines={Pipeline.TRANSCRIPTION: audio})
+    transport = httpx.MockTransport(handler)
+    with (
+        patch(
+            "rag_processor.pipelines.runner.get_pipeline_config", return_value=config
+        ),
+        patch("rag_processor.pipelines.client.time.sleep"),
+        patch.object(
+            jobs_module, "run_pipeline", partial(run_pipeline, transport=transport)
+        ),
+    ):
+        assert jobs_module.process_job_task(str(job.job_id))["status"] == "completed"
+    return batch, job, results
+
+
+@pytest.mark.parametrize(
+    "missing", [ARTIFACT_NAMES, ["transcript.srt"]], ids=["all", "one"]
+)
+def test_missing_transcript_files_are_reported(
+    store: RedisStore, tmp_path: Path, missing: list[str]
+) -> None:
+    batch, _, _ = _process_recording(store, tmp_path, missing=missing)
+    client = TestClient(app)
+
+    body = client.get(f"/api/v1/batch/{batch.batch_id}").json()
+
+    assert body["warning_files"] == 1
+    assert body["jobs"][0]["status"] == "completed"
+    (warning,) = body["jobs"][0]["warnings"]
+    assert warning["code"] == "transcript_files_missing"
+    assert warning["message"] == (
+        "The transcription service did not provide these transcript files: "
+        f"{', '.join(missing)}. The text of the transcript is in result.json."
+    )
+    assert "upload the recording again" in warning["suggested_action"]
+    archive = client.get(f"/api/v1/batch/{batch.batch_id}/results")
+    with zipfile.ZipFile(io.BytesIO(archive.content)) as zipped:
+        (entry,) = json.loads(zipped.read("metadata.json"))["files"]
+        stored = json.loads(
+            zipped.read(next(n for n in zipped.namelist() if n.endswith("result.json")))
+        )
+    assert [w["code"] for w in entry["warnings"]] == ["transcript_files_missing"]
+    # The service's answer is kept, and the file says what is missing from it
+    assert stored["result"]["transcription"]["transcript"] == "h\u00e9llo there"
+    assert stored["gateway_warnings"][0]["message"] == warning["message"]
+
+
+@pytest.mark.parametrize("transcript", ["", "  ", None], ids=["empty", "blank", "null"])
+def test_a_missing_transcript_is_not_promised_in_the_result(
+    store: RedisStore, tmp_path: Path, transcript: str | None
+) -> None:
+    _, job, _ = _process_recording(
+        store, tmp_path, missing=ARTIFACT_NAMES, transcript=transcript
+    )
+
+    stored = store.get_job(job.job_id)
+
+    assert stored is not None
+    (warning,) = stored.warnings
+    assert warning.message.endswith("result.json holds no transcript text either.")
+    assert warning.suggested_action.startswith("Upload the recording again.")
+
+
+def test_a_complete_recording_is_passed_on_unchanged(
+    store: RedisStore, tmp_path: Path
+) -> None:
+    _, job, results = _process_recording(store, tmp_path, missing=[])
+
+    stored = store.get_job(job.job_id)
+
+    assert stored is not None
+    assert stored.warnings == []
+    (result,) = (tmp_path / "results").rglob("result.json")
+    assert result.read_bytes() == results
