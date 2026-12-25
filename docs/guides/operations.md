@@ -26,6 +26,9 @@ Not tried: a reboot of the host, the production override under load, and the Clo
 WORKER_REPLICAS=3 docker compose up -d
 ```
 
+That number lasts until the next `up` without it, which goes back to the default. Put `WORKER_REPLICAS=3` in `.env`
+to keep it.
+
 A worker handles one job at a time and stays busy while it waits for a transcription, which can take two hours. With
 the defaults, two long recordings occupy both general workers, and normal and low priority jobs wait until one
 finishes. High priority jobs still run on `worker-priority`, unless it is itself busy with a high priority recording.
@@ -92,7 +95,9 @@ docker compose up -d
 ```
 
 Batches made after the backup are gone. Jobs that were queued at backup time run. Jobs that were running then fail
-with `worker_lost` about three minutes after the start.
+with `worker_lost` about three minutes after the start. The job counters go back to the backup's values too.
+Prometheus reads a counter that went down as one that started again from zero, so the job alerts can fire once after a
+restore.
 
 Restore the whole Redis directory, as above, not single files from it.
 
