@@ -27,7 +27,9 @@ describe('App', () => {
 
   it('renders the page description', () => {
     render(<App />)
-    expect(screen.getByText('Upload and process documents for your RAG pipeline')).toBeInTheDocument()
+    expect(
+      screen.getByText('Upload and process documents for your RAG pipeline')
+    ).toBeInTheDocument()
   })
 
   it('renders the header component', () => {

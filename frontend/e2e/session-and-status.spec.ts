@@ -1,0 +1,121 @@
+/**
+ * E2E tests for what the page claims about the session and the backend.
+ *
+ * The API is mocked, so these run without a backend.
+ */
+
+import { expect, test, type Page } from '@playwright/test';
+
+const USER = { email: 'ada@example.com', user_id: 'user-1', groups: [] };
+const HEALTH = { status: 'ok', version: '0.1.0' };
+
+/** Answer a backend path with JSON, or with HTML when the body is a string. */
+async function mockApi(page: Page, path: string, body: unknown, status = 200) {
+  await page.route(`**${path}`, (route) =>
+    route.fulfill({
+      status,
+      contentType: typeof body === 'string' ? 'text/html' : 'application/json',
+      body: typeof body === 'string' ? body : JSON.stringify(body),
+    })
+  );
+}
+
+test('names the page in the browser tab', async ({ page }) => {
+  await page.goto('/');
+
+  await expect(page).toHaveTitle('RAG Processor');
+  await expect(page.locator('meta[name="description"]')).toHaveAttribute(
+    'content',
+    /^Upload documents/
+  );
+});
+
+test('shows the user and a connected API', async ({ page }) => {
+  await mockApi(page, '/api/v1/user/me', USER);
+  await mockApi(page, '/health/live', HEALTH);
+  await page.goto('/');
+
+  await expect(page.locator('.user-email')).toHaveText('ada@example.com');
+  await expect(page.locator('.api-status--connected')).toContainText('Version: 0.1.0');
+});
+
+test('is neither signed in nor connected when the server answers with HTML', async ({ page }) => {
+  await mockApi(page, '/api/v1/user/me', '<!doctype html><title>RAG Processor</title>');
+  await mockApi(page, '/health/live', '<!doctype html><title>RAG Processor</title>');
+  await page.goto('/');
+
+  await expect(page.locator('.api-status--error')).toContainText('API Offline');
+  await expect(page.getByText('Auth Error')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Logout' })).toHaveCount(0);
+});
+
+test('signs in again by loading the page', async ({ page }) => {
+  await mockApi(page, '/api/v1/user/me', { detail: 'Token has expired' }, 401);
+  await page.goto('/');
+  const signIn = page.getByRole('button', { name: 'Sign in' });
+  await expect(signIn).toBeVisible();
+
+  await mockApi(page, '/api/v1/user/me', USER);
+  await signIn.click();
+
+  await expect(page.locator('.user-email')).toHaveText('ada@example.com');
+});
+
+test('logs out of Cloudflare Access', async ({ page }) => {
+  await mockApi(page, '/api/v1/user/me', USER);
+  await mockApi(page, '/cdn-cgi/access/logout', '<!doctype html><h1>Signed out</h1>');
+  await page.goto('/');
+
+  await page.getByRole('button', { name: 'Logout' }).click();
+
+  await expect(page).toHaveURL(/\/cdn-cgi\/access\/logout$/);
+  await expect(page.getByRole('heading', { name: 'Signed out' })).toBeVisible();
+});
+
+for (const width of [320, 375]) {
+  test(`fits a ${width} px wide screen, even with a long email address`, async ({ page }) => {
+    const email = 'maximiliane.featherstonehaugh@very-long-department-name.example.co.uk';
+    await page.setViewportSize({ width, height: 800 });
+    await mockApi(page, '/api/v1/user/me', { ...USER, email });
+    await mockApi(page, '/health/live', HEALTH);
+    await page.goto('/');
+
+    await expect(page.locator('.user-email')).toHaveAttribute('title', email);
+    await expect(page.getByRole('button', { name: 'Logout' })).toBeInViewport({ ratio: 1 });
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth
+    );
+    expect(overflow).toBe(0);
+  });
+}
+
+test('small text has enough contrast', async ({ page }) => {
+  await mockApi(page, '/health/live', HEALTH);
+  await page.goto('/');
+  await expect(page.locator('.api-status--connected')).toBeVisible();
+
+  for (const selector of ['.api-status p', '.api-status small', '.app-footer p', '.app-footer a']) {
+    const ratio = await page.locator(selector).first().evaluate(contrastRatio);
+    expect(ratio, selector).toBeGreaterThanOrEqual(4.5);
+  }
+});
+
+/** WCAG contrast ratio of an element's text. Runs in the page. */
+function contrastRatio(element: Element): number {
+  const channels = (color: string) => (color.match(/[\d.]+/g) ?? []).map(Number);
+  const luminance = (color: string) => {
+    const [red, green, blue] = channels(color).map((channel) => {
+      const value = channel / 255;
+      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+  };
+
+  let surface: Element | null = element;
+  while (surface && channels(getComputedStyle(surface).backgroundColor)[3] === 0) {
+    surface = surface.parentElement;
+  }
+  const text = luminance(getComputedStyle(element).color);
+  const background = surface ? luminance(getComputedStyle(surface).backgroundColor) : 1;
+  return (Math.max(text, background) + 0.05) / (Math.min(text, background) + 0.05);
+}

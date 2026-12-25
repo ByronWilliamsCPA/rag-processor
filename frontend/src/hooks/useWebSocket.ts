@@ -9,6 +9,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { wsUrl } from '@/lib/api';
 
 /** Event types matching backend EventType enum */
 export type EventType =
@@ -165,12 +166,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
 
   // Build WebSocket URL
   const buildWsUrl = useCallback((): string => {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const host = import.meta.env.VITE_API_URL
-      ? new URL(import.meta.env.VITE_API_URL).host
-      : window.location.host;
-
-    let url = `${protocol}//${host}/ws/batch/${batchId}`;
+    let url = wsUrl(`/ws/batch/${batchId}`);
 
     const params = new URLSearchParams();
     if (token) {

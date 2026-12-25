@@ -2,24 +2,28 @@
  * Zustand store for authentication state.
  */
 
-import { create } from 'zustand';
-import type { User } from '@/types/auth';
+import { create } from 'zustand'
+import { goTo } from '@/lib/navigation'
+import type { User } from '@/types/auth'
+
+/** Cloudflare Access serves this path on every hostname that it protects. */
+const DEFAULT_LOGOUT_URL = '/cdn-cgi/access/logout'
 
 interface AuthStore {
   // State
-  user: User | null;
-  isLoading: boolean;
-  error: string | null;
+  user: User | null
+  isLoading: boolean
+  error: string | null
 
   // Computed
-  isAuthenticated: boolean;
+  isAuthenticated: boolean
 
   // Actions
-  setUser: (user: User | null) => void;
-  setLoading: (loading: boolean) => void;
-  setError: (error: string | null) => void;
-  logout: () => void;
-  reset: () => void;
+  setUser: (user: User | null) => void
+  setLoading: (loading: boolean) => void
+  setError: (error: string | null) => void
+  logout: () => void
+  reset: () => void
 }
 
 const initialState = {
@@ -27,7 +31,7 @@ const initialState = {
   isLoading: true, // Start loading until we check auth
   error: null,
   isAuthenticated: false,
-};
+}
 
 export const useAuthStore = create<AuthStore>((set) => ({
   ...initialState,
@@ -49,15 +53,12 @@ export const useAuthStore = create<AuthStore>((set) => ({
     }),
 
   logout: () => {
-    set({ ...initialState, isLoading: false });
+    set({ ...initialState, isLoading: false })
 
-    // Redirect to Cloudflare logout
-    // The logout URL will be configured via environment variable
-    const logoutUrl = import.meta.env.VITE_CLOUDFLARE_LOGOUT_URL;
-    if (logoutUrl) {
-      window.location.href = logoutUrl;
-    }
+    // Clearing the store alone leaves the Access session alive, and the next page
+    // load would sign the same person in again.
+    goTo(import.meta.env.VITE_CLOUDFLARE_LOGOUT_URL || DEFAULT_LOGOUT_URL)
   },
 
   reset: () => set(initialState),
-}));
+}))

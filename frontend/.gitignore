@@ -24,8 +24,10 @@ pnpm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 
-# Test coverage
+# Test output
 coverage/
+playwright-report/
+test-results/
 
 # Environment files (use .env.example as template)
 .env

@@ -5,9 +5,8 @@
 import { useCallback } from 'react';
 import axios, { type AxiosProgressEvent } from 'axios';
 import { useUploadStore } from '@/store/uploadStore';
+import { apiUrl } from '@/lib/api';
 import type { IngestResponse, Priority } from '@/types/upload';
-
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
 
 interface UploadOptions {
   priority?: Priority;
@@ -60,7 +59,7 @@ export function useUpload(): UseUploadReturn {
         formData.append('priority', priority);
 
         const response = await axios.post<IngestResponse>(
-          `${API_BASE_URL}/api/v1/ingest`,
+          apiUrl('/api/v1/ingest'),
           formData,
           {
             headers: {

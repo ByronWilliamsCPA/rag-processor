@@ -2,17 +2,17 @@
  * Upload button component that triggers file upload.
  */
 
-import { useUpload } from '@/hooks/useUpload';
-import { useUploadStore } from '@/store/uploadStore';
-import './UploadButton.css';
+import { useUpload } from '@/hooks/useUpload'
+import { useUploadStore } from '@/store/uploadStore'
+import './UploadButton.css'
 
 export function UploadButton() {
-  const { upload, canUpload, isUploading } = useUpload();
-  const { priority, setPriority } = useUploadStore();
+  const { upload, canUpload, isUploading } = useUpload()
+  const { priority, setPriority } = useUploadStore()
 
   const handleUpload = async () => {
-    await upload();
-  };
+    await upload()
+  }
 
   return (
     <div className="upload-controls">
@@ -39,5 +39,5 @@ export function UploadButton() {
         {isUploading ? 'Uploading...' : 'Upload Files'}
       </button>
     </div>
-  );
+  )
 }

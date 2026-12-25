@@ -41,12 +41,13 @@
 }
 
 .api-status small {
-  color: #999;
+  color: #666;
   font-size: 0.8rem;
 }
 
 @keyframes pulse {
-  0%, 100% {
+  0%,
+  100% {
     opacity: 1;
   }
   50% {

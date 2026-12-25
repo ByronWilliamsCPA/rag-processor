@@ -58,6 +58,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **observability**: a configured `SENTRY_DSN` now reports errors when the `monitoring` extra is installed (the
   Docker image does not include it yet), without request bodies, query strings or credentials. An unreadable DSN is
   logged and ignored.
+- **frontend**: the production frontend image now passes `/api`, `/health` and `/ws` to the backend. Before, uploads
+  and sign-in could not reach it.
+- **frontend**: the UI calls the API on its own origin by default, so development no longer reports the API as
+  offline and production no longer requests `/api/api/v1` paths. `VITE_API_URL` must be an origin without a path.
+- **frontend**: an HTML answer no longer shows a signed-in user or a connected API.
+- **frontend**: logout ends the Cloudflare Access session by default, and signed-out users get a Sign in button.
+- **frontend**: the page title and description no longer show template placeholders, and the header fits narrow
+  screens.
 
 ### Security
 
@@ -80,6 +88,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   upgrades are now rate limited; a refused upgrade is answered with 403.
 - **health**: public health responses no longer contain the Redis host, port, error text or the Python version.
 - **logging**: Cloudflare Access tokens in WebSocket query strings are redacted from the API server's log.
+- **frontend**: the UI is served with a content security policy and the security headers on every response.
+- Frontend dependencies updated to clear all npm advisories, including axios 1.22.0 and Vite 8.4.4.
+- **frontend**: nginx writes request paths to its log without the query string, which can carry an access token on a
+  WebSocket URL.
 
 ### Added
 
@@ -104,6 +116,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI: Claude Tier 0 baseline PR review caller (`.github/workflows/claude-baseline-review.yml`), a thin caller of the org reusable in `ByronWilliamsCPA/.github`. Part of the org-wide tiered-pr-review rollout.
 - **config**: settings `RAG_PROCESSOR_ENVIRONMENT`, `RAG_PROCESSOR_DOCS_ENABLED` and
   `RAG_PROCESSOR_JWKS_STALE_SECONDS`, and an `event_bridge` readiness check.
+- **ci**: a Frontend Checks job runs lint, format check, type check, tests with coverage thresholds, build, `npm
+  audit` and a smoke test of the built image. The CI Gate requires it.
 
 ### Changed
 
@@ -122,6 +136,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   list of networks. Health probes are no longer rate limited.
 - **docker**: `docker-compose.prod.yml` sets the production environment, turns the API documentation and schema off,
   and configures proxy trust so that users behind the tunnel get separate rate limits.
+- **frontend**: `VITE_API_URL` is no longer a Docker build argument. The new `API_PROXY_TARGET` variable sets where
+  the Vite dev server forwards requests.
+- **frontend**: `/health` on the frontend now reports on the backend. The health check of nginx itself moved to
+  `/nginx-health`.
+- **docker**: the development frontend listens on `127.0.0.1` only and has its own image name,
+  `rag_processor-frontend-dev`. After running the old development stack, start the production stack once with
+  `--build` so that the old image is not reused.
 
 ### Removed
 
