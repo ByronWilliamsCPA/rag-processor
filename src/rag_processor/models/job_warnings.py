@@ -118,8 +118,19 @@ def transcript_files_missing(names: list[str], *, text_in_result: bool) -> JobWa
             f"the files. {check}"
         )
     else:
-        message = f"{missing} result.json holds no transcript text either."
-        action = f"Upload the recording again. {check}"
+        # #ASSUME: External Resources: Prepare-Audio builds no transcript file at
+        # all for a recording in which it recognizes no speech (dom_builder.py
+        # refuses one without utterances), so sending that one again is paid for
+        # and changes nothing. #VERIFY: test_incomplete_results.py.
+        message = (
+            f"{missing} result.json holds no transcript text either, which happens "
+            "when the service hears no speech in a recording."
+        )
+        action = (
+            "Play the recording. If it has no speech, there is nothing to "
+            "transcribe. If it has, upload it again. If the files are still "
+            "missing, ask your administrator to check the transcription service."
+        )
     return JobWarning(
         code=JobWarningCode.TRANSCRIPT_FILES_MISSING.value,
         message=message,

@@ -436,8 +436,14 @@ def test_a_missing_transcript_is_not_promised_in_the_result(
 
     assert stored is not None
     (warning,) = stored.warnings
-    assert warning.message.endswith("result.json holds no transcript text either.")
-    assert warning.suggested_action.startswith("Upload the recording again.")
+    assert "result.json holds no transcript text either" in warning.message
+    # Prepare-Audio builds no transcript file for a recording without speech, so
+    # sending that one again is paid for and changes nothing.
+    assert "no speech" in warning.message
+    assert warning.suggested_action.startswith("Play the recording.")
+    assert "If it has no speech, there is nothing to transcribe." in (
+        warning.suggested_action
+    )
 
 
 def test_a_complete_recording_is_passed_on_unchanged(

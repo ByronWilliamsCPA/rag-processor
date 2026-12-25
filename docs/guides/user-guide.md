@@ -168,8 +168,9 @@ with what is missing and what to do:
   split the document into parts no longer than the number of pages that were processed, and upload
   those. For a TIFF, convert it to PDF or save each page as its own image.
 - **Transcript files of a recording.** The message names the files that the transcription service
-  did not provide, and says whether `result.json` still holds the text. Take the text from there,
-  or upload the recording again.
+  did not provide, and says whether `result.json` still holds the text. If it does, take the text
+  from there, or upload the recording again. A recording in which the service hears no speech
+  also gets this message; uploading that one again does not help.
 
 Always check for this message before you rely on a result.
 

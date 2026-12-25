@@ -360,9 +360,11 @@ The transcription service finished the recording but did not provide one or more
   operator.
 
 - **"The transcription service did not provide these transcript files: NAMES. result.json holds no
-  transcript text either."**
+  transcript text either, which happens when the service hears no speech in a recording."**
 
-  Upload the recording again. If the transcript is still missing, tell your operator.
+  Play the recording. If it has no speech, for example it is silent or only music, there is
+  nothing to transcribe, and uploading it again gives the same result. If it has speech, upload
+  it again, and tell your operator if the files are still missing.
 
 ## Status panel and batch page
 
