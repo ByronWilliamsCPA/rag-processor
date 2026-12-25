@@ -1,0 +1,85 @@
+# Example alert rules for the gateway's metrics. docs/guides/operations.md says
+# what each one means and what to do. Thresholds are a starting point.
+#
+# HTTP figures are per gateway replica and are added up. Queue, job and worker
+# figures come from Redis and are the same on every replica, hence the max().
+
+groups:
+  - name: rag-processor
+    rules:
+      - alert: RagProcessorGatewayDown
+        expr: absent(up{job="rag-processor"} == 1)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: No gateway answers the metrics scrape.
+
+      - alert: RagProcessorRedisUnreadable
+        expr: max(rag_processor_redis_up) == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: The gateway cannot read Redis, so uploads are not processed.
+
+      - alert: RagProcessorQueueHasNoWorker
+        expr: max by (queue) (rag_processor_queue_workers) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No worker takes jobs from the {{ $labels.queue }} queue."
+
+      - alert: RagProcessorQueueBacklog
+        expr: max by (queue) (rag_processor_queue_oldest_job_age_seconds) > 900
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A job in the {{ $labels.queue }} queue has waited over 15 minutes."
+
+      - alert: RagProcessorJobFailureRate
+        expr: >
+          sum(max by (outcome, error_code)
+          (increase(rag_processor_jobs_finished_total{outcome="failed"}[30m])))
+          / sum(max by (outcome, error_code)
+          (increase(rag_processor_jobs_finished_total[30m])))
+          > 0.25
+          and sum(max by (outcome, error_code)
+          (increase(rag_processor_jobs_finished_total[30m]))) >= 4
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: More than a quarter of the jobs of the last 30 minutes failed.
+
+      - alert: RagProcessorJobLostWorker
+        expr: >
+          max(increase(rag_processor_jobs_finished_total{error_code="worker_lost"}[15m]))
+          > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: A job failed because its worker stopped or was killed.
+
+      - alert: RagProcessorPipelineNotConfigured
+        expr: >
+          max(increase(
+          rag_processor_jobs_finished_total{error_code="pipeline_not_configured"}[15m]))
+          > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: Jobs fail because a downstream service is not set up.
+
+      - alert: RagProcessorHttpErrors
+        expr: >
+          sum(rate(rag_processor_http_request_duration_seconds_count{status=~"5.."}[5m]))
+          / sum(rate(rag_processor_http_request_duration_seconds_count[5m]))
+          > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: More than 5% of HTTP requests are answered with a server error.

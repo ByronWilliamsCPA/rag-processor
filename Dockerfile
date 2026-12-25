@@ -23,15 +23,17 @@ COPY pyproject.toml uv.lock ./
 
 # Install dependencies to a virtual environment
 # This creates .venv/ which we'll copy to the final stage.
-# The `api` extra carries FastAPI, uvicorn and python-multipart. Without it the
-# image builds but cannot start, so keep both `uv sync` calls in step.
-RUN uv sync --frozen --no-dev --extra api --no-install-project
+# The `api` extra carries FastAPI, uvicorn, python-multipart and the Prometheus
+# client; without it the image builds but cannot start. The `monitoring` extra
+# carries sentry-sdk, which does nothing unless SENTRY_DSN is set. Keep both
+# `uv sync` calls in step.
+RUN uv sync --frozen --no-dev --extra api --extra monitoring --no-install-project
 
 # Copy application code
 COPY . .
 
 # Install the project itself (non-editable, so the runtime stage needs only .venv)
-RUN uv sync --frozen --no-dev --extra api --no-editable
+RUN uv sync --frozen --no-dev --extra api --extra monitoring --no-editable
 
 # =============================================================================
 # Stage 2: Runtime - Minimal production image

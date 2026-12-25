@@ -28,6 +28,7 @@ class Settings(BaseSettings):
         cloudflare_enabled (bool): Enable/disable Cloudflare authentication.
         environment (Literal['development', 'staging', 'production']): Kind of deployment; production refuses to start without authentication.
         docs_enabled (bool): Serve /docs, /redoc and /openapi.json.
+        metrics_enabled (bool): Serve Prometheus metrics at /metrics.
         jwks_stale_seconds (int): How long cached signing keys outlive their TTL while Cloudflare cannot be reached.
         cors_allowed_origins (list[str]): Allowed CORS origins list.
         enqueue_enabled (bool): Enable background processing via Redis/RQ.
@@ -102,6 +103,13 @@ class Settings(BaseSettings):
         description=(
             "Serve the API schema and its viewers at /openapi.json, /docs and "
             "/redoc. These paths are public, so turn them off in production."
+        ),
+    )
+    metrics_enabled: bool = Field(
+        default=True,
+        description=(
+            "Serve Prometheus metrics at /metrics. The path takes no sign-in; "
+            "keep it off any public route."
         ),
     )
     jwks_stale_seconds: int = Field(

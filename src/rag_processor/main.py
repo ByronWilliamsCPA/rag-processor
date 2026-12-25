@@ -44,6 +44,8 @@ from rag_processor.core.exceptions import (
 from rag_processor.core.pipeline_config import get_pipeline_config
 from rag_processor.core.redis import close_redis_pools
 from rag_processor.core.sentry import init_sentry
+from rag_processor.metrics import HttpMetricsMiddleware
+from rag_processor.metrics import router as metrics_router
 from rag_processor.middleware import (
     CORRELATION_ID_HEADER,
     REQUEST_ID_HEADER,
@@ -339,6 +341,10 @@ def _add_middleware(app: FastAPI) -> None:
     # Correlation ID middleware for distributed tracing.
     app.add_middleware(CorrelationMiddleware)
 
+    # Outermost, so that every answer is counted, the refusals included. It only
+    # watches and adds nothing to a response.
+    app.add_middleware(HttpMetricsMiddleware)
+
 
 def create_app() -> FastAPI:
     """Build and configure the FastAPI application.
@@ -352,7 +358,7 @@ def create_app() -> FastAPI:
         FastAPI: A fully configured FastAPI application.
     """
     # First, because the Sentry integrations hook into route registration.
-    init_sentry()
+    init_sentry("api")
     redact_tokens_in_server_logs()
 
     app = FastAPI(
@@ -373,6 +379,7 @@ def create_app() -> FastAPI:
 
     # Routers
     app.include_router(health_router)
+    app.include_router(metrics_router)
     app.include_router(user_router, prefix=_API_V1_PREFIX)
     app.include_router(ingest_router, prefix=_API_V1_PREFIX)
     app.include_router(batch_router, prefix=_API_V1_PREFIX)

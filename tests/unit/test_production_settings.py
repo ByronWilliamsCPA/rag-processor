@@ -66,6 +66,20 @@ def production(monkeypatch: pytest.MonkeyPatch) -> Settings:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("service", ["app", "worker", "worker-priority"])
+def test_error_reports_are_filed_as_production(service: str) -> None:
+    """Sentry's environment defaults to this setting, in workers too."""
+    compose: dict[str, Any] = yaml.load(
+        _COMPOSE.read_text(encoding="utf-8"),
+        Loader=_ComposeLoader,  # noqa: S506
+    )
+
+    environment = compose["services"][service]["environment"]
+
+    assert environment["RAG_PROCESSOR_ENVIRONMENT"] == "production"
+
+
+@pytest.mark.unit
 class TestProductionStack:
     def test_authentication_is_accepted_and_docs_are_off(
         self, production: Settings

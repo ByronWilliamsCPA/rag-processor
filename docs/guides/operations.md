@@ -1,0 +1,185 @@
+---
+title: "Operations"
+schema_type: common
+status: published
+owner: core-maintainer
+purpose: "Run, back up, restore and monitor the RAG Processor stack."
+tags:
+  - guide
+  - configuration
+---
+
+How to keep the Docker Compose stack running. Commands are run from the repository root. They were run on the
+development stack (`docker-compose.yml`) with stand-ins for Prepare-Doc and Prepare-Audio. With the production
+override, add `-f docker-compose.yml -f docker-compose.prod.yml` to every `docker compose` command.
+
+Not tried: a reboot of the host, the production override under load, and the Cloudflare tunnel.
+
+## Workers
+
+| Service | Takes jobs from | Default number | Change with |
+|---------|-----------------|----------------|-------------|
+| `worker` | high, default and low priority, in that order | 2 | `WORKER_REPLICAS` |
+| `worker-priority` | high priority only | 1 | `PRIORITY_WORKER_REPLICAS` |
+
+```bash
+WORKER_REPLICAS=3 docker compose up -d
+```
+
+That number lasts until the next `up` without it, which goes back to the default. Put `WORKER_REPLICAS=3` in `.env`
+to keep it.
+
+A worker handles one job at a time and stays busy while it waits for a transcription, which can take two hours. With
+the defaults, two long recordings occupy both general workers, and normal and low priority jobs wait until one
+finishes. High priority jobs still run on `worker-priority`, unless it is itself busy with a high priority recording.
+Recordings have no queue of their own, so if several are often processed at once, raise `WORKER_REPLICAS`. An idle or
+waiting worker used 55 to 90 MB of memory; the production override limits each to 512 MB and one CPU.
+
+The gateway, not the workers, fails lost jobs on a timer and deletes expired files, so the number of workers does not
+change either. A cleanup run while two workers held jobs left those jobs' files alone.
+
+`python -m rag_processor.queue.worker --queues high` starts a worker for chosen queues without Compose.
+
+## Restarts and failures
+
+| What happens | Effect | What to do |
+|--------------|--------|------------|
+| `docker compose restart app` | Running jobs carry on | Nothing |
+| Redis restarts, or is briefly away (tried with 45 seconds) | Workers retry for about 90 seconds and running jobs finish. Uploads get `503` | Nothing |
+| Redis is away for longer (tried with 160 seconds) | Workers can exit; Docker starts them again. A job that was running fails with `worker_lost` about two minutes after Redis returns. Queued jobs are kept | Retry the failed jobs |
+| A worker container crashes or is killed | Its job fails with `worker_lost` after about three minutes, once an idle worker on that queue (usually the replacement) finds it | Retry the job |
+| The process running one job is killed, for example for lack of memory | The job fails with `worker_lost` at once | Retry, or give the worker more memory |
+| `docker compose stop` or `down`, later `up -d` | Queued jobs are kept and run. A running job gets 60 seconds to finish; else it fails with `worker_lost` about three minutes after the stack is back | Retry the failed jobs |
+
+Retry a failed job with the button on the status page, or `POST /api/v1/batch/job/{job_id}/retry`. The file is sent to
+the service again, so whatever one run of the service costs is spent again.
+
+As a last resort the gateway fails any job that has not reported back within its time limit plus two minutes (just over
+two hours for a transcription).
+
+Never run `docker compose down -v` on data you want to keep: `-v` deletes the volumes.
+
+## Backup and restore
+
+The data is in three volumes: Redis (jobs, batches, the queue), uploads and results. Back up all three together, with
+the stack stopped. The archives hold users' documents and e-mail addresses: keep them outside the checkout (so they
+are never committed or copied into an image) and protect them.
+
+### Back up
+
+```bash
+BACKUP="$HOME/rag-processor-backup"
+mkdir -p -m 700 "$BACKUP"
+docker compose stop
+docker compose run --rm --no-deps -T --user root -v "$BACKUP:/backup" --entrypoint tar redis \
+  -czf /backup/redis-data.tgz -C /data .
+docker compose run --rm --no-deps -T --user root -v "$BACKUP:/backup" --entrypoint tar app \
+  -czf /backup/files.tgz -C /data uploads results
+docker compose up -d
+```
+
+A job that is running when you stop is treated as in [Restarts and failures](#restarts-and-failures).
+
+### Restore
+
+This replaces what the volumes hold now. It also works with empty volumes, which Compose creates.
+
+```bash
+BACKUP="$HOME/rag-processor-backup"
+docker compose down
+docker compose run --rm --no-deps -T --user root -v "$BACKUP:/backup:ro" --entrypoint sh redis \
+  -c 'find /data -mindepth 1 -delete && tar -xzf /backup/redis-data.tgz -C /data'
+docker compose run --rm --no-deps -T --user root -v "$BACKUP:/backup:ro" --entrypoint sh app \
+  -c 'find /data/uploads /data/results -mindepth 1 -delete && tar -xzf /backup/files.tgz -C /data'
+docker compose up -d
+```
+
+Batches made after the backup are gone. Jobs that were queued at backup time run. Jobs that were running then fail
+with `worker_lost` about three minutes after the start. The job counters go back to the backup's values too.
+Prometheus reads a counter that went down as one that started again from zero, so the job alerts can fire once after a
+restore.
+
+Restore the whole Redis directory, as above, not single files from it.
+
+## Monitoring
+
+### The metrics endpoint
+
+The gateway serves Prometheus metrics at `http://app:8000/metrics` inside the stack's network.
+
+It is not reachable through the public side. The development stack publishes the gateway on `127.0.0.1` only and the
+production override publishes no port. The frontend's nginx forwards only `/api/`, `/health` and `/ws/`, so
+`/metrics` there shows the web page. A request that carries the headers of a proxy or of the Cloudflare tunnel
+(`X-Forwarded-For`, `CF-Connecting-IP` and similar) gets `404`. The endpoint takes no sign-in, so do not publish the
+gateway's port to a network, and do not point the tunnel at the gateway itself. `RAG_PROCESSOR_METRICS_ENABLED=false` turns it off.
+
+| Metric | Labels | Meaning |
+|--------|--------|---------|
+| `rag_processor_http_request_duration_seconds` | `method`, `route`, `status` | Histogram of response times; `_count` is the number of requests |
+| `rag_processor_queue_depth` | `queue` | Jobs waiting |
+| `rag_processor_queue_oldest_job_age_seconds` | `queue` | Wait of the job at the front, 0 if none |
+| `rag_processor_jobs_processing` | | Jobs started and not yet reported |
+| `rag_processor_jobs_finished_total` | `outcome`, `error_code` | Finished jobs since Redis was set up; a retried job counts each time |
+| `rag_processor_workers` | `state` | Workers heard from in the last 90 seconds |
+| `rag_processor_queue_workers` | `queue` | Of those, the ones serving each queue |
+| `rag_processor_redis_up` | | 1 if the gateway could read Redis |
+| `rag_processor_build_info` | `version` | The running release |
+
+Labels are route templates and fixed words: no IDs, file names or addresses. A scrape reads a fixed number of Redis
+keys plus a few per worker and scans nothing.
+
+HTTP figures belong to one gateway replica, so add them across replicas (`sum`). All other figures come from Redis and
+are the same on every replica, so use `max`. The queue and worker figures are absent when
+`RAG_PROCESSOR_ENQUEUE_ENABLED` is off.
+
+### Prometheus and Grafana
+
+`monitoring/` holds an example scrape configuration, alert rules and a dashboard. Find the stack's network and start
+Prometheus on it:
+
+```bash
+docker network ls --filter name=rag_processor-network --format '{{.Name}}'
+docker run -d --name rag-prometheus --network <that name> -p 127.0.0.1:9090:9090 \
+  -v "$PWD/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+  -v "$PWD/monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro" \
+  prom/prometheus
+```
+
+For the dashboard, start Grafana on the same network, add Prometheus (`http://rag-prometheus:9090`) as a data source,
+and import `monitoring/grafana/rag-processor-dashboard.json`:
+
+```bash
+docker run -d --name rag-grafana --network <that name> -p 127.0.0.1:3001:3000 \
+  -e GF_SECURITY_ADMIN_PASSWORD=<password> grafana/grafana
+until curl -sf -o /dev/null http://127.0.0.1:3001/api/health; do sleep 2; done  # Grafana takes a while to start
+python3 -c 'import json; print(json.dumps({"dashboard": json.load(open("monitoring/grafana/rag-processor-dashboard.json")), "overwrite": True}))' \
+  | curl -u admin:<password> -H 'Content-Type: application/json' -d @- http://127.0.0.1:3001/api/dashboards/db
+```
+
+The example rules only raise alerts inside Prometheus. To be told about them, add an Alertmanager.
+
+### Alerts
+
+| Alert | Means | Check |
+|-------|-------|-------|
+| `RagProcessorGatewayDown` | No gateway has answered a scrape for 2 minutes | `docker compose ps`, `docker compose logs app` |
+| `RagProcessorRedisUnreadable` | The gateway has not been able to read Redis for 2 minutes. Uploads fail | `docker compose logs redis`; disk space; Redis memory (it rejects writes when full) |
+| `RagProcessorQueueHasNoWorker` | No running worker has served a queue for 5 minutes | `docker compose ps`, `docker compose logs worker worker-priority` |
+| `RagProcessorQueueBacklog` | A job has waited more than 15 minutes | Long recordings in progress; raise `WORKER_REPLICAS` |
+| `RagProcessorJobFailureRate` | Over a quarter of the jobs of the last 30 minutes failed (at least 4 jobs) | "Failures by reason" on the dashboard; the downstream services |
+| `RagProcessorJobLostWorker` | A job failed with `worker_lost` | Worker restarts and memory: `docker compose ps`, `docker inspect` for `OOMKilled` |
+| `RagProcessorPipelineNotConfigured` | A job needed a service that is not set up | `PREPARE_DOC_URL`, `PREPARE_AUDIO_URL` and the keys; see [Downstream services](configuration.md#downstream-services) |
+| `RagProcessorHttpErrors` | Over 5% of requests got a server error for 10 minutes | `docker compose logs app`, and the error reports |
+
+## Error reports
+
+With `SENTRY_DSN` set, the gateway and the workers report errors; see
+[Error reporting](configuration.md#error-reporting). Each report is tagged `component: api` or `component: worker`.
+
+- A job that fails for an unexpected reason is one report with its traceback.
+- A downstream service that rejects or cannot take a file is a job failure with an error code, not an error report.
+  Watch the failure metrics for these.
+- A killed job process and an abandoned job are one report each.
+- A worker process that stops altogether is not reported. Look at its container's restart count and logs.
+- With authentication off (development), the gateway logs a warning at the highest level on every request, and each
+  one is sent as a report.

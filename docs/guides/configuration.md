@@ -46,6 +46,7 @@ List values are JSON arrays, for example `["https://rag.example.com"]`.
 | `RAG_PROCESSOR_JWKS_STALE_SECONDS` | How long cached Cloudflare signing keys outlive their one-hour lifetime while the certs endpoint cannot be reached | `86400` |
 | `RAG_PROCESSOR_CORS_ALLOWED_ORIGINS` | Further origins that may call the API from a browser. `*` is refused at startup | `[]` |
 | `RAG_PROCESSOR_DOCS_ENABLED` | Serve `/openapi.json`, `/docs` and `/redoc`, which need no sign-in | `true` |
+| `RAG_PROCESSOR_METRICS_ENABLED` | Serve Prometheus metrics at `/metrics`, which needs no sign-in; see [Operations](operations.md#monitoring) | `true` |
 
 The API does not start when authentication is on and `RAG_PROCESSOR_CLOUDFLARE_TEAM_DOMAIN` (a host name, without
 `https://`) or `RAG_PROCESSOR_CLOUDFLARE_AUDIENCE_TAG` is missing.
@@ -145,10 +146,19 @@ itself and adds the same warning.
 
 ## Error reporting
 
-Set `SENTRY_DSN` and install the `monitoring` extra to report unhandled errors and error log entries to Sentry.
-`SENTRY_ENVIRONMENT`, `SENTRY_RELEASE`, `SENTRY_TRACES_SAMPLE_RATE` and `SENTRY_PROFILES_SAMPLE_RATE` (both `0.1` by
-default) are optional. These names are read from environment variables only, not from `.env`. Request bodies, query
-strings, cookies and tokens are not sent.
+Set `SENTRY_DSN` to report unhandled errors and error log entries of the API and the workers to Sentry, or a server
+that speaks its protocol. The Docker image includes the SDK; without Docker, run
+`uv sync --extra api --extra monitoring`. `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE`, `SENTRY_TRACES_SAMPLE_RATE` and
+`SENTRY_PROFILES_SAMPLE_RATE` (both `0.1` by default) are optional. Docker Compose passes these names on from `.env`;
+without Docker they are read from environment variables only.
+
+What is left out of a report:
+
+- request bodies, query strings, cookies, tokens and local variables;
+- the fields of a log line, except `job_id`, `batch_id`, `error_code`, `pipeline`, `status` and `queue`;
+- e-mail addresses, which are replaced by `[email]`;
+- any exception text that names a file, unless the file is one the service named itself; while a worker runs a job,
+  the uploader's file name and e-mail address are masked wherever they appear.
 
 ## Examples
 
@@ -178,7 +188,7 @@ or in your shell:
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `LOG_LEVEL` | Log level of the API and worker | `INFO`, `WARNING` in production |
+| `LOG_LEVEL` | Log level of the API and workers | `INFO`, `WARNING` in production |
 | `JSON_LOGS` | JSON logs. Always on in production | `false` |
 | `REDIS_PASSWORD` | Redis password. Required in production | `redispassword` |
 | `ENQUEUE_ENABLED` | Queue uploads for the worker | `true` |
@@ -187,7 +197,9 @@ or in your shell:
 | `CLOUDFLARE_TEAM_DOMAIN`, `CLOUDFLARE_AUDIENCE_TAG` | Cloudflare Access. Required in production | empty |
 | `CORS_ALLOWED_ORIGINS` | Trusted origins in production, as a JSON array | `[]` |
 | `RATE_LIMIT_TRUSTED_PROXIES`, `FORWARDED_ALLOW_IPS` | Proxy networks in production; see [Rate limiting](#rate-limiting) | `172.16.0.0/12` |
-| `PREPARE_DOC_*`, `PREPARE_AUDIO_*` | Passed to the worker; see [Downstream services](#downstream-services) | see above |
+| `PREPARE_DOC_*`, `PREPARE_AUDIO_*` | Passed to the workers; see [Downstream services](#downstream-services) | see above |
+| `SENTRY_*` | Error reporting of the app and the workers; see [Error reporting](#error-reporting) | off |
+| `WORKER_REPLICAS`, `PRIORITY_WORKER_REPLICAS` | Workers for all priorities, and for high priority only; see [Operations](operations.md#workers) | `2`, `1` |
 | `APP_PORT`, `FRONTEND_PORT`, `REDIS_PORT` | Ports on the host | `8000`, `3000`, `6379` |
 
 "In production" means started with `docker-compose.prod.yml`, where the frontend port defaults to `80`.

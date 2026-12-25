@@ -1,0 +1,21 @@
+# Example Prometheus configuration for the gateway's GET /metrics.
+#
+# Prometheus has to be on the stack's own network: the frontend's nginx does not
+# forward /metrics. See docs/guides/operations.md for the commands.
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: rag-processor
+    metrics_path: /metrics
+    # Every gateway replica, found through the service name. A plain
+    # static_configs target would reach a different replica at each scrape.
+    dns_sd_configs:
+      - names: [app]
+        type: A
+        port: 8000
