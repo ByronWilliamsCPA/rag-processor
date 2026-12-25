@@ -1388,10 +1388,16 @@ class Load:
                     followers.append(asyncio.create_task(follow))
                 await asyncio.gather(*followers)
             finally:
-                health.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await health
+                await self._stop(health, "health")
                 self.sessions -= 1
+
+    async def _stop(self, task: asyncio.Task[None], what: str) -> None:
+        """End a task that runs until told to, and count what it died of."""
+        task.cancel()
+        # Unlike awaiting the task, this does not swallow our own cancellation.
+        for result in await asyncio.gather(task, return_exceptions=True):
+            if isinstance(result, Exception):
+                self.errors[f"{what}: {type(result).__name__}"] += 1
 
     def _client(self, headers: dict[str, str]) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -1551,9 +1557,7 @@ class Load:
                     self.errors["websocket: event missed"] += missed
         finally:
             if socket_task is not None:
-                socket_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await socket_task
+                await self._stop(socket_task, "websocket")
 
     async def _listen(
         self,
@@ -1624,9 +1628,10 @@ class Load:
             self.errors[f"websocket: HTTP {exc.response.status_code}"] += 1
         except (OSError, TimeoutError, WebSocketException) as exc:
             self.errors[f"websocket: {type(exc).__name__}"] += 1
-        # Only reached when the connection is lost: the panel polls on.
-        link.connected = False
-        wake.set()
+        finally:
+            # The panel polls every 5 s again if the connection is lost.
+            link.connected = False
+            wake.set()
 
 
 @dataclass
