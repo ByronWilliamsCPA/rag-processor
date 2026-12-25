@@ -164,8 +164,8 @@ not mean that the result contains recognised text.
 
 A long wait in **Queued** can be normal. The files ahead of yours are processed first, and the
 service allows about 45 minutes for one document and two hours for one recording before it
-gives up. Documents do not wait for recordings, but a recording can wait for hours behind other
-recordings. If nothing changes for much longer than that, tell your operator.
+gives up. Long recordings do not stop documents from being processed, but a recording can wait
+for hours behind other recordings. If nothing changes for much longer than that, tell your operator.
 
 ### Warnings
 

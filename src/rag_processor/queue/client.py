@@ -67,8 +67,14 @@ def queues_for(
     ]
 
 
-# Every queue there is. Whatever lists queues takes them from here: the sweeper
-# would fail a job that waits in a queue it does not know as lost.
+# Every queue there is.
+# #CRITICAL: Data Integrity: whatever lists queues must take them from here. The
+# sweeper fails a job that waits or runs in a queue it does not know as lost.
+# #VERIFY: test_unstarted_jobs.py puts a job in each queue in every way RQ holds one.
+# #EDGE: Concurrency: a gateway of an earlier release does not know the queues for
+# recordings and would take a job in them for lost. While one of this release also
+# runs, its sweeper clears that mark on every pass, long before the grace period.
+# #VERIFY: docs/guides/operations.md, "Upgrading", covers going back a release.
 ALL_QUEUES = tuple(queues_for())
 
 

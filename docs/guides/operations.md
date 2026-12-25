@@ -33,9 +33,9 @@ to keep it.
 A worker handles one job at a time and stays busy while it waits for a transcription, which can take two hours. So
 that recordings cannot hold up documents, they wait in queues of their own (`recordings-high`, `recordings-default`
 and `recordings-low`, beside `high`, `default` and `low` for documents), and `worker-documents` takes nothing from
-them. A document therefore never waits for a recording, however many there are, as long as that worker runs. It can
-still wait for other documents: while both general workers transcribe, normal and low priority documents are handled
-by `worker-documents` alone. Raise `DOCUMENT_WORKER_REPLICAS` for more of them at once. With
+them. So as long as that worker runs, documents keep being processed however many recordings are waiting or running.
+They can still wait for each other: while both general workers transcribe, normal and low priority documents are
+handled by `worker-documents` alone, one at a time. Raise `DOCUMENT_WORKER_REPLICAS` for more of them at once. With
 `DOCUMENT_WORKER_REPLICAS=0`, two long recordings occupy both general workers again.
 
 To process more recordings at once, raise `WORKER_REPLICAS`. Prepare-Audio is sent at most as many at once as there
@@ -64,8 +64,10 @@ alone. To keep documents moving, run at least two workers, one of them with `--n
   until new workers run, and `RagProcessorQueueHasNoWorker` fires for the `recordings-*` queues meanwhile.
 - Jobs that are already queued stay where they are and are processed. Recordings among them are in `high`, `default`
   or `low`, so `worker-documents` may take one of them.
-- Before going back to an older release, wait until no recording is queued. An older release does not look in the
-  `recordings-*` queues, and a recording left there may stay queued for good. This shows the lengths:
+- Before going back to an older release, wait until no recording is queued or running. An older release does not look
+  in the `recordings-*` queues. A recording left there is not processed: a release that checks for jobs no worker
+  claimed marks it failed (`not_started`) after some minutes, and it can be retried; an earlier one leaves it queued.
+  This shows how many are queued:
 
   ```bash
   docker compose exec app python -c \
@@ -172,7 +174,8 @@ with `worker_lost` about three minutes after the start. The job counters go back
 Prometheus reads a counter that went down as one that started again from zero, so the job alerts can fire once after a
 restore.
 
-Restore the whole Redis directory, as above, not single files from it.
+Restore the whole Redis directory, as above, not single files from it, into the release the backup was made with or a
+newer one. An older release does not look in the `recordings-*` queues.
 
 ## Monitoring
 

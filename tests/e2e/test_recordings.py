@@ -11,7 +11,6 @@ from __future__ import annotations
 import re
 import shlex
 import uuid
-from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -197,7 +196,7 @@ def deployment(
             audio.release_all()
             for process in reversed(processes):
                 process.stop()
-            with address.client() as client, suppress(OSError):
+            with address.client() as client:
                 client.flushdb()
 
 

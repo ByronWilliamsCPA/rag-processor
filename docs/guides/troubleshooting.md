@@ -250,8 +250,8 @@ instead. A refused file is not stored and does not appear in the batch.
 - **Queued** (○)
 
   Your file is waiting behind other files. A recording can wait for hours behind other long
-  recordings, and behind documents of the same or a higher priority. A document does not wait
-  for recordings, as long as your operator runs the workers as delivered.
+  recordings, and behind documents of the same or a higher priority. Recordings do not stop
+  documents from being processed, as long as your operator runs the workers as delivered.
   If nothing moves for hours, processing may have stopped. Tell your operator. A file that has
   dropped out of the queue is not left like this: it is marked **Failed**, usually within
   minutes, and you can retry it.
