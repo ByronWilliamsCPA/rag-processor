@@ -24,6 +24,10 @@ def _errors(tmp_path: Path, source: str) -> list[str]:
     [
         pytest.param("self._evict_oldest_if_over_cap()", id="des-inside-oldest"),
         pytest.param("router.includes(x)\ntree.nodes()", id="des-inside-words"),
+        pytest.param("query.sort_desc(x)\nshow.add_description(x)", id="des-as-prefix"),
+        pytest.param(
+            "generator.set_seed(1)\nbatch.cast_column(x)", id="ordinary-words"
+        ),
         pytest.param("import random\nrandom.seed(1)", id="seed-is-not-the-cipher"),
         pytest.param("import typing\ntyping.cast(int, x)", id="cast-is-not-cast5"),
         pytest.param(
@@ -75,10 +79,14 @@ SEED(key)
             "seed",
         ),
         ("pyDes.triple_des(key)", "triple_des"),
+        ("lib.EVP_des_ede3_cbc()", "des"),
+        ("legacy.blowfish_encrypt(data)", "blowfish"),
         ("import hashlib\nhashlib.md5(b'x')", "md5"),
         ("from hashlib import md5\nmd5(b'x')", "md5"),
         ("import hashlib\nhashlib.new('md5')", "md5"),
         ("import hashlib\nhashlib.new(name='md5')", "md5"),
+        ("from Crypto import Hash\nHash.new('md5')", "md5"),
+        ("from Cryptodome import Cipher\nCipher.new('seed', key)", "seed"),
         ("import hmac\nhmac.new(key, message, digestmod='md5')", "md5"),
         (
             "from cryptography.hazmat.primitives import hashes\nhashes.MD5()",

@@ -109,6 +109,19 @@ def _find_algorithm(names: list[str], prohibited: set[str]) -> str | None:
     return next((n for n in names if n.replace("_", "") in prohibited), None)
 
 
+def _find_cipher(names: list[str], prohibited: set[str]) -> str | None:
+    """Return the first prohibited cipher that is a name or a word in a name.
+
+    Wrappers and bindings put the cipher among other words, as in
+    ``EVP_des_ede3_cbc``. Words are only the parts between underscores, so
+    ``oldest`` still does not count.
+    """
+    if whole := _find_algorithm(names, prohibited):
+        return whole
+    words = [w for name in names for w in name.split("_")]
+    return _find_algorithm(words, prohibited - AMBIGUOUS_CIPHERS)
+
+
 class FipsCodeVisitor(ast.NodeVisitor):
     """AST visitor to detect FIPS-incompatible code patterns."""
 
@@ -165,23 +178,35 @@ class FipsCodeVisitor(ast.NodeVisitor):
 
         if library == "hashlib":
             self._check_hashlib(node, function, requested)
-        elif library in CRYPTO_LIBRARIES:
-            if cipher := _find_algorithm(full_name, NON_FIPS_CIPHERS):
-                self._report_cipher(node, cipher)
-            elif algorithm := _find_algorithm(full_name, NON_FIPS_HASHES):
-                self._add(
-                    node,
-                    "error",
-                    "hash",
-                    f"Non-FIPS algorithm: {algorithm}",
-                    "Use FIPS-approved algorithms (AES, SHA-256, etc.)",
-                )
-        elif cipher := _find_algorithm(
-            [function], NON_FIPS_CIPHERS - AMBIGUOUS_CIPHERS
-        ):
-            self._report_cipher(node, cipher)
         else:
-            for algorithm in sorted(requested & (NON_FIPS_HASHES | NON_FIPS_CIPHERS)):
+            self._check_call(node, full_name, requested)
+
+        self.generic_visit(node)
+
+    def _check_call(
+        self, node: ast.Call, full_name: list[str], requested: set[str]
+    ) -> None:
+        """Check a call that does not go through ``hashlib``.
+
+        Inside a crypto library every part of the name is an algorithm name.
+        Elsewhere only the function itself counts, and not if its name has an
+        ordinary meaning too.
+        """
+        hash_name = None
+        if full_name[0] in CRYPTO_LIBRARIES:
+            cipher = _find_cipher(full_name, NON_FIPS_CIPHERS)
+            hash_name = _find_algorithm(full_name, NON_FIPS_HASHES)
+        else:
+            cipher = _find_cipher(full_name[-1:], NON_FIPS_CIPHERS - AMBIGUOUS_CIPHERS)
+
+        if cipher:
+            self._report_cipher(node, cipher)
+            return
+
+        # An algorithm may also be passed to new() as a string.
+        named = [hash_name] if hash_name else sorted(requested)
+        for algorithm in named:
+            if algorithm in NON_FIPS_HASHES | NON_FIPS_CIPHERS:
                 self._add(
                     node,
                     "error",
@@ -189,8 +214,6 @@ class FipsCodeVisitor(ast.NodeVisitor):
                     f"Non-FIPS algorithm: {algorithm}",
                     "Use FIPS-approved algorithms (AES, SHA-256, etc.)",
                 )
-
-        self.generic_visit(node)
 
     def _check_hashlib(
         self, node: ast.Call, function: str, requested: set[str]
