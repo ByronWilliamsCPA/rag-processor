@@ -1,114 +1,42 @@
-# Pipeline Configuration
-# This file maps file classifications to processing pipelines
-# and configures external pipeline service endpoints.
-
-# Version of the config schema
-version: "1.0"
-
-# Default timeout for pipeline HTTP requests (in seconds)
-default_timeout: 30
-
-# Default retry configuration
-default_retries:
-  max_attempts: 3
-  backoff_multiplier: 2.0
-  initial_delay: 1.0
-  max_delay: 60.0
-
-# Pipeline definitions
+# Downstream services that process uploaded files.
 #
-# Only `transcription` maps to a real service today: audio-processor
-# (Prepare-Audio), `POST /api/v1/process` (multipart `file` plus form fields),
-# authenticated with an `X-API-Key` header, health at `/health`. Note that the
-# `auth.type: bearer` below does not match that header; nothing in this repo
-# calls these endpoints yet (`_run_pipeline` is a no-op), so fix the auth shape
-# when the real handoff is wired.
+# Each entry under `pipelines` is a value of the Pipeline enum (models/job.py).
+# ${VAR:-default} is replaced from the environment when the service starts.
 #
-# `ocr`, `doc_processing` and `fusion` are PLACEHOLDERS. No service in the
-# current pipeline design (Prepare-Doc, Unify, Chunk) exposes these endpoints.
-# They are pending the Unify and Prepare-Doc contracts and must not be treated
-# as real endpoints.
+#   url          Base URL of the service. Empty means "not set up": files for it
+#                are stored and their jobs fail with `pipeline_not_configured`.
+#   api_key_env  Name of the environment variable that holds the API key, sent as
+#                `X-API-Key`. Never put the key itself in this file.
+#   timeout      Seconds one job may take in total, including retries and waiting.
+#   retries      Only for temporary failures: no connection, HTTP 429 and 5xx.
+#   options      Extra request parameters, passed to the service unchanged.
+
 pipelines:
-  # PLACEHOLDER: no matching service in the current pipeline design.
-  ocr:
-    name: "OCR Pipeline"
-    description: "Optical character recognition for scanned documents and images"
-    url: "${OCR_PIPELINE_URL:-http://localhost:8001/api/v1/ocr}"
-    timeout: 120
-    auth:
-      type: "bearer"
-      token_env: "OCR_PIPELINE_TOKEN"
-    health_check:
-      enabled: true
-      path: "/health"
-      interval: 60
+  # Prepare-Doc (image-preprocessing-detector): POST /process, answers when done.
+  # Accepts PDF, PNG, JPEG, TIFF, WebP and BMP. No service accepts Office files,
+  # GIF or plain text yet.
+  ocr: &prepare_doc
+    name: "Prepare-Doc"
+    url: "${PREPARE_DOC_URL:-}"
+    api_key_env: "PREPARE_DOC_API_KEY"
+    timeout: 900
     retries:
       max_attempts: 3
+      initial_delay: 2.0
       backoff_multiplier: 2.0
+      max_delay: 60.0
+  doc_processing: *prepare_doc
 
+  # Prepare-Audio (audio-processor): POST /api/v1/process, then poll for the result.
   transcription:
-    name: "Transcription Pipeline"
-    description: "Audio and video transcription using speech-to-text"
-    url: "${TRANSCRIPTION_PIPELINE_URL:-http://localhost:8002/api/v1/process}"
-    timeout: 300
-    auth:
-      type: "bearer"
-      token_env: "TRANSCRIPTION_PIPELINE_TOKEN"
-    health_check:
-      enabled: true
-      path: "/health"
-      interval: 60
+    name: "Prepare-Audio"
+    url: "${PREPARE_AUDIO_URL:-}"
+    api_key_env: "PREPARE_AUDIO_API_KEY"
+    timeout: 7200
     retries:
-      max_attempts: 2
-      backoff_multiplier: 3.0
-
-  # PLACEHOLDER: no matching service in the current pipeline design.
-  doc_processing:
-    name: "Document Processing Pipeline"
-    description: "Text extraction from born-digital documents"
-    url: "${DOC_PROCESSING_PIPELINE_URL:-http://localhost:8003/api/v1/extract}"
-    timeout: 60
-    auth:
-      type: "bearer"
-      token_env: "DOC_PROCESSING_PIPELINE_TOKEN"
-    health_check:
-      enabled: true
-      path: "/health"
-      interval: 60
-    retries:
-      max_attempts: 3
+      max_attempts: 5
+      initial_delay: 2.0
       backoff_multiplier: 2.0
-
-  # PLACEHOLDER: no matching service in the current pipeline design.
-  fusion:
-    name: "Multi-Modal Fusion Pipeline"
-    description: "Combines results from multiple pipelines for complex documents"
-    url: "${FUSION_PIPELINE_URL:-http://localhost:8004/api/v1/fuse}"
-    timeout: 180
-    auth:
-      type: "bearer"
-      token_env: "FUSION_PIPELINE_TOKEN"
-    health_check:
-      enabled: true
-      path: "/health"
-      interval: 60
-    retries:
-      max_attempts: 2
-      backoff_multiplier: 2.0
-
-# File classification to pipeline routing
-# Maps file classifications to their target pipelines
-routing:
-  scanned_pdf: ocr
-  born_digital_pdf: doc_processing
-  image: ocr
-  audio: transcription
-  video: transcription
-  document: doc_processing
-  # unknown files are not routed to any pipeline
-
-# Rate limiting for pipeline calls
-rate_limiting:
-  enabled: true
-  requests_per_minute: 100
-  burst_size: 20
+      max_delay: 60.0
+    options:
+      language: "${PREPARE_AUDIO_LANGUAGE:-en}"

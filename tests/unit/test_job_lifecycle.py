@@ -41,10 +41,14 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture
-def store() -> Iterator[RedisStore]:
-    """In-memory store that the job functions use during the test."""
+def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[RedisStore]:
+    """In-memory store that the job functions use, with a pipeline that succeeds."""
+    monkeypatch.setattr(settings, "result_dir", str(tmp_path))
     fake_store = RedisStore(redis_client=fakeredis.FakeRedis(decode_responses=True))
-    with patch.object(jobs_module, "get_redis_store", return_value=fake_store):
+    with (
+        patch.object(jobs_module, "get_redis_store", return_value=fake_store),
+        patch.object(jobs_module, "run_pipeline", return_value="trace/results"),
+    ):
         yield fake_store
 
 
@@ -221,7 +225,7 @@ class TestEvents:
     ) -> None:
         batch, (_, job) = _save_batch(store, JobStatus.COMPLETED, JobStatus.QUEUED)
 
-        with patch.object(jobs_module, "_run_pipeline", side_effect=OSError("disk")):
+        with patch.object(jobs_module, "run_pipeline", side_effect=OSError("disk")):
             jobs_module.process_job_task(str(job.job_id))
 
         failed, finished = _events(event_redis, batch)[-2:]
@@ -236,7 +240,7 @@ class TestEvents:
     ) -> None:
         batch, (job,) = _save_batch(store, JobStatus.QUEUED)
 
-        with patch.object(jobs_module, "_run_pipeline", side_effect=OSError("disk")):
+        with patch.object(jobs_module, "run_pipeline", side_effect=OSError("disk")):
             jobs_module.process_job_task(str(job.job_id))
 
         assert _events(event_redis, batch)[-1]["event_type"] == "batch_failed"
@@ -263,31 +267,38 @@ class TestClaim:
     ) -> None:
         _, (job,) = _save_batch(store, status)
 
-        with patch.object(jobs_module, "_run_pipeline") as run:
+        with patch.object(jobs_module, "run_pipeline") as run:
             result = jobs_module.process_job_task(str(job.job_id))
 
         assert result["status"] == "skipped"
         run.assert_not_called()
 
-    def test_result_is_ignored_after_job_was_failed(self, store: RedisStore) -> None:
+    def test_result_is_ignored_after_job_was_failed(
+        self, store: RedisStore, tmp_path: Path
+    ) -> None:
         _, (job,) = _save_batch(store, JobStatus.QUEUED)
 
-        def swept_while_running(_job: Job) -> None:
-            store.update_job_status(job.job_id, status="failed")
+        results = tmp_path / "trace" / "results"
 
-        with patch.object(jobs_module, "_run_pipeline", swept_while_running):
+        def swept_while_running(_job: Job) -> str:
+            results.mkdir(parents=True)
+            store.update_job_status(job.job_id, status="failed")
+            return "trace/results"
+
+        with patch.object(jobs_module, "run_pipeline", swept_while_running):
             result = jobs_module.process_job_task(str(job.job_id))
 
         assert result["status"] == "skipped"
         stored = store.get_job(job.job_id)
         assert stored is not None
         assert stored.status is JobStatus.FAILED
+        assert not results.exists()
 
     def test_timeout_has_its_own_code(self, store: RedisStore) -> None:
         _, (job,) = _save_batch(store, JobStatus.QUEUED)
 
         with patch.object(
-            jobs_module, "_run_pipeline", side_effect=JobTimeoutException("600s")
+            jobs_module, "run_pipeline", side_effect=JobTimeoutException("600s")
         ):
             jobs_module.process_job_task(str(job.job_id))
 
@@ -304,7 +315,7 @@ class TestStaleJobs:
         # SystemExit is not an Exception, so nothing in the task handles it,
         # just as nothing runs after a real kill.
         with (
-            patch.object(jobs_module, "_run_pipeline", side_effect=SystemExit),
+            patch.object(jobs_module, "run_pipeline", side_effect=SystemExit),
             pytest.raises(SystemExit),
         ):
             jobs_module.process_job_task(str(job.job_id))
@@ -317,7 +328,8 @@ class TestStaleJobs:
         self._kill_worker_during(store, job)
 
         assert jobs_module.fail_stale_jobs() == 0, "deadline has not passed"
-        later = time.time() + jobs_module.JOB_TIMEOUT_SECONDS + 61
+        limit = jobs_module._job_timeout(job) + jobs_module.LOST_JOB_GRACE_SECONDS
+        later = time.time() + limit + 1
         with patch.object(jobs_module.time, "time", return_value=later):
             assert jobs_module.fail_stale_jobs() == 1
             assert jobs_module.fail_stale_jobs() == 0, "already handled"
@@ -361,13 +373,13 @@ class TestStaleJobs:
         assert stored is not None
         assert stored.status is JobStatus.FAILED
 
-    @pytest.mark.parametrize("outcome", [None, OSError("disk")])
+    @pytest.mark.parametrize("outcome", [["trace/results"], OSError("disk")])
     def test_finished_job_is_no_longer_active(
-        self, store: RedisStore, outcome: Exception | None
+        self, store: RedisStore, outcome: Exception | list[str]
     ) -> None:
         _, (job,) = _save_batch(store, JobStatus.QUEUED)
 
-        with patch.object(jobs_module, "_run_pipeline", side_effect=outcome):
+        with patch.object(jobs_module, "run_pipeline", side_effect=outcome):
             jobs_module.process_job_task(str(job.job_id))
 
         assert store._redis.zcard(ACTIVE_JOBS_KEY) == 0
@@ -407,7 +419,7 @@ class TestJobApi:
 
     def test_failed_job_explains_itself(self, store: RedisStore) -> None:
         batch, (job,) = _save_batch(store, JobStatus.QUEUED)
-        with patch.object(jobs_module, "_run_pipeline", side_effect=OSError("disk")):
+        with patch.object(jobs_module, "run_pipeline", side_effect=OSError("disk")):
             jobs_module.process_job_task(str(job.job_id))
         batch.created_by_email = "dev@localhost"
         store.save_batch(batch)

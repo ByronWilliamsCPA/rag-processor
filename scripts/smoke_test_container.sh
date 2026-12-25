@@ -44,7 +44,7 @@ docker run -d --name "${prefix}-redis" --network host redis:7-alpine \
 docker run -d --name "${prefix}-app" "${common[@]}" "$image" \
   uvicorn rag_processor.main:app --host 127.0.0.1 --port "$port" >/dev/null
 docker run -d --name "${prefix}-worker" "${common[@]}" "$image" \
-  rq worker high default low --url "redis://127.0.0.1:${redis_port}/0" >/dev/null
+  python -m rag_processor.queue.worker >/dev/null
 
 echo "Waiting for the gateway"
 for _ in $(seq 1 30); do

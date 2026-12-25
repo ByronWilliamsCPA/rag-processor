@@ -33,6 +33,7 @@ from rag_processor.api.user import router as user_router
 from rag_processor.auth.cloudflare import CloudflareAuthMiddleware
 from rag_processor.core.config import settings
 from rag_processor.core.exceptions import ProjectBaseError, http_status_for
+from rag_processor.core.pipeline_config import get_pipeline_config
 from rag_processor.core.redis import close_redis_pools
 from rag_processor.middleware import (
     CorrelationMiddleware,
@@ -97,6 +98,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Only a deployment that queues jobs can have jobs to recover.
     sweeper = StaleJobSweeper(settings.stale_job_sweep_interval_seconds)
     if settings.enqueue_enabled:
+        # Fail at startup, not on the first upload, if the file is missing or broken.
+        get_pipeline_config()
         sweeper.start()
 
     yield

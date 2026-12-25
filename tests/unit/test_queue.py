@@ -118,6 +118,15 @@ class TestRedisStore:
         loaded = self.store.get_job(uuid4())
         assert loaded is None
 
+    def test_partial_records_read_as_not_found(self) -> None:
+        """A record that lost fields is ignored instead of breaking reads."""
+        job_id, batch_id = uuid4(), uuid4()
+        self.store._redis.hset(f"job:{job_id}", "status", "failed")
+        self.store._redis.hset(f"batch:{batch_id}", "status", "failed")
+
+        assert self.store.get_job(job_id) is None
+        assert self.store.get_batch(batch_id) is None
+
     def test_update_job_status(self) -> None:
         """Test updating job status fields."""
         batch_id = uuid4()
@@ -761,7 +770,10 @@ class TestJobFunctions:
         )
         self.store.save_job(job)
 
-        with patch("rag_processor.queue.jobs.get_redis_store", return_value=self.store):
+        with (
+            patch("rag_processor.queue.jobs.get_redis_store", return_value=self.store),
+            patch("rag_processor.queue.jobs.run_pipeline", return_value="t/results"),
+        ):
             from rag_processor.queue.jobs import process_job_task
 
             result = process_job_task(str(job.job_id))

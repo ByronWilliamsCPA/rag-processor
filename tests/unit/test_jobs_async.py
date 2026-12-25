@@ -148,7 +148,7 @@ class TestProcessJobTaskFailure:
                 return_value=self.store,
             ),
             patch(
-                "rag_processor.queue.jobs._run_pipeline",
+                "rag_processor.queue.jobs.run_pipeline",
                 side_effect=RuntimeError("pipeline boom"),
             ),
         ):
@@ -178,9 +178,15 @@ class TestProcessJobTaskFailure:
         self.store.save_batch(batch)
         self.store.save_job(job)
 
-        with patch(
-            "rag_processor.queue.jobs.get_redis_store",
-            return_value=self.store,
+        with (
+            patch(
+                "rag_processor.queue.jobs.get_redis_store",
+                return_value=self.store,
+            ),
+            patch(
+                "rag_processor.queue.jobs.run_pipeline",
+                return_value="trace/01-preprocessed",
+            ),
         ):
             from rag_processor.queue.jobs import process_job_task
 
@@ -190,6 +196,7 @@ class TestProcessJobTaskFailure:
         stored = self.store.get_job(job.job_id)
         assert stored is not None
         assert stored.status == JobStatus.COMPLETED
+        assert stored.result_path == "trace/01-preprocessed"
 
     def test_skips_when_parent_batch_missing(self) -> None:
         # Orphan-race guard: a job whose parent batch was deleted (e.g. by
@@ -239,7 +246,7 @@ class TestProcessJobTaskFailure:
                 return_value=failing_store,
             ),
             patch(
-                "rag_processor.queue.jobs._run_pipeline",
+                "rag_processor.queue.jobs.run_pipeline",
                 side_effect=RuntimeError("pipeline boom"),
             ),
         ):

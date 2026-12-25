@@ -522,6 +522,11 @@
             "format": "uuid",
             "title": "Batch Id"
           },
+          "trace_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Trace Id"
+          },
           "filename": {
             "type": "string",
             "title": "Filename"
@@ -612,6 +617,7 @@
         "required": [
           "job_id",
           "batch_id",
+          "trace_id",
           "filename",
           "file_type",
           "file_size_bytes",
@@ -621,7 +627,7 @@
           "created_at"
         ],
         "title": "JobDetailResponse",
-        "description": "Response model for job details.\n\nAttributes:\n    job_id (UUID): Unique job identifier.\n    batch_id (UUID): Parent batch identifier.\n    filename (str): Original filename.\n    file_type (str): MIME type of the file.\n    file_size_bytes (int): Size in bytes.\n    classification (FileClassification): File classification.\n    pipeline (Pipeline): Target processing pipeline.\n    status (JobStatus): Current job status.\n    error_code (str | None): Machine-readable failure reason.\n    error_message (str | None): Error message if failed.\n    suggested_action (str | None): What the user can do about the failure.\n    retry_count (int): Number of retry attempts.\n    created_at (str): When the job was created.\n    started_at (str | None): When processing started.\n    completed_at (str | None): When processing completed."
+        "description": "Response model for job details.\n\nAttributes:\n    job_id (UUID): Unique job identifier.\n    batch_id (UUID): Parent batch identifier.\n    trace_id (UUID): Identifies the processing run in the logs of every service.\n    filename (str): Original filename.\n    file_type (str): MIME type of the file.\n    file_size_bytes (int): Size in bytes.\n    classification (FileClassification): File classification.\n    pipeline (Pipeline): Target processing pipeline.\n    status (JobStatus): Current job status.\n    error_code (str | None): Machine-readable failure reason.\n    error_message (str | None): Error message if failed.\n    suggested_action (str | None): What the user can do about the failure.\n    retry_count (int): Number of retry attempts.\n    created_at (str): When the job was created.\n    started_at (str | None): When processing started.\n    completed_at (str | None): When processing completed."
       },
       "JobResponse": {
         "properties": {
