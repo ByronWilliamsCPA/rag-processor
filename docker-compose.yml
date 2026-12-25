@@ -1,8 +1,6 @@
 # Docker Compose configuration for RAG Processor
 # Development and production-ready setup with common services
 
-version: '3.9'
-
 services:
   # =============================================================================
   # Application Service
@@ -14,9 +12,14 @@ services:
       args:
         BUILD_ENV: ${ENVIRONMENT:-development}
     image: rag_processor:${VERSION:-latest}
-    container_name: rag_processor-app
+    # Development: restart on changes under the mounted ./src
+    command: >
+      uvicorn rag_processor.main:app
+      --host 0.0.0.0 --port 8000
+      --reload --reload-dir /app/src
     ports:
-      - "${APP_PORT:-8000}:8000"
+      # Loopback only: authentication is off by default in this stack.
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
     environment:
       # Core settings. Application code reads configuration via the
       # RAG_PROCESSOR_ env prefix (see core/config.py); the unprefixed names
@@ -26,12 +29,6 @@ services:
       JSON_LOGS: ${JSON_LOGS:-false}
       RAG_PROCESSOR_LOG_LEVEL: ${LOG_LEVEL:-INFO}
       RAG_PROCESSOR_JSON_LOGS: ${JSON_LOGS:-false}
-
-      # Database configuration. The default credential is a non-secret local
-      # development placeholder (overridden in real deployments via DATABASE_URL);
-      # trufflehog:ignore marks it so the secret scanner does not treat the dummy
-      # value as a leaked credential.
-      DATABASE_URL: ${DATABASE_URL:-postgresql://rag_processor:password@db:5432/rag_processor}  # trufflehog:ignore
 
       # Redis configuration. The app builds its Redis client from the discrete
       # RAG_PROCESSOR_REDIS_* settings (core/redis.py), NOT from REDIS_URL, so
@@ -50,9 +47,15 @@ services:
       # SENTRY_DSN: ${SENTRY_DSN:-}
       # SENTRY_ENVIRONMENT: ${ENVIRONMENT:-development}
 
-      # Cloudflare Access (authentication)
-      # CLOUDFLARE_TEAM_DOMAIN: ${CLOUDFLARE_TEAM_DOMAIN:-}
-      # CLOUDFLARE_AUDIENCE_TAG: ${CLOUDFLARE_AUDIENCE_TAG:-}
+      # Cloudflare Access (authentication). This development stack turns it off so
+      # `docker compose up` works without a Cloudflare account; every request is
+      # then the mock user dev@localhost. docker-compose.prod.yml forces it on.
+      RAG_PROCESSOR_CLOUDFLARE_ENABLED: ${CLOUDFLARE_ENABLED:-false}
+      RAG_PROCESSOR_CLOUDFLARE_TEAM_DOMAIN: ${CLOUDFLARE_TEAM_DOMAIN:-}
+      RAG_PROCESSOR_CLOUDFLARE_AUDIENCE_TAG: ${CLOUDFLARE_AUDIENCE_TAG:-}
+
+      # The dev frontend is served from another origin (port 3000).
+      RAG_PROCESSOR_CORS_ALLOWED_ORIGINS: '["http://localhost:${FRONTEND_PORT:-3000}"]'
 
     volumes:
       # Development: Mount source code for hot reload
@@ -63,12 +66,15 @@ services:
       - result-data:/data/results
 
     depends_on:
-      db:
-        condition: service_healthy
       redis:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health/live"]
+      # The slim image has no curl; use the interpreter that is there.
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live')
       interval: 30s
       timeout: 3s
       retries: 3
@@ -108,58 +114,27 @@ services:
       - rag_processor-network
 
 # =============================================================================
-  # Database Service (PostgreSQL)
-  # =============================================================================
-  db:
-    image: postgres:16-alpine
-    container_name: rag_processor-db
-    environment:
-      POSTGRES_DB: rag_processor
-      POSTGRES_USER: rag_processor
-      POSTGRES_PASSWORD: ${DB_PASSWORD:-password}
-      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=en_US.UTF-8"
-
-    volumes:
-      # Persistent data
-      - postgres-data:/var/lib/postgresql/data
-      # Init scripts (optional)
-      # - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init.sql:ro
-
-    ports:
-      - "${DB_PORT:-5432}:5432"
-
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U rag_processor"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
-
-    restart: unless-stopped
-
-    networks:
-      - rag_processor-network
-
-# =============================================================================
   # Redis Service (Job Queue + Caching)
   # =============================================================================
   redis:
     image: redis:7-alpine
     container_name: rag_processor-redis
-    # AOF persistence with everysec fsync for durability without performance hit
+    # AOF persistence with everysec fsync for durability without performance hit.
+    # noeviction: this instance holds the job queue and job state, so running out
+    # of memory must reject new uploads rather than silently drop queued jobs.
     command: >
       redis-server
       --appendonly yes
       --appendfsync everysec
       --requirepass ${REDIS_PASSWORD:-redispassword}
       --maxmemory 256mb
-      --maxmemory-policy allkeys-lru
+      --maxmemory-policy noeviction
 
     volumes:
       - redis-data:/data
 
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
 
     healthcheck:
       test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-redispassword}", "ping"]
@@ -220,6 +195,10 @@ services:
       redis:
         condition: service_healthy
 
+    # The image's HEALTHCHECK probes the web server, which a worker does not run.
+    healthcheck:
+      disable: true
+
     restart: unless-stopped
     user: "1000:1000"
 
@@ -247,8 +226,6 @@ services:
 # Volumes (Persistent Storage)
 # =============================================================================
 volumes:
-  postgres-data:
-    driver: local
   redis-data:
     driver: local
   upload-data:
@@ -270,21 +247,21 @@ networks:
 # Usage Instructions
 # =============================================================================
 # Development:
-#   docker-compose up -d
-#   docker-compose logs -f app
-#   docker-compose exec app bash
+#   docker compose up -d
+#   docker compose logs -f app
+#   docker compose exec app bash
 #
 # Production:
-#   docker-compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 #
 # Rebuild after dependency changes:
-#   docker-compose up -d --build
+#   docker compose up -d --build
 #
 # View logs:
-#   docker-compose logs -f
+#   docker compose logs -f
 #
 # Stop services:
-#   docker-compose down
+#   docker compose down
 #
 # Clean up (including volumes):
-#   docker-compose down -v
+#   docker compose down -v

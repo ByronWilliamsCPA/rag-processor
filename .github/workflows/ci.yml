@@ -84,11 +84,39 @@ jobs:
           path: frontend/playwright-report/
           retention-days: 7
 
+  container-smoke:
+    name: Container Smoke Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        with:
+          egress-policy: audit
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate compose files
+        env:
+          REDIS_PASSWORD: ci-validation-only
+          CLOUDFLARE_TEAM_DOMAIN: example.cloudflareaccess.com
+          CLOUDFLARE_AUDIENCE_TAG: ci-validation-only
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml config --quiet
+      - name: Build image
+        run: docker build --tag rag_processor:smoke .
+      - name: Run the image with Redis and a worker
+        run: scripts/smoke_test_container.sh rag_processor:smoke
+
   ci-gate:
     name: CI Gate
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [ci, playwright-e2e]
+    needs: [ci, playwright-e2e, container-smoke]
     if: always()
     steps:
       - name: Harden runner
@@ -100,6 +128,7 @@ jobs:
         env:
           CI_RESULT: ${{ needs.ci.result }}
           E2E_RESULT: ${{ needs.playwright-e2e.result }}
+          SMOKE_RESULT: ${{ needs.container-smoke.result }}
         run: |
           if [ "$CI_RESULT" != "success" ]; then
             echo "::error::CI Gate failed: CI result is $CI_RESULT"
@@ -107,6 +136,10 @@ jobs:
           fi
           if [ "$E2E_RESULT" != "success" ]; then
             echo "::error::CI Gate failed: Playwright E2E result is $E2E_RESULT"
+            exit 1
+          fi
+          if [ "$SMOKE_RESULT" != "success" ]; then
+            echo "::error::CI Gate failed: container smoke test result is $SMOKE_RESULT"
             exit 1
           fi
           echo "CI Gate passed"

@@ -94,7 +94,7 @@ frontend/
 
 ```bash
 # From project root
-docker-compose up frontend
+docker compose up frontend
 ```
 
 ### Production

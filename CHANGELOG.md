@@ -20,12 +20,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **docker**: the production image now starts. It was built without the `api` extra, so FastAPI and uvicorn were
+  missing, and without `libmagic`, which the app loads on import. CI now runs the image with Redis and a worker and
+  uploads a file (`scripts/smoke_test_container.sh`); before, it only built and scanned it.
+- **docker**: `docker-compose.prod.yml` is valid again. `frontend` and `db` sat outside `services`, so Compose rejected
+  the file. It also no longer mounts `./src` into production containers, publishes only the frontend, always enables
+  Cloudflare Access, and requires `REDIS_PASSWORD`, `CLOUDFLARE_TEAM_DOMAIN` and `CLOUDFLARE_AUDIENCE_TAG`.
+- **docker**: Redis uses `noeviction`. `allkeys-lru` could silently drop queued jobs and job state under memory pressure.
+- **docker**: the development stack works without a Cloudflare account, allows the frontend's origin, reloads on source
+  changes, has a health check that exists in the image, and listens on `127.0.0.1` only.
 - **config**: the `transcription` pipeline URL now points at audio-processor's real route, `POST /api/v1/process`
   (was `/api/v1/transcribe`). The `ocr`, `doc_processing` and `fusion` entries are marked as placeholders with no
   matching service in the current pipeline design.
 
 ### Security
 
+- **docker**: moved to the 2026-12-19 `python:3.12-slim` build and applied Debian updates, which clears every
+  HIGH or CRITICAL image finding that has a fix. `.trivyignore` became `.trivyignore.yaml` with expiry dates, and five
+  suppressions for fixed findings were dropped.
 - Dependencies: bumped filelock 4.7.0, soupsieve 4.1.6 and tornado 6.6.2 to clear 35 advisories that were failing the
   required CI Gate. Documented a time-limited exception for pillow 13.0.0 (CVE-2026-137940, no fixed release,
   unreachable here) and removed four suppressions for advisories that no longer apply.
@@ -48,6 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- **docker**: the unused PostgreSQL service. Nothing in the application connects to a database. An existing
+  `postgres-data` volume is left alone; remove it with `docker volume rm` if you do not need it.
 - ci(security): remove `codeql.yml` and `dependency-review.yml`; GitHub now
   bills Advanced Security (Code Security), so CodeQL code scanning, the
   dependency-review action, and SARIF ingestion into the Security tab no
@@ -297,6 +311,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **docker**: moved to the 2026-12-19 `python:3.12-slim` build and applied Debian updates, which clears every
+  HIGH or CRITICAL image finding that has a fix. `.trivyignore` became `.trivyignore.yaml` with expiry dates, and five
+  suppressions for fixed findings were dropped.
 - Bandit security linting
 - Safety dependency vulnerability scanning
 - Pre-commit hooks for security validation

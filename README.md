@@ -130,10 +130,10 @@ cd rag-processor
 cp .env.example .env
 
 # 3. Start all services
-docker-compose up -d
+docker compose up -d
 
 # 4. Check service status
-docker-compose ps
+docker compose ps
 ```
 
 ### Services
@@ -143,8 +143,7 @@ docker-compose ps
 | Gateway (FastAPI) | <http://localhost:8000> | API server with health endpoints |
 | Frontend (React) | <http://localhost:3000> | React UI with hot reload |
 | API Docs | <http://localhost:8000/docs> | Swagger UI |
-| PostgreSQL | localhost:5432 | Database |
-| Redis | localhost:6379 | Job queue and cache |
+| Redis | localhost:6379 | Job queue and job state |
 
 ### Verify Services
 
@@ -158,7 +157,7 @@ docker exec rag_processor-redis redis-cli -a redispassword ping
 # Expected: PONG
 
 # View worker logs
-docker-compose logs -f worker
+docker compose logs -f worker
 # Expected: "Listening on high, default, low"
 ```
 
@@ -168,7 +167,7 @@ docker-compose logs -f worker
 
 ```bash
 # Option 1: Run in Docker (uses mounted source)
-docker-compose up app
+docker compose up app
 
 # Option 2: Run locally (faster iteration)
 uv sync --all-extras
@@ -179,7 +178,7 @@ uv run uvicorn rag_processor.main:app --reload --host 0.0.0.0 --port 8000
 
 ```bash
 # Option 1: Run in Docker
-docker-compose up frontend
+docker compose up frontend
 
 # Option 2: Run locally (faster iteration)
 cd frontend
@@ -191,19 +190,32 @@ pnpm run dev
 
 ```bash
 # View logs for all services
-docker-compose logs -f
+docker compose logs -f
 
 # Restart a specific service
-docker-compose restart app
+docker compose restart app
 
 # Stop all services
-docker-compose down
+docker compose down
 
 # Stop and remove volumes (clean slate)
-docker-compose down -v
+docker compose down -v
 
 # Rebuild after dependency changes
-docker-compose up -d --build
+docker compose up -d --build
+
+# Check that an image really starts and processes a job
+docker build -t rag_processor:smoke . && scripts/smoke_test_container.sh rag_processor:smoke
+```
+
+### Production
+
+The development stack runs without authentication and listens on `127.0.0.1` only. The production override turns
+Cloudflare Access on, publishes only the frontend, and stops with an error if a required value is missing:
+
+```bash
+export REDIS_PASSWORD=... CLOUDFLARE_TEAM_DOMAIN=... CLOUDFLARE_AUDIENCE_TAG=...
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 ```
 
 ### Troubleshooting
@@ -212,7 +224,7 @@ docker-compose up -d --build
 |-------|----------|
 | Port 8000 in use | Change `APP_PORT` in `.env` |
 | Port 3000 in use | Change `FRONTEND_PORT` in `.env` |
-| Redis connection refused | Ensure Redis container is healthy: `docker-compose ps` |
+| Redis connection refused | Ensure Redis container is healthy: `docker compose ps` |
 | Database connection error | Wait for PostgreSQL to initialize (check logs) |
 
 ## Frontend Development
@@ -258,10 +270,10 @@ This creates typed API functions in `frontend/src/client/`.
 
 ```bash
 # Development (with hot reload)
-docker-compose up frontend
+docker compose up frontend
 
 # Production build
-docker-compose -f docker-compose.yml -f docker-compose.prod.yml up frontend
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up frontend
 ```
 
 ## Supply Chain Security

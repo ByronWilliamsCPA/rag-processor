@@ -1,0 +1,20 @@
+# Trivy vulnerability exceptions for the container scan.
+#
+# Every entry needs an `expired_at` revisit date no more than 90 days out; CI
+# rejects entries without one. When a date passes the finding comes back, so
+# reassess it: remove the entry if Debian has shipped a fix, or renew the date
+# with a current reason. Add an entry only for a finding someone has reviewed.
+vulnerabilities:
+  - id: CVE-2025-69720
+    statement: >-
+      ncurses buffer overflow, no Debian 13 fix as of 2026-12-25. ncurses comes
+      with the Python base image. The container runs a headless server with no
+      TTY, so no external input reaches terminal handling.
+    expired_at: 2027-03-20
+
+  - id: CVE-2026-9538
+    statement: >-
+      Archive::Tar memory use on a crafted header, fix deferred by Debian as of
+      2026-12-25. perl-base is required by dpkg and cannot be removed. Neither
+      the application nor its dependencies run perl.
+    expired_at: 2027-03-20
