@@ -1,0 +1,581 @@
+"""The estimate of how long a batch still needs, and when none is given.
+
+The queues and the worker registrations are written by RQ's own code on an
+in-memory Redis, so the estimate reads what it would read in service.
+"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING
+from unittest.mock import patch
+from uuid import uuid4
+
+import fakeredis
+import pytest
+from fastapi.testclient import TestClient
+from redis.exceptions import ConnectionError as RedisConnectionError
+from rq import Worker
+from rq.utils import now, utcformat
+
+from rag_processor.api import batch as batch_api
+from rag_processor.core.config import settings
+from rag_processor.main import app
+from rag_processor.models.batch import Batch, BatchStatus
+from rag_processor.models.job import Job, JobStatus, Pipeline, Priority
+from rag_processor.models.job_errors import JobErrorCode
+from rag_processor.pipelines import PipelineError
+from rag_processor.pipelines.outcome import PipelineResult
+from rag_processor.queue import estimate as estimate_module
+from rag_processor.queue import jobs as jobs_module
+from rag_processor.queue.client import QueueClient, run_id
+from rag_processor.queue.estimate import (
+    MIN_RUNS,
+    Entry,
+    Slot,
+    TimeRange,
+    estimate_time_remaining,
+    finish_range,
+    predict,
+    rounded,
+)
+from rag_processor.queue.redis_store import (
+    RUN_TIMES_KEPT,
+    RUN_TIMES_MAX_AGE_SECONDS,
+    RedisStore,
+    RunTime,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+PDF = "application/pdf"
+WAV = "audio/wav"
+MB = 1_000_000
+ALL = ("high", "default", "low")
+NOW = 1_000_000.0
+
+
+def _runs(*seconds: float, size: int = MB, age: float = 0) -> list[RunTime]:
+    return [RunTime(value, size, NOW - age) for value in seconds]
+
+
+class TestPredict:
+    def test_takes_the_range_of_recent_runs(self) -> None:
+        found = predict(_runs(10, 11, 12, 13, 14), MB, NOW)
+
+        assert found == TimeRange(pytest.approx(10.4), pytest.approx(13.6))
+
+    def test_says_nothing_from_too_few_runs(self) -> None:
+        assert predict(_runs(*[10] * (MIN_RUNS - 1)), MB, NOW) is None
+
+    def test_ignores_runs_of_files_of_another_size(self) -> None:
+        runs = [*_runs(*[10] * 4), *_runs(*[99] * 9, size=10 * MB)]
+
+        assert predict(runs, MB, NOW) is None
+        assert predict([*runs, *_runs(10, size=2 * MB)], MB, NOW) == TimeRange(10, 10)
+
+    def test_treats_small_files_as_alike(self) -> None:
+        assert predict(_runs(*[3] * 5, size=200), 90_000, NOW) == TimeRange(3, 3)
+
+    def test_ignores_runs_that_are_too_old(self) -> None:
+        old = _runs(*[10] * 9, age=RUN_TIMES_MAX_AGE_SECONDS + 1)
+
+        assert predict(old, MB, NOW) is None
+
+    def test_says_nothing_about_runs_that_differ_widely(self) -> None:
+        """Recordings of very different length, for example."""
+        assert predict(_runs(20, 25, 600, 3000, 4000), MB, NOW) is None
+
+    def test_tolerates_differences_of_a_second_or_two(self) -> None:
+        assert predict(_runs(0.2, 0.3, 0.5, 1.0, 1.5), MB, NOW) is not None
+
+
+def _slot(*queues: str, busy: float = 0, takes_more: bool = True) -> Slot:
+    return Slot(queues or ALL, TimeRange(busy, busy), takes_more)
+
+
+def _entry(seconds: float | None = 10, *, wanted: bool = True) -> Entry:
+    return Entry(None if seconds is None else TimeRange(seconds, seconds), wanted)
+
+
+class TestPlayingTheQueuesForward:
+    def test_one_worker_takes_the_jobs_in_turn(self) -> None:
+        found = finish_range([_slot()], {"default": [_entry(), _entry()]})
+
+        assert found == TimeRange(20, 20)
+
+    def test_two_workers_share_them(self) -> None:
+        found = finish_range([_slot(), _slot()], {"default": [_entry()] * 3})
+
+        assert found == TimeRange(20, 20)
+
+    def test_a_busy_worker_takes_its_next_job_later(self) -> None:
+        found = finish_range([_slot(busy=7)], {"default": [_entry()]})
+
+        assert found == TimeRange(17, 17)
+
+    def test_work_queued_ahead_is_counted(self) -> None:
+        queue = [_entry(30, wanted=False), _entry()]
+
+        assert finish_range([_slot()], {"default": queue}) == TimeRange(40, 40)
+
+    def test_higher_priority_work_goes_first(self) -> None:
+        queues = {"high": [_entry(30, wanted=False)], "default": [_entry()]}
+
+        assert finish_range([_slot()], queues) == TimeRange(40, 40)
+
+    def test_a_worker_of_one_queue_takes_nothing_else(self) -> None:
+        queues = {"high": [], "default": [_entry(), _entry()]}
+
+        found = finish_range([_slot("high"), _slot()], queues)
+
+        assert found == TimeRange(20, 20)
+
+    def test_nothing_is_said_behind_work_of_unknown_length(self) -> None:
+        queue = [_entry(None, wanted=False), _entry()]
+
+        assert finish_range([_slot()], {"default": queue}) is None
+
+    def test_unknown_work_further_back_does_not_matter(self) -> None:
+        queue = [_entry(), _entry(None, wanted=False)]
+
+        assert finish_range([_slot()], {"default": queue}) == TimeRange(10, 10)
+
+    def test_nothing_is_said_without_a_worker_for_the_queue(self) -> None:
+        assert finish_range([_slot("high")], {"default": [_entry()]}) is None
+        assert finish_range([], {"default": [_entry()]}) is None
+
+    def test_a_worker_told_to_stop_takes_nothing_more(self) -> None:
+        stopping = _slot(takes_more=False)
+
+        assert finish_range([stopping], {"default": [_entry()]}) is None
+        found = finish_range([stopping, _slot()], {"default": [_entry(), _entry()]})
+        assert found == TimeRange(20, 20)
+
+    def test_the_slow_and_the_quick_case_give_the_range(self) -> None:
+        queue = [Entry(TimeRange(10, 15), wanted=True)] * 2
+
+        assert finish_range([_slot()], {"default": queue}) == TimeRange(20, 30)
+
+    def test_what_is_still_running_counts(self) -> None:
+        found = finish_range([_slot()], {"default": []}, [TimeRange(3, 8)])
+
+        assert found == TimeRange(3, 8)
+
+    def test_rounding_widens_the_range(self) -> None:
+        assert rounded(TimeRange(1.9, 2.1)) == (1, 3)
+
+
+class System:
+    """The records, RQ's queues and RQ's workers, on one in-memory Redis."""
+
+    def __init__(self) -> None:
+        server = fakeredis.FakeServer()
+        self.redis = fakeredis.FakeRedis(server=server, decode_responses=True)
+        self.raw = fakeredis.FakeRedis(server=server)  # RQ needs bytes
+        self.store = RedisStore(redis_client=self.redis)
+        self.client = QueueClient(redis_client=self.raw)
+        self.jobs: dict[object, list[Job]] = {}
+
+    def worker(self, *queues: str) -> Worker:
+        worker = Worker(queues or ALL, connection=self.raw, name=uuid4().hex)
+        worker.register_birth()
+        return worker
+
+    def upload(
+        self,
+        count: int = 1,
+        *,
+        pipeline: Pipeline = Pipeline.DOC_PROCESSING,
+        mime: str = PDF,
+        size: int = MB,
+        priority: Priority = Priority.NORMAL,
+    ) -> Batch:
+        batch = Batch(created_by_email="dev@localhost", total_files=count)
+        jobs = [
+            Job(
+                batch_id=batch.batch_id,
+                filename=f"file-{number}",
+                file_path="/data/uploads/file",
+                file_type=mime,
+                file_size_bytes=size,
+                routed_to=pipeline,
+                priority=priority,
+            )
+            for number in range(count)
+        ]
+        jobs_module.enqueue_batch_jobs(batch, jobs)
+        self.jobs[batch.batch_id] = jobs
+        return batch
+
+    def ran(
+        self,
+        seconds: float,
+        *,
+        pipeline: Pipeline = Pipeline.DOC_PROCESSING,
+        mime: str = PDF,
+        size: int = MB,
+        times: int = MIN_RUNS,
+    ) -> None:
+        for _ in range(times):
+            self.store.record_run_time(pipeline.value, mime, size, seconds)
+
+    def start(self, worker: Worker, job: Job, *, elapsed: float = 0) -> None:
+        """Have a worker take a job, as if it had done so some time ago."""
+        run = run_id(job.job_id, job.trace_id)
+        for queue in self.client.queue_lists().values():
+            self.raw.lrem(queue[1], 1, run)
+        worker.set_state("busy")
+        worker.set_current_job_id(run)
+        deadline = (
+            self.store.server_time()
+            - elapsed
+            + jobs_module._job_timeout(job)
+            + jobs_module.LOST_JOB_GRACE_SECONDS
+        )
+        self.store.mark_active(job.job_id, deadline)
+        self.store.update_job_status(job.job_id, status=JobStatus.PROCESSING.value)
+        self.store.refresh_batch_progress(job.batch_id)
+
+    def estimate(self, batch: Batch) -> tuple[int, int] | None:
+        stored = self.store.get_batch(batch.batch_id)
+        assert stored is not None
+        found = estimate_time_remaining(
+            stored,
+            self.store.get_batch_jobs(batch.batch_id),
+            self.store,
+            self.client.queue_lists(),
+        )
+        return None if found is None else rounded(found)
+
+
+@pytest.fixture
+def system() -> Iterator[System]:
+    built = System()
+    with (
+        patch.object(jobs_module, "get_redis_store", return_value=built.store),
+        patch.object(jobs_module, "get_queue_client", return_value=built.client),
+    ):
+        yield built
+
+
+class TestFromRedis:
+    def test_a_queued_batch(self, system: System) -> None:
+        system.worker()
+        system.ran(10)
+
+        assert system.estimate(system.upload(3)) == (30, 30)
+
+    def test_nothing_while_the_speed_is_unknown(self, system: System) -> None:
+        system.worker()
+        system.ran(10, times=MIN_RUNS - 1)
+
+        assert system.estimate(system.upload()) is None
+
+    def test_other_batches_ahead_are_counted(self, system: System) -> None:
+        system.worker()
+        system.ran(10)
+        system.upload(2)
+
+        assert system.estimate(system.upload()) == (30, 30)
+
+    def test_nothing_behind_work_of_unknown_length(self, system: System) -> None:
+        system.worker()
+        system.ran(10)
+        system.upload(mime=WAV, pipeline=Pipeline.TRANSCRIPTION)
+
+        assert system.estimate(system.upload()) is None
+
+    def test_unknown_work_behind_the_batch_does_not_matter(
+        self, system: System
+    ) -> None:
+        system.worker()
+        system.ran(10)
+        batch = system.upload()
+        system.upload(mime=WAV, pipeline=Pipeline.TRANSCRIPTION)
+
+        assert system.estimate(batch) == (10, 10)
+
+    def test_later_uploads_of_high_priority_go_first(self, system: System) -> None:
+        system.worker()
+        system.ran(10)
+        batch = system.upload()
+        system.upload(2, priority=Priority.HIGH)
+
+        assert system.estimate(batch) == (30, 30)
+
+    def test_a_mix_of_documents_and_recordings(self, system: System) -> None:
+        """Each kind is predicted from its own runs, never from an average."""
+        system.worker()
+        system.worker()
+        system.ran(2)
+        system.ran(600, pipeline=Pipeline.TRANSCRIPTION, mime=WAV)
+        system.upload(pipeline=Pipeline.TRANSCRIPTION, mime=WAV)
+
+        assert system.estimate(system.upload(5)) == (10, 10)
+
+    def test_a_running_job_is_counted_from_when_it_started(
+        self, system: System
+    ) -> None:
+        worker = system.worker()
+        system.ran(60)
+        batch = system.upload(2)
+        system.start(worker, system.jobs[batch.batch_id][0], elapsed=20)
+
+        low, high = system.estimate(batch) or (0, 0)
+
+        assert 99 <= low <= high <= 101
+
+    def test_nothing_once_a_running_job_is_late(self, system: System) -> None:
+        worker = system.worker()
+        system.ran(10)
+        batch = system.upload()
+        system.start(worker, system.jobs[batch.batch_id][0], elapsed=30)
+
+        assert system.estimate(batch) is None
+
+    def test_nothing_when_the_worker_of_a_job_has_gone_silent(
+        self, system: System
+    ) -> None:
+        lost = system.worker()
+        system.worker()
+        system.ran(60)
+        batch = system.upload(2)
+        system.start(lost, system.jobs[batch.batch_id][0])
+        system.raw.hset(
+            lost.key, "last_heartbeat", utcformat(now() - timedelta(minutes=5))
+        )
+
+        assert system.estimate(batch) is None
+
+    def test_nothing_for_a_job_that_no_queue_holds(self, system: System) -> None:
+        system.worker()
+        system.ran(10)
+        batch = system.upload(2)
+        system.raw.lpop("rq:queue:default")
+
+        assert system.estimate(batch) is None
+
+    def test_nothing_for_a_job_that_is_being_taken(self, system: System) -> None:
+        system.worker()
+        system.ran(10)
+        batch = system.upload()
+        taking, waiting = system.client.queue_lists()["default"]
+        system.raw.lmove(waiting, taking)
+
+        assert system.estimate(batch) is None
+
+    def test_nothing_without_a_worker(self, system: System) -> None:
+        system.ran(10)
+        batch = system.upload()
+
+        assert system.estimate(batch) is None
+
+        suspended = system.worker()
+        suspended.set_state("suspended")
+        assert system.estimate(batch) is None
+
+    def test_a_worker_told_to_stop_takes_no_queued_job(self, system: System) -> None:
+        stopping = system.worker()
+        system.ran(60)
+        batch = system.upload(2)
+        system.start(stopping, system.jobs[batch.batch_id][0])
+        system.raw.hset(stopping.key, "shutdown_requested_date", utcformat(now()))
+
+        assert system.estimate(batch) is None
+
+    def test_an_idle_worker_is_not_on_its_last_job(self, system: System) -> None:
+        """RQ leaves the name of the finished job in the worker's record."""
+        worker = system.worker()
+        system.ran(10)
+        worker.set_current_job_id("some-finished-run")
+        worker.set_state("idle")
+
+        assert system.estimate(system.upload()) == (10, 10)
+
+    def test_unknown_work_on_a_worker_of_other_queues_does_not_matter(
+        self, system: System
+    ) -> None:
+        """Recordings and documents on queues and workers of their own."""
+        system.worker("default")
+        recordings = system.worker("low")
+        system.ran(10)
+        other = system.upload(
+            mime=WAV, pipeline=Pipeline.TRANSCRIPTION, priority=Priority.LOW
+        )
+        system.start(recordings, system.jobs[other.batch_id][0])
+
+        assert system.estimate(system.upload()) == (10, 10)
+
+    def test_unknown_work_on_a_worker_the_batch_needs_does(
+        self, system: System
+    ) -> None:
+        busy = system.worker()
+        system.worker()
+        system.ran(10)
+        other = system.upload(mime=WAV, pipeline=Pipeline.TRANSCRIPTION)
+        system.start(busy, system.jobs[other.batch_id][0])
+
+        assert system.estimate(system.upload()) is None
+
+    def test_nothing_when_a_worker_serves_a_queue_that_is_not_known(
+        self, system: System
+    ) -> None:
+        system.worker("urgent", "default")
+        system.ran(10)
+
+        assert system.estimate(system.upload()) is None
+
+    def test_nothing_while_the_service_fails(self, system: System) -> None:
+        system.worker()
+        system.ran(10)
+        batch = system.upload()
+        system.store.record_pipeline_failure(Pipeline.DOC_PROCESSING.value)
+
+        assert system.estimate(batch) is None
+
+        system.ran(10, times=1)
+        assert system.estimate(batch) == (10, 10)
+
+    def test_nothing_when_more_is_ahead_than_is_read(
+        self, system: System, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(estimate_module, "QUEUE_LOOKAHEAD", 3)
+        system.worker()
+        system.ran(10)
+        batch = system.upload()
+        system.upload(3, priority=Priority.HIGH)
+
+        assert system.estimate(batch) is None
+
+        assert system.estimate(system.upload(4)) is None
+
+    def test_nothing_for_a_finished_batch(self, system: System) -> None:
+        batch = system.upload()
+        batch.status = BatchStatus.COMPLETED
+
+        with patch.object(RedisStore, "get_queue_snapshot") as read:
+            found = estimate_time_remaining(
+                batch, system.jobs[batch.batch_id], system.store, {}
+            )
+
+        assert found is None
+        read.assert_not_called()
+
+    def test_a_redis_error_gives_no_estimate(self, system: System) -> None:
+        system.worker()
+        system.ran(10)
+        batch = system.upload()
+
+        with patch.object(
+            RedisStore, "get_queue_snapshot", side_effect=RedisConnectionError
+        ):
+            assert system.estimate(batch) is None
+
+    def test_only_the_latest_runs_are_kept(self, system: System) -> None:
+        system.ran(10, times=RUN_TIMES_KEPT + 5)
+        kind = (Pipeline.DOC_PROCESSING.value, PDF)
+
+        runs, failing = system.store.get_run_times([kind])
+
+        assert len(runs[kind]) == RUN_TIMES_KEPT
+        assert not failing
+        key = f"eta:runs:{kind[0]}:{kind[1]}"
+        assert 0 < system.redis.ttl(key) <= RUN_TIMES_MAX_AGE_SECONDS
+
+
+class TestWorkersRecordRunTimes:
+    @pytest.fixture
+    def job(
+        self, system: System, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> Job:
+        monkeypatch.setattr(settings, "result_dir", str(tmp_path))
+        batch = system.upload()
+        return system.jobs[batch.batch_id][0]
+
+    def _run(self, job: Job, outcome: PipelineResult | Exception) -> str:
+        with patch.object(jobs_module, "run_pipeline", side_effect=[outcome]):
+            return jobs_module.process_job_task(str(job.job_id))["status"]
+
+    def _noted(self, system: System) -> tuple[list[RunTime], set[str]]:
+        kind = (Pipeline.DOC_PROCESSING.value, PDF)
+        runs, failing = system.store.get_run_times([kind])
+        return runs[kind], failing
+
+    def test_a_successful_run_is_timed(self, system: System, job: Job) -> None:
+        assert self._run(job, PipelineResult("t/results")) == "completed"
+
+        runs, failing = self._noted(system)
+        assert [run.size_bytes for run in runs] == [MB]
+        assert 0 <= runs[0].seconds < 5
+        assert not failing
+
+    def test_a_service_failure_is_noted(self, system: System, job: Job) -> None:
+        failure = PipelineError(JobErrorCode.SERVICE_UNAVAILABLE, "down")
+
+        assert self._run(job, failure) == "failed"
+
+        assert self._noted(system) == ([], {Pipeline.DOC_PROCESSING.value})
+
+    def test_a_refused_file_says_nothing_about_the_service(
+        self, system: System, job: Job
+    ) -> None:
+        failure = PipelineError(JobErrorCode.FILE_REJECTED, "damaged")
+
+        assert self._run(job, failure) == "failed"
+
+        assert self._noted(system) == ([], set())
+
+    def test_a_job_completes_even_if_its_time_cannot_be_recorded(
+        self, system: System, job: Job
+    ) -> None:
+        with patch.object(
+            RedisStore, "record_run_time", side_effect=RedisConnectionError
+        ):
+            assert self._run(job, PipelineResult("t/results")) == "completed"
+
+        stored = system.store.get_job(job.job_id)
+        assert stored is not None
+        assert stored.status is JobStatus.COMPLETED
+
+
+class TestBatchStatusResponse:
+    @pytest.fixture
+    def get(self, system: System, monkeypatch: pytest.MonkeyPatch) -> Iterator[object]:
+        monkeypatch.setattr(settings, "enqueue_enabled", True)
+        with (
+            patch.object(batch_api, "get_redis_store", return_value=system.store),
+            patch.object(batch_api, "get_queue_client", return_value=system.client),
+        ):
+            yield (
+                lambda batch: (
+                    TestClient(app).get(f"/api/v1/batch/{batch.batch_id}").json()
+                )
+            )
+
+    def test_says_how_long_is_left(self, system: System, get: object) -> None:
+        system.worker()
+        system.ran(10)
+
+        body = get(system.upload(2))
+
+        assert body["time_remaining"] == {"low_seconds": 20, "high_seconds": 20}
+
+    def test_is_null_when_that_cannot_be_said(
+        self, system: System, get: object
+    ) -> None:
+        body = get(system.upload())
+
+        assert body["time_remaining"] is None
+
+    def test_is_null_without_background_processing(
+        self, system: System, get: object, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        system.worker()
+        system.ran(10)
+        batch = system.upload()
+        monkeypatch.setattr(settings, "enqueue_enabled", False)
+
+        assert get(batch)["time_remaining"] is None

@@ -72,6 +72,15 @@ WAITING_JOBS_KEY = "jobs:waiting"
 # Sorted set of one user's batch IDs, scored by creation time.
 USER_BATCHES_KEY_PREFIX = "user_batches:"
 
+# How long recent runs took, for the time estimate (`queue/estimate.py`): one
+# list per pipeline and file type, newest first, and one key per pipeline whose
+# last run failed for a reason that was not the file's. Neither belongs to a
+# batch; both expire by themselves.
+RUN_TIMES_KEY_PREFIX = "eta:runs:"
+FAILING_KEY_PREFIX = "eta:failing:"
+RUN_TIMES_KEPT = 20
+RUN_TIMES_MAX_AGE_SECONDS = 7 * 24 * 3600
+
 # Set of file folders whose work was seen finished. It never expires: it is what
 # allows a folder to be deleted once its records are gone.
 FINISHED_FOLDERS_KEY = "files:finished"
@@ -186,6 +195,40 @@ class WaitingRun:
     status: str | None
     missing_since: float
     held: bool
+
+
+@dataclass(frozen=True)
+class RunTime:
+    """How long one successful run took.
+
+    Attributes:
+        seconds (float): From the start of the pipeline to the stored result.
+        size_bytes (int): Size of the file.
+        finished_at (float): Epoch seconds, by the clock of the Redis server.
+    """
+
+    seconds: float
+    size_bytes: int
+    finished_at: float
+
+
+@dataclass(frozen=True)
+class QueueSnapshot:
+    """What the queues, the running jobs and the worker registry held at a moment.
+
+    Attributes:
+        now (float): Time of the Redis server, in epoch seconds.
+        workers (list[str]): Keys of the registered workers.
+        taking (dict[str, list[str]]): By queue, entries a worker is taking.
+        waiting (dict[str, list[str]]): By queue, its first entries, in order.
+        deadlines (dict[str, float]): By job ID, when a running job must be done.
+    """
+
+    now: float
+    workers: list[str]
+    taking: dict[str, list[str]]
+    waiting: dict[str, list[str]]
+    deadlines: dict[str, float]
 
 
 @dataclass(frozen=True)
@@ -1099,6 +1142,132 @@ class RedisStore:
                 self._redis.zrem(index, *gone)
                 removed += len(gone)
         return removed
+
+    def record_run_time(
+        self, pipeline: str, mime_type: str, size_bytes: int, seconds: float
+    ) -> None:
+        """Remember how long a successful run took.
+
+        Args:
+            pipeline (str): Pipeline that ran.
+            mime_type (str): MIME type of the file.
+            size_bytes (int): Size of the file.
+            seconds (float): How long the run took.
+        """
+        key = f"{RUN_TIMES_KEY_PREFIX}{pipeline}:{mime_type}"
+        pipe = self._redis.pipeline(transaction=False)
+        pipe.lpush(key, f"{seconds:.3f}:{size_bytes}:{self.server_time():.0f}")
+        pipe.ltrim(key, 0, RUN_TIMES_KEPT - 1)
+        pipe.expire(key, RUN_TIMES_MAX_AGE_SECONDS)
+        pipe.delete(f"{FAILING_KEY_PREFIX}{pipeline}")
+        pipe.execute()
+
+    def record_pipeline_failure(self, pipeline: str) -> None:
+        """Remember that a pipeline's last run failed, but not because of its file.
+
+        No time is estimated for the pipeline until a run succeeds again.
+
+        Args:
+            pipeline (str): Pipeline that failed.
+        """
+        self._redis.set(
+            f"{FAILING_KEY_PREFIX}{pipeline}", "1", ex=RUN_TIMES_MAX_AGE_SECONDS
+        )
+
+    def get_run_times(
+        self, kinds: Sequence[tuple[str, str]]
+    ) -> tuple[dict[tuple[str, str], list[RunTime]], set[str]]:
+        """Read recent run times, in one round trip.
+
+        Args:
+            kinds (Sequence[tuple[str, str]]): Pipeline and MIME type of each list
+                to read.
+
+        Returns:
+            tuple[dict[tuple[str, str], list[RunTime]], set[str]]: The runs of
+                each kind, and the pipelines whose last run failed.
+        """
+        pipelines = sorted({pipeline for pipeline, _ in kinds})
+        pipe = self._redis.pipeline(transaction=False)
+        for pipeline, mime_type in kinds:
+            pipe.lrange(
+                f"{RUN_TIMES_KEY_PREFIX}{pipeline}:{mime_type}", 0, RUN_TIMES_KEPT - 1
+            )
+        for pipeline in pipelines:
+            pipe.exists(f"{FAILING_KEY_PREFIX}{pipeline}")
+        replies = cast("list[Any]", pipe.execute())
+        runs: dict[tuple[str, str], list[RunTime]] = {}
+        for kind, entries in zip(kinds, replies, strict=False):
+            read: list[RunTime] = []
+            for entry in cast("list[str]", entries):
+                seconds, size, finished = entry.split(":")
+                read.append(RunTime(float(seconds), int(size), float(finished)))
+            runs[kind] = read
+        failing = {
+            pipeline
+            for pipeline, found in zip(pipelines, replies[len(kinds) :], strict=True)
+            if found
+        }
+        return runs, failing
+
+    def get_queue_snapshot(
+        self,
+        queue_lists: Mapping[str, tuple[str, str]],
+        workers_key: str,
+        limit: int,
+    ) -> QueueSnapshot:
+        """Read the head of every queue and what is running, in one round trip.
+
+        # #EDGE: External Resources: a queue can hold any number of jobs. Only
+        # its first `limit` are read, so the cost does not grow with a backlog.
+        # #VERIFY: see test_store_cost.py.
+
+        Args:
+            queue_lists (Mapping[str, tuple[str, str]]): By queue name, the list
+                of jobs being taken and the queue itself
+                (`QueueClient.queue_lists`).
+            workers_key (str): RQ's set of worker keys.
+            limit (int): Most entries to read from a list, and most running jobs.
+
+        Returns:
+            QueueSnapshot: The state.
+        """
+        names = list(queue_lists)
+        pipe = self._redis.pipeline(transaction=False)
+        pipe.time()
+        pipe.smembers(workers_key)
+        pipe.zrange(ACTIVE_JOBS_KEY, 0, limit - 1, withscores=True)
+        for name in names:
+            taking, waiting = queue_lists[name]
+            pipe.lrange(taking, 0, limit - 1)
+            pipe.lrange(waiting, 0, limit - 1)
+        now, workers, deadlines, *lists = cast("list[Any]", pipe.execute())
+        seconds, microseconds = cast("tuple[int, int]", now)
+        return QueueSnapshot(
+            now=seconds + microseconds / 1_000_000,
+            workers=sorted(cast("set[str]", workers)),
+            taking=dict(zip(names, lists[0::2], strict=True)),
+            waiting=dict(zip(names, lists[1::2], strict=True)),
+            deadlines=dict(cast("list[tuple[str, float]]", deadlines)),
+        )
+
+    def get_hash_fields(
+        self, keys: Sequence[str], fields: Sequence[str]
+    ) -> list[list[str | None]]:
+        """Read the same fields of several hashes, in one round trip.
+
+        Args:
+            keys (Sequence[str]): Hashes to read.
+            fields (Sequence[str]): Field names.
+
+        Returns:
+            list[list[str | None]]: For each key, the values of `fields`, None
+                where there is none.
+        """
+        pipe = self._redis.pipeline(transaction=False)
+        for key in keys:
+            pipe.hmget(key, list(fields))
+        return cast("list[list[str | None]]", pipe.execute())
 
     def get_batches_by_email(self, email: str) -> list[Batch]:
         """List the batches that were uploaded under an email address.
