@@ -85,7 +85,8 @@ and names the files, for example "Not uploaded: a.pdf, b.pdf, c.pdf and 2 more."
 the reason. The files that did arrive are listed in the green box. The others stay selected.
 
 **Click Retry without removing files or changing the priority.** The server can then recognise
-the repeat and does not store the files twice.
+the repeat and not store the files twice. This works only while background processing is on,
+and for 24 hours. If in doubt, look at **Recent batches** before you upload the files again.
 
 ### Connection and server problems
 
@@ -104,9 +105,9 @@ the repeat and does not store the files twice.
   again."**
 
   The server limits how many requests can come from one network address in a short time.
-  Over the limit, an upload, a download and **Retry** show that message, and the top of the
-  page shows "Too many requests. Wait a minute, then reload the page." Other parts only say
-  that something failed: "Could not load your batches" or "Could not get the latest status".
+  Over the limit, an upload, a download, **Retry** and **Recent batches** show that message,
+  and the top of the page shows "Too many requests. Wait a minute, then reload the page."
+  Live status only says "Could not get the latest status".
   Wait a minute, then reload the page or click the button again.
 
 - **"The service is not reachable right now. Try again in a few minutes."** or
@@ -446,9 +447,11 @@ The status panel is below the upload box after an upload. Each batch also has a 
 
   Click **Go to the first page**.
 
-- **"Could not load your batches. Check your connection and try again."**
+- **"Could not load your batches. Check your connection and try again."** or
+  **"Could not load your batches. Try again in a few minutes."**
 
-  Click **Try again**. If it continues, tell your operator.
+  The first means there was no answer from the server, the second that the server could not
+  send the list. Click **Try again**. If it continues, tell your operator.
 
 ## Backend API Status box
 

@@ -26,10 +26,14 @@ export interface UseBatchListReturn {
 
 function describeError(err: unknown): string {
   const status = httpStatus(err)
+  if (status === undefined) {
+    return 'Could not load your batches. Check your connection and try again.'
+  }
   if (status === 401 || status === 403) {
     return 'You are signed out. Reload the page to sign in again.'
   }
-  return 'Could not load your batches. Check your connection and try again.'
+  if (status === 429) return 'Too many requests. Wait a minute, then try again.'
+  return 'Could not load your batches. Try again in a few minutes.'
 }
 
 export function useBatchList({ status, page }: HistoryQuery): UseBatchListReturn {

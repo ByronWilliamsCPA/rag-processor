@@ -122,7 +122,8 @@ When it works, a green box shows a message such as "Successfully uploaded 3 file
 problem. The green box and the status below it are gone if you reload the page.
 
 If the server cannot be reached part of the way, the files stay selected. Click **Retry**
-without changing the files or the priority, so that the server can recognise the repeat.
+without changing the files or the priority, so that the server can recognise the repeat. It does so
+only while background processing is on, and for 24 hours.
 
 If the green box says "The files were stored, but background processing is turned off on this
 server. They will not be processed now.", there will be no status and no results, and the batch
