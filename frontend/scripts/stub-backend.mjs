@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2025 Byron Williams
+// SPDX-License-Identifier: MIT
+
 /**
  * Stand-in for the FastAPI backend, for smoke-test-image.sh only.
  *

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2025 Byron Williams
+# SPDX-License-Identifier: MIT
+#
 # Run the built frontend image and check what only the running image can show:
 # that nginx starts, sends the security headers and passes API traffic on.
 #

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2025 Byron Williams
+# SPDX-License-Identifier: CC0-1.0
+#
 # Installed inside the image. The host's copy may hold binaries for another platform.
 node_modules/
 
