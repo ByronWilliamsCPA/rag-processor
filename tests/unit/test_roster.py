@@ -156,6 +156,22 @@ class TestSigningOnAndOff:
 
         assert _roll(text) == []
 
+    def test_a_heartbeat_that_lands_after_the_stop_is_undone_at_once(
+        self, server: fakeredis.FakeServer, text: fakeredis.FakeRedis
+    ) -> None:
+        """A busy worker may be killed before it sends another."""
+        runner = _start(server, "box", GENERAL)
+        runner.set_state("busy")
+        _tell_to_stop(runner)
+
+        def late_sign_on(self: worker.PipelineWorker, _job: object) -> None:
+            roster.sign_on(self.connection, self._member)
+
+        with patch.object(worker.Worker, "maintain_heartbeats", late_sign_on):
+            runner.maintain_heartbeats(MagicMock())
+
+        assert _roll(text) == []
+
     def test_the_process_that_runs_a_job_leaves_the_roll_alone(
         self, server: fakeredis.FakeServer, text: fakeredis.FakeRedis
     ) -> None:
@@ -231,6 +247,24 @@ class TestSigningOnAndOff:
         assert sorted(_roll(text)) == sorted(
             [*kept, f"high,default,low@box:{os.getpid()}"]
         )
+
+    def test_one_new_process_replaces_only_one_of_two_dead_ones(
+        self, server: fakeredis.FakeServer, text: fakeredis.FakeRedis
+    ) -> None:
+        dead = []
+        for _ in range(2):
+            finished = subprocess.Popen([sys.executable, "-c", ""])
+            finished.wait()
+            dead.append(f"high,default,low@box:{finished.pid}")
+        for entry in dead:
+            text.zadd(roster.ROSTER_KEY, {entry: time.time() - 600})
+
+        _start(server, "box", GENERAL, pid=os.getpid())
+        still_missing = [entry for entry in _roll(text) if entry in dead]
+        _start(server, "box", GENERAL, pid=os.getppid())
+
+        assert len(still_missing) == 1
+        assert not set(dead) & set(_roll(text))
 
 
 class TestTheMetric:

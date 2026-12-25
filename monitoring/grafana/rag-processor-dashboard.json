@@ -450,6 +450,8 @@
             "uid": "${datasource}"
           },
           "expr": "min by (directory) (rag_processor_disk_free_bytes / rag_processor_disk_size_bytes)",
+          "instant": true,
+          "range": false,
           "legendFormat": "{{directory}}"
         }
       ]
@@ -485,6 +487,8 @@
             "uid": "${datasource}"
           },
           "expr": "max by (queues) (rag_processor_workers_lost)",
+          "instant": true,
+          "range": false,
           "legendFormat": "{{queues}}"
         }
       ]

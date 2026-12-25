@@ -130,19 +130,22 @@ def test_a_busy_worker_is_off_the_roll_before_it_is_killed(
     with own_redis.client() as client:
         Queue("high", connection=client).enqueue(time.sleep, 120)
     _wait_until_busy(own_redis, worker)
-
-    worker.popen.send_signal(signal.SIGTERM)
-    # At once, not at the next heartbeat, which is due after 30 seconds.
-    wait_for("the worker to sign off", lambda: not _listed(own_redis), timeout=10)
-
-    worker.check_running()
+    # The process running the job has a group of its own, so note it now and
+    # kill it whatever happens.
     children = _children(worker)
-    worker.popen.kill()
-    worker.popen.wait(10)
-    # The process running the job has a group of its own.
-    for child in children:
-        with suppress(ProcessLookupError):
-            os.kill(child, signal.SIGKILL)
+
+    try:
+        worker.popen.send_signal(signal.SIGTERM)
+        # At once, not at the next heartbeat, which is due after 30 seconds.
+        wait_for("the worker to sign off", lambda: not _listed(own_redis), timeout=10)
+
+        worker.check_running()
+        worker.popen.kill()
+        worker.popen.wait(10)
+    finally:
+        for child in children:
+            with suppress(ProcessLookupError):
+                os.kill(child, signal.SIGKILL)
     assert not _listed(own_redis)
 
 

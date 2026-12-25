@@ -203,7 +203,7 @@ class PipelineWorker(Worker):
         """Register with RQ, and take a dead predecessor off the roll."""
         super().register_birth()
         if self._on_roll:
-            roster.drop_predecessors(self.connection, self._member)
+            roster.drop_predecessor(self.connection, self._member)
 
     def request_stop(self, signum: int, frame: FrameType | None) -> None:
         """Stop after the current job, and sign off at once.
@@ -227,11 +227,30 @@ class PipelineWorker(Worker):
             super().request_stop(signum, frame)
         finally:
             # An idle worker leaves the call above with StopRequested.
-            if self._on_roll:
-                try:
-                    roster.sign_off(self.connection, self._member.entry)
-                except RedisError:
-                    logger.warning("Could not take this worker off the roll")
+            self._sign_off()
+
+    def maintain_heartbeats(self, job: RQJob) -> None:
+        """Report on a running job, without undoing a stop.
+
+        # #CRITICAL: Concurrency: RQ sends this heartbeat as a pipeline, so the
+        # sign-on in it lands later than the check that allowed it. A stop that
+        # arrives in between signs off first, so sign off again afterwards: the
+        # process may be killed before the next heartbeat.
+        # #VERIFY: tests/unit/test_roster.py
+
+        Args:
+            job (RQJob): The job being run.
+        """
+        super().maintain_heartbeats(job)
+        if self._told_to_stop:
+            self._sign_off()
+
+    def _sign_off(self) -> None:
+        if self._on_roll:
+            try:
+                roster.sign_off(self.connection, self._member.entry)
+            except RedisError:
+                logger.warning("Could not take this worker off the roll")
 
     def get_heartbeat_ttl(self, job: RQJob) -> int:
         """Give a running job longer before it counts as abandoned.

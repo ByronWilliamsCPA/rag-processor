@@ -123,11 +123,13 @@ def _process_exists(pid: int) -> bool:
     return True
 
 
-def drop_predecessors(connection: redis.Redis, member: Member) -> None:
-    """Take off the roll the dead processes that a new worker replaces.
+def drop_predecessor(connection: redis.Redis, member: Member) -> None:
+    """Take off the roll the dead process that a new worker replaces.
 
     Outside a container a restarted worker has a new process ID, and its old
-    entry would count as lost although the worker is back.
+    entry would count as lost although the worker is back. A new worker takes
+    one dead entry at most: of two that died, one is still missing until a
+    second worker starts.
 
     Args:
         connection (redis.Redis): Client. It may return bytes.
@@ -141,8 +143,12 @@ def drop_predecessors(connection: redis.Redis, member: Member) -> None:
             and old.pid != member.pid
             and old.pid > 0
             and not _process_exists(old.pid)
+            # Says whether this worker was the one to take it, so that two
+            # starting together take two.
+            and connection.zrem(ROSTER_KEY, old.entry)
         ):
-            sign_off(connection, old.entry)
+            connection.srem(REPORTED_KEY, old.entry)
+            return
 
 
 def count_lost(roll: Iterable[tuple[str, float]], now: float) -> dict[str, int]:
@@ -220,6 +226,27 @@ class LostWorkerReporter:
         return reported
 
 
+def _forget_lost(client: redis.Redis, now: float) -> list[tuple[str, float]]:
+    """Remove the silent workers in one step, so that one reporting now stays.
+
+    Args:
+        client (redis.Redis): Client that returns text.
+        now (float): The time to measure silence against.
+
+    Returns:
+        list[tuple[str, float]]: The removed entries and when each was last
+        heard from.
+    """
+    silent = ("-inf", f"({now - WORKER_ALIVE_SECONDS}")
+    pipe = client.pipeline()
+    pipe.zrangebyscore(ROSTER_KEY, *silent, withscores=True)
+    pipe.zremrangebyscore(ROSTER_KEY, *silent)
+    gone = cast("list[tuple[str, float]]", pipe.execute()[0])
+    if gone:
+        client.srem(REPORTED_KEY, *[entry for entry, _ in gone])
+    return gone
+
+
 def main(argv: list[str] | None = None) -> None:
     """List the workers on the roll, and forget the lost ones if asked.
 
@@ -235,20 +262,20 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     client = get_redis_client(decode_responses=True)
+    now = time.time()
+    gone = _forget_lost(client, now) if args.forget_lost else []
     roll = cast(
         "list[tuple[str, float]]", client.zrange(ROSTER_KEY, 0, -1, withscores=True)
     )
-    now = time.time()
-    for entry, seen in roll:
+    removed = [(entry, seen, "forgotten") for entry, seen in gone]
+    kept = [
+        (entry, seen, "lost" if now - seen > WORKER_ALIVE_SECONDS else "running")
+        for entry, seen in roll
+    ]
+    for entry, seen, state in removed + kept:
         member = Member.parse(entry)
         if member is None:
             continue
-        state = "running"
-        if now - seen > WORKER_ALIVE_SECONDS:
-            state = "lost"
-            if args.forget_lost:
-                sign_off(client, entry)
-                state = "forgotten"
         sys.stdout.write(
             f"{state:<9} {member.queues:<16} host {member.host} pid {member.pid},"
             f" last heard {max(0, int(now - seen))} s ago\n"
