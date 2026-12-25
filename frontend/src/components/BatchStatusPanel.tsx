@@ -85,6 +85,13 @@ function BatchStatus({ batchId }: { batchId: string }) {
 
       {batch && <ProgressBar batch={batch} />}
 
+      {isFinished && batch.jobs.length < batch.total_files && (
+        <p className="batch-status__meta">
+          Some files are no longer stored here, so they are not listed. Upload them again if you
+          still need their results.
+        </p>
+      )}
+
       {batch && !isFinished && !error && (
         <p className="batch-status__meta">
           {isLive ? 'Updating live.' : 'Checking for updates every 5 seconds.'}

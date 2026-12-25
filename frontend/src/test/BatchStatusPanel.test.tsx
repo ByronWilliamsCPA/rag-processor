@@ -112,6 +112,31 @@ describe('BatchStatusPanel', () => {
     })
   })
 
+  describe('files that are no longer stored', () => {
+    const MESSAGE =
+      'Some files are no longer stored here, so they are not listed. ' +
+      'Upload them again if you still need their results.'
+
+    it('says why a finished batch lists fewer files than it counts', async () => {
+      const left = [job({ status: 'completed' })]
+      mockApi({
+        [GET_BATCH]: {
+          body: batch(left, { status: 'partial', total_files: 2, failed_files: 1 }),
+        },
+      })
+      await renderPanel()
+
+      expect(screen.getByText(MESSAGE)).toBeInTheDocument()
+    })
+
+    it('says nothing while every file is listed', async () => {
+      mockApi({ [GET_BATCH]: { body: batch([job({ status: 'completed' })]) } })
+      await renderPanel()
+
+      expect(screen.queryByText(MESSAGE)).not.toBeInTheDocument()
+    })
+  })
+
   describe('incomplete results', () => {
     const warning = {
       code: 'pages_truncated',
