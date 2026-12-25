@@ -6,6 +6,7 @@ import json
 import logging
 import subprocess
 import sys
+import time
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -17,7 +18,13 @@ from rq import Queue, SimpleWorker
 from sentry_sdk.transport import Transport
 
 from rag_processor.core.config import settings
-from rag_processor.core.sentry import drop_server_breadcrumbs, init_sentry, redacting
+from rag_processor.core.sentry import (
+    _log_summary,
+    _redact_text,
+    drop_server_breadcrumbs,
+    init_sentry,
+    redacting,
+)
 from rag_processor.main import create_app
 from rag_processor.middleware import correlation
 from rag_processor.models.batch import Batch
@@ -34,6 +41,10 @@ if TYPE_CHECKING:
     from sentry_sdk.envelope import Envelope
 
 DSN = "http://public@127.0.0.1:9/1"
+
+
+# The result folder of a job.
+_RESULTS = "/data/results/6f1d3c1a-1111-4222-8333-944445555666"
 
 
 class CapturingTransport(Transport):
@@ -277,6 +288,28 @@ class TestWhatIsSent:
                 "cannot open /data/uploads/6f1d3c1a-1111-4222-8333-944445555666.pdf",
             ),
             ("version 1.2 of module a.b is old", "version 1.2 of module a.b is old"),
+            # Browsers and users put brackets and commas right before the
+            # extension, and every type the service knows counts.
+            ("cannot read Jane Doe review (1).pdf", "[withheld: it named a file]"),
+            ("cannot read Jane Doe [final].docx", "[withheld: it named a file]"),
+            ("cannot read Jane Doe's CV'.pdf", "[withheld: it named a file]"),
+            ("cannot read Jane Doe,.png", "[withheld: it named a file]"),
+            ("cannot read Jane Doe.json", "[withheld: it named a file]"),
+            ("cannot read Jane Doe.html", "[withheld: it named a file]"),
+            ("cannot read Jane Doe.markdown", "[withheld: it named a file]"),
+            # A user's file may have the name of a result file.
+            ("cannot read result.json", "[withheld: it named a file]"),
+            ("no such user o'brien@example.com", "no such user [email]"),
+            ("GET /users/jane%40example.com/x", "GET /users/[email]/x"),
+            (
+                f"disk full: {_RESULTS}/result.json",
+                f"disk full: {_RESULTS}/result.json",
+            ),
+            (
+                f"disk full: {_RESULTS}/transcript.txt",
+                f"disk full: {_RESULTS}/transcript.txt",
+            ),
+            ("GET http://app/openapi.json", "GET http://app/openapi.json"),
         ],
     )
     def test_exception_texts_are_redacted(
@@ -291,6 +324,20 @@ class TestWhatIsSent:
 
         (event,) = transport.sent
         assert event["exception"]["values"][0]["value"] == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        ["a." * 10_000, "a" * 20_000, "@" + "a" * 20_000, "x" + " " * 60_000],
+        ids=["dots", "letters", "after an at sign", "spaces"],
+    )
+    def test_redaction_does_not_slow_down_on_long_texts(self, text: str) -> None:
+        """A caller controls the URL, and reports are made on the event loop."""
+        started = time.perf_counter()
+
+        _redact_text(text)
+        _log_summary(text)
+
+        assert time.perf_counter() - started < 2
 
     def test_registered_values_are_masked(self, transport: CapturingTransport) -> None:
         assert init_sentry() is True

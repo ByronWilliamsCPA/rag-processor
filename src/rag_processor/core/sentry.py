@@ -48,19 +48,37 @@ _DEFAULT_SAMPLE_RATE = 0.1
 # Terminal color codes, which the console log format puts into every message.
 _ANSI_CODE = re.compile(r"\x1b\[[0-9;]*m")
 
-# An e-mail address, with or without a dot in the host part (dev@localhost).
-_EMAIL = re.compile(r"[\w.+%-]+@[\w-]+(?:\.[\w-]+)*")
+# #CRITICAL: Security: these patterns run over text a caller controls, such as
+# the URL of an anonymous request, on the thread that reports, which for the API
+# is the event loop. A pattern that retries from every character takes minutes on
+# a few kilobytes.
+# #VERIFY: each repetition is bounded or can only start once per run; see
+# test_redaction_does_not_slow_down_on_long_texts.
 
-# The last part of a path or sentence that ends like a file a user can upload.
-# Group 1 is what precedes the extension.
-_FILE_NAME = re.compile(
-    r"(?i)([^\s'\"/\\:=()\[\]<>,;{}]+)\.(?:pdf|png|jpe?g|gif|webp|tiff?|bmp|heic|mp3"
-    r"|wav|m4[av]|mp4|og[ga]|opus|flac|aac|webm|mov|avi|mkv|docx?|xlsx?|pptx?"
-    r"|od[tsp]|rtf|txt|md|csv|zip)(?![\w-])"
+# An e-mail address, with or without a dot in the host part (dev@localhost), also
+# percent-encoded as in a URL. The bounds are those of the mail standards.
+_EMAIL = re.compile(
+    r"(?:[\w.+%-]|(?<=\w)'(?=\w)){1,64}(?:@|%40)[\w-]{1,63}(?:\.[\w-]{1,63}){0,8}"
 )
 
-# Names this service gives: uploads and results are called after their job.
-_OUR_NAME = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# An extension of a file a user can upload, at the end of a name. Only the
+# extension is matched: a name may hold any character, brackets included.
+_FILE_EXTENSION = re.compile(
+    r"(?i)(?<=\S)\.(?:pdf|png|jpe?g|gif|webp|tiff?|bmp|heic|mp3|wav|m4[av]|mp4|og[ga]"
+    r"|opus|flac|aac|webm|mov|avi|mkv|docx?|xlsx?|pptx?|od[tsp]|rtf|txt|md|markdown"
+    r"|csv|zip|html?|json|xml)(?![\w-])"
+)
+
+# Names this service gives, which identify nobody: a file called after its job,
+# the result files in such a folder, and the API schema.
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_OUR_NAME = re.compile(
+    rf"(?:(?<![^\s'\"/\\:=()\[\]<>,;{{}}]){_UUID}\.\w+"
+    rf"|{_UUID}/(?:result\.json|docling_dom\.json|transcript\.(?:txt|srt|vtt))"
+    r"|/openapi\.json)\Z"
+)
+# More than the longest of those names.
+_OUR_NAME_LENGTH = 80
 
 _EMAIL_MASK = "[email]"
 _VALUE_MASK = "[redacted]"
@@ -70,7 +88,7 @@ _WITHHELD = "[withheld: it named a file]"
 _TRACEBACK = "Traceback (most recent call last)"
 
 # Where the key=value pairs of a structured console line begin.
-_FIRST_PAIR = re.compile(r"\s+[A-Za-z_]\w*=")
+_FIRST_PAIR = re.compile(r"(?<!\s)\s+[A-Za-z_]\w*=")
 
 # Fields of a structured log line that hold only IDs and fixed words.
 _SAFE_FIELDS = ("job_id", "batch_id", "error_code", "pipeline", "status", "queue")
@@ -256,8 +274,9 @@ def _redact_text(text: str) -> str:
     for value in _PERSONAL.get():
         text = re.sub(rf"(?<!\w){re.escape(value)}(?!\w)", _VALUE_MASK, text)
     text = _EMAIL.sub(_EMAIL_MASK, text)
-    for name in _FILE_NAME.finditer(text):
-        if not _OUR_NAME.fullmatch(name.group(1)):
+    for found in _FILE_EXTENSION.finditer(text):
+        end = found.end()
+        if not _OUR_NAME.search(text[max(0, end - _OUR_NAME_LENGTH) : end]):
             return _WITHHELD
     return text
 
