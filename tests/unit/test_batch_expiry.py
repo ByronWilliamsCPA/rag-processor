@@ -77,8 +77,6 @@ def _age_all_records(store: RedisStore) -> None:
         store._redis.expire(key, ALMOST_EXPIRED)
 
 
-Write = "Callable[[RedisStore, Batch, list[Job]], object]"
-
 WRITES: list[Any] = [
     pytest.param(lambda s, b, _j: s.save_batch(b), id="save_batch"),
     pytest.param(lambda s, _b, j: s.save_job(j[0]), id="save_job"),

@@ -323,11 +323,11 @@ class RedisStore:
             pipe.smembers(f"{BATCH_JOBS_KEY_PREFIX}{batch.batch_id}")
         job_ids = cast("list[set[str]]", pipe.execute())
         for ids in job_ids:
-            for job_id in ids:
-                pipe.exists(f"{JOB_KEY_PREFIX}{job_id}")
+            if ids:
+                pipe.exists(*(f"{JOB_KEY_PREFIX}{job_id}" for job_id in ids))
         found = iter(cast("list[int]", pipe.execute()))
         for batch, ids in zip(completed, job_ids, strict=True):
-            present = sum(next(found) for _ in ids)
+            present = next(found) if ids else 0
             if present < batch.total_files:
                 batch.status = BatchStatus.PARTIAL if present else BatchStatus.FAILED
                 batch.completed_files = present
@@ -684,8 +684,9 @@ class RedisStore:
 
         A batch names the folder of its uploads. A job names that folder too, and
         the folders of its results. The uploads count as finished only when a
-        finished record is seen for every file: records expire one by one, so the
-        jobs that are left can look done while another one still waits.
+        finished record is seen for every file: a single record can be gone (evicted,
+        or written before a batch's records expired together), so the jobs that are
+        left can look done while another one still waits.
 
         Returns:
             RecordedFolders: Which folders are referred to, and in what state.
