@@ -112,11 +112,55 @@ jobs:
       - name: Run the image with Redis and a worker
         run: scripts/smoke_test_container.sh rag_processor:smoke
 
+  frontend-checks:
+    name: Frontend Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        with:
+          egress-policy: audit
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Lint
+        run: npm run lint
+      # frontend/.prettierignore lists the files that are not formatted yet.
+      - name: Check formatting
+        run: npm run format:check
+      - name: Type-check
+        run: npm run typecheck
+      - name: Unit tests with coverage
+        run: npm run test:coverage
+      - name: Build
+        run: npm run build
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
+      - name: Build image
+        run: docker build --target production --tag rag_processor-frontend:smoke .
+      - name: Check headers and proxying in the running image
+        run: scripts/smoke-test-image.sh rag_processor-frontend:smoke
+
   ci-gate:
     name: CI Gate
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [ci, playwright-e2e, container-smoke]
+    needs: [ci, playwright-e2e, container-smoke, frontend-checks]
     if: always()
     steps:
       - name: Harden runner
@@ -129,6 +173,7 @@ jobs:
           CI_RESULT: ${{ needs.ci.result }}
           E2E_RESULT: ${{ needs.playwright-e2e.result }}
           SMOKE_RESULT: ${{ needs.container-smoke.result }}
+          FRONTEND_RESULT: ${{ needs.frontend-checks.result }}
         run: |
           if [ "$CI_RESULT" != "success" ]; then
             echo "::error::CI Gate failed: CI result is $CI_RESULT"
@@ -140,6 +185,10 @@ jobs:
           fi
           if [ "$SMOKE_RESULT" != "success" ]; then
             echo "::error::CI Gate failed: container smoke test result is $SMOKE_RESULT"
+            exit 1
+          fi
+          if [ "$FRONTEND_RESULT" != "success" ]; then
+            echo "::error::CI Gate failed: frontend checks result is $FRONTEND_RESULT"
             exit 1
           fi
           echo "CI Gate passed"
