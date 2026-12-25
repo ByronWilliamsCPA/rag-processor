@@ -6,13 +6,18 @@ docs/guides/load-testing.md says how to run it.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+import json
+import math
 import os
 import re
+import signal
 import socket
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -23,12 +28,16 @@ from rag_processor.routing.mime import detect_mime_from_path
 from rag_processor.routing.router import FileRouter
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
     from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "load_test.py"
 STATUS_HOOK = ROOT / "frontend" / "src" / "hooks" / "useBatchStatus.ts"
 SOCKET_HOOK = ROOT / "frontend" / "src" / "hooks" / "useWebSocket.ts"
+UPLOAD_HOOK = ROOT / "frontend" / "src" / "hooks" / "useUpload.ts"
+BATCH_API = ROOT / "frontend" / "src" / "lib" / "batchApi.ts"
+API_STATUS = ROOT / "frontend" / "src" / "components" / "ApiStatus.tsx"
 
 
 def _load_script() -> ModuleType:
@@ -51,8 +60,10 @@ load_test = _load_script()
     [
         ([], 95, None),
         ([3.0], 95, 3.0),
-        ([4.0, 1.0, 3.0, 2.0], 50, 2.5),
-        ([float(n) for n in range(1, 101)], 95, 95.05),
+        ([4.0, 1.0, 3.0, 2.0], 50, 2.0),
+        ([float(n) for n in range(1, 101)], 95, 95.0),
+        # One in six over 2 s: the 95th percentile is that one, not 1.6 s.
+        ([0.4, 0.4, 0.4, 0.4, 0.4, 2.04], 95, 2.04),
         ([1.0, 2.0], 100, 2.0),
     ],
 )
@@ -136,12 +147,35 @@ def _constant(source: Path, name: str) -> float:
         (STATUS_HOOK, "EVENT_DELAY_MS", load_test.UI_EVENT_DELAY_SECONDS),
         (STATUS_HOOK, "EVENT_MIN_GAP_MS", load_test.UI_EVENT_MIN_GAP_SECONDS),
         (SOCKET_HOOK, "PING_INTERVAL_MS", load_test.UI_PING_SECONDS),
+        (API_STATUS, "POLL_INTERVAL_MS", load_test.UI_HEALTH_POLL_SECONDS),
+        (API_STATUS, "REQUEST_TIMEOUT_MS", load_test.UI_REQUEST_TIMEOUT_SECONDS),
     ],
 )
 def test_simulated_users_ask_as_often_as_the_web_ui(
     source: Path, name: str, value: float
 ) -> None:
     assert _constant(source, name) == value
+
+
+@pytest.mark.parametrize(
+    ("source", "value"),
+    [
+        (BATCH_API, load_test.UI_REQUEST_TIMEOUT_SECONDS),
+        (UPLOAD_HOOK, load_test.UI_UPLOAD_TIMEOUT_SECONDS),
+    ],
+)
+def test_simulated_users_give_up_when_the_web_ui_does(
+    source: Path, value: float
+) -> None:
+    found = re.search(r"timeout: ([\d_]+)", source.read_text(encoding="utf-8"))
+    assert found is not None
+    assert int(found.group(1)) / 1000 == value
+
+
+def test_simulated_panels_stop_on_the_answers_that_stop_the_web_ui() -> None:
+    cases = re.findall(r"case (\d{3}):", STATUS_HOOK.read_text(encoding="utf-8"))
+
+    assert {int(case) for case in cases} == load_test.FINAL_STATUSES
 
 
 def _batch(status: str, **jobs: float | None) -> dict[str, Any]:
@@ -162,7 +196,7 @@ def _batch(status: str, **jobs: float | None) -> dict[str, Any]:
 
 
 def test_screen_delay_counts_only_changes_the_user_waited_for() -> None:
-    view = load_test.BatchView("batch", live=True)
+    view = load_test.BatchView("batch", live=True, uploaded_at=11.0)
     assert not view.answered
 
     # Finished before the first answer: not a change seen happening.
@@ -176,9 +210,17 @@ def test_screen_delay_counts_only_changes_the_user_waited_for() -> None:
     assert view.finished_after(11.0) == {"b"}
 
 
+def test_a_slow_first_answer_counts_as_delay() -> None:
+    view = load_test.BatchView("batch", live=True, uploaded_at=9.0)
+
+    # Finished after the upload was answered, shown four seconds later.
+    assert view.update(_batch("completed", a=10.0), now=14.0) == [4.0]
+
+
 def _measured(**changes: Any) -> Any:
     values: dict[str, Any] = {
         "users": 100,
+        "files": 1000,
         "upload_large": [0.5, 1.0],
         "screen_live": [1.0, 1.5],
         "peak_sessions": 100,
@@ -217,6 +259,349 @@ def test_a_row_without_figures_is_not_passed_off_as_met() -> None:
     upload, delay, users, *_ = _results(small)
     assert (upload, delay) == ("not measured", "not measured")
     assert users == "not tested (at most 5 at once)"
+
+
+def test_an_upload_that_did_not_get_in_is_over_the_target() -> None:
+    rows = load_test.target_rows(_measured(upload_large=[0.2, math.inf]))
+
+    assert rows[0][3] == "NOT MET"
+    assert "max failed" in rows[0][2]
+
+
+def test_a_run_with_problems_cannot_pass_but_can_fail() -> None:
+    broken = _measured(problems=["the run did not finish"], upload_large=[2.5])
+
+    upload, *others = _results(broken)
+    assert upload == "NOT MET"
+    assert others == ["not judged (see Caution)"] * 5
+
+
+@pytest.mark.parametrize("small", [{"users": 99}, {"files": 999}])
+def test_a_smaller_run_passes_only_at_reduced_load(small: dict[str, int]) -> None:
+    results = _results(_measured(**small))
+
+    assert results[0] == "met at reduced load"
+    assert "met" not in results
+
+
+_SOUND_RUN: dict[str, Any] = {
+    "lost_files": 0,
+    "files": 1000,
+    "busy_before": 0.05,
+    "machine_busiest": 2.0,
+    "cpus": 4,
+    "lag": 0.005,
+}
+
+
+def test_a_sound_run_has_no_problems() -> None:
+    assert load_test.run_problems(["upload: HTTP 429"], **_SOUND_RUN) == []
+
+
+@pytest.mark.parametrize(
+    ("errors", "changes", "reason"),
+    [
+        (["run: not finished within 9 s"], {}, "did not finish"),
+        ([], {"lost_files": 32}, "32 of 1000 files"),
+        ([], {"busy_before": 0.5}, "50% busy before"),
+        ([], {"machine_busiest": 3.6}, "ran out of CPU"),
+        ([], {"lag": 0.4}, "load generator fell behind"),
+    ],
+)
+def test_run_problems(
+    errors: list[str], changes: dict[str, float], reason: str
+) -> None:
+    (problem,) = load_test.run_problems(errors, **_SOUND_RUN | changes)
+
+    assert reason in problem
+
+
+def test_the_gateway_keeps_its_cpu_to_itself() -> None:
+    assert load_test.split_cpus({0, 1, 2, 3}, 1) == ({0}, {1, 2, 3})
+    assert load_test.split_cpus({2, 5, 7}, 2) == ({2, 5}, {7})
+    # No limit, or nothing left over: they have to share.
+    assert load_test.split_cpus({0, 1}, 0) == ({0, 1}, {0, 1})
+    assert load_test.split_cpus({3}, 1) == ({3}, {3})
+
+
+def test_shared_memory_of_a_group_counts_once() -> None:
+    process = {"Private_Dirty": 100, "Shared_Clean": 30, "Pss": 105}
+
+    # Pss gives part of the shared pages to programs outside the group.
+    assert load_test.group_bytes([process, process]) == 230
+    assert load_test.group_bytes([{"Pss": 50}]) == 50
+    assert load_test.group_bytes([]) == 0
+
+
+@pytest.fixture
+def stop_signals() -> Iterator[None]:
+    """Put the signal handlers back as they were."""
+    before = {number: signal.getsignal(number) for number in load_test.STOP_SIGNALS}
+    yield
+    for number, handler in before.items():
+        signal.signal(number, handler)
+
+
+@pytest.mark.usefixtures("stop_signals")
+def test_a_second_stop_signal_cannot_cut_the_cleaning_up_short() -> None:
+    for number in load_test.STOP_SIGNALS:
+        signal.signal(number, load_test._interrupt)
+
+    with pytest.raises(KeyboardInterrupt):
+        signal.raise_signal(signal.SIGINT)
+
+    for number in load_test.STOP_SIGNALS:
+        assert signal.getsignal(number) == signal.SIG_IGN
+    signal.raise_signal(signal.SIGINT)
+    signal.raise_signal(signal.SIGHUP)
+
+
+@pytest.mark.usefixtures("stop_signals")
+def test_stop_signals_are_not_heard_while_stopping() -> None:
+    signal.signal(signal.SIGTERM, load_test._interrupt)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+    with load_test.uninterrupted():
+        signal.raise_signal(signal.SIGTERM)
+
+    assert signal.getsignal(signal.SIGTERM) == load_test._interrupt
+    # As under nohup: what was ignored stays ignored.
+    assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+
+
+def test_all_users_have_a_socket_unless_told_otherwise() -> None:
+    assert load_test.parse_args([]).ws_listeners == 100
+    assert load_test.parse_args(["--users", "7"]).ws_listeners == 7
+    assert load_test.parse_args(["--ws-listeners", "0"]).ws_listeners == 0
+
+
+# --- The simulated page -------------------------------------------------------
+
+
+def _load(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Callable[[httpx.Request], Any],
+    url: str = "http://gateway.test",
+    **intervals: float,
+) -> Any:
+    """A load of one user whose requests a handler answers."""
+    monkeypatch.setattr(load_test, "make_content", lambda *_: b"x")
+    for name, value in intervals.items():
+        monkeypatch.setattr(load_test, name, value)
+    access = SimpleNamespace(token=lambda *_, **__: "token")
+    system = SimpleNamespace(url=url, access=access, exited=list)
+    args = load_test.parse_args(["--users", "1", "--files", "1", "--ramp-up", "0"])
+    load = load_test.Load(args, system)
+    load._client = lambda headers: httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url=url, headers=headers
+    )
+    return load
+
+
+def _large_file() -> Any:
+    return load_test.PlannedFile("scan.pdf", load_test.KINDS["scan-10m"])
+
+
+def _accepted(**changes: Any) -> httpx.Response:
+    body = {"batch_id": "b1", "jobs": [{"job_id": "a"}], "rejected": []}
+    return httpx.Response(201, json=body | changes)
+
+
+def _upload(load: Any) -> str | None:
+    async def run() -> str | None:
+        async with load._client({}) as client:
+            return await load._upload(client, [_large_file()])
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.Response(503),
+        _accepted(jobs=[], rejected=[{"reason": "no"}]),
+        httpx.ReadTimeout("slow"),
+    ],
+    ids=["refused", "file rejected", "no answer"],
+)
+def test_a_large_upload_that_fails_stays_in_the_percentile(
+    monkeypatch: pytest.MonkeyPatch, answer: httpx.Response | Exception
+) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    load = _load(monkeypatch, handler)
+    _upload(load)
+
+    assert load.upload_large == [math.inf]
+
+
+def test_the_wait_after_a_429_is_part_of_the_upload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answers = [httpx.Response(429, headers={"Retry-After": "0.2"}), _accepted()]
+    load = _load(monkeypatch, lambda _: answers.pop(0))
+
+    assert _upload(load) == "b1"
+    (seconds,) = load.upload_large
+    assert 0.2 <= seconds < math.inf
+
+
+def _status_answer(status: str) -> httpx.Response:
+    done = None if status == "processing" else datetime.now(tz=UTC).timestamp()
+    body = _batch(status, a=done)
+    for job in body["jobs"]:
+        job |= {"started_at": job["completed_at"], "error_code": None}
+    return httpx.Response(200, json=body)
+
+
+def _follow(load: Any, *, live: bool) -> Any:
+    view = load_test.BatchView("b1", live=live, uploaded_at=0.0)
+
+    async def run() -> None:
+        async with load._client({}) as client:
+            await asyncio.wait_for(load._follow(client, view, {}), 10)
+
+    asyncio.run(run())
+    return view
+
+
+def test_a_panel_stops_asking_about_a_batch_that_is_not_there(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    load = _load(monkeypatch, lambda _: httpx.Response(404), UI_POLL_SECONDS=0.01)
+
+    assert _follow(load, live=False).stopped
+    assert load.status_requests == 1
+    assert load.errors == {"status: HTTP 404": 1}
+
+
+def test_the_upload_page_checks_the_service_while_it_is_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        if request.method == "POST":
+            return _accepted()
+        if request.url.path == "/api/v1/batch/b1":
+            done = asked.count("/api/v1/batch/b1") > 8
+            return _status_answer("completed" if done else "processing")
+        return httpx.Response(200, json={})
+
+    load = _load(
+        monkeypatch, handler, UI_POLL_SECONDS=0.02, UI_HEALTH_POLL_SECONDS=0.02
+    )
+    load.args.ws_listeners = 0
+
+    asyncio.run(load.run())
+
+    assert asked.count("/health/ready") > 2
+    assert not load.errors
+
+
+def test_an_interval_fires_however_often_it_is_looked_at() -> None:
+    timer = load_test.Interval()
+
+    assert timer.wait(30.0, now=100.0) == 30.0
+    # Requests caused by events in between do not push the next one out.
+    timer.tick(now=110.0)
+    assert timer.wait(30.0, now=110.0) == 20.0
+    timer.tick(now=130.0)
+    assert timer.wait(30.0, now=130.0) == 30.0
+    # Missed firings count once, and a new period starts over.
+    assert timer.wait(30.0, now=255.0) == 0.0
+    timer.tick(now=255.0)
+    assert timer.wait(30.0, now=255.0) == 25.0
+    assert timer.wait(5.0, now=255.0) == 5.0
+
+
+def test_a_panel_polls_until_its_socket_is_connected_and_follows_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from websockets.asyncio.server import serve
+
+    connected = False
+    before_connected = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal before_connected
+        before_connected += not connected
+        return _status_answer("completed" if connected else "processing")
+
+    async def slow_handshake(*_: object) -> None:
+        await asyncio.sleep(0.5)
+
+    async def socket_(connection: Any) -> None:
+        nonlocal connected
+        await connection.send(json.dumps({"type": "connected"}))
+        connected = True
+        for event in ("job_completed", "batch_completed"):
+            now = datetime.now(tz=UTC).isoformat()
+            message = {"event_type": event, "job_id": "a", "timestamp": now}
+            await connection.send(json.dumps(message))
+        await connection.wait_closed()
+
+    async def run() -> Any:
+        async with serve(
+            socket_, "127.0.0.1", 0, process_request=slow_handshake
+        ) as server:
+            port = server.sockets[0].getsockname()[1]
+            load = _load(
+                monkeypatch,
+                handler,
+                url=f"http://127.0.0.1:{port}",
+                UI_POLL_SECONDS=0.05,
+            )
+            view = load_test.BatchView("b1", live=True, uploaded_at=0.0)
+            async with load._client({}) as client:
+                await asyncio.wait_for(load._follow(client, view, {}), 10)
+            return load
+
+    load = asyncio.run(run())
+
+    assert before_connected > 2
+    assert not load.errors
+    assert len(load.event_delay) >= 1
+
+
+def test_a_process_that_ended_makes_the_run_unfinished(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    load = _load(monkeypatch, lambda _: httpx.Response(200))
+    load.plan = []
+    load.system.exited = lambda: ["worker-1"]
+
+    asyncio.run(load_test._drive(load, 10))
+
+    assert load.errors == {"run: exited: worker-1": 1}
+
+
+def test_the_report_of_a_run_cut_short_says_not_to_use_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    load = _load(monkeypatch, lambda _: httpx.Response(200))
+    load.accepted = 1
+    load.errors["run: not finished within 9 s"] += 1
+    load.upload_large = [0.1]
+    sampler = SimpleNamespace(
+        busiest=lambda _: 0.1,
+        mean=lambda _: 0.1,
+        peak_bytes={"gateway": 1, "worker-1": 1, "worker-2": 1},
+        gateway_main_peak=1,
+        queue_peak=1,
+        redis_peak=1,
+    )
+
+    text = load_test.report(load, sampler, 0.0)
+
+    assert "do not use these figures: the run did not finish" in text
+    assert "| not judged (see Caution) |" in text
+    assert "| met |" not in text
+    assert "not drained" in text
 
 
 @pytest.mark.parametrize(
