@@ -8,6 +8,12 @@ export type JobStatus = 'queued' | 'processing' | 'completed' | 'failed'
 
 export type BatchStatus = 'queued' | 'processing' | 'completed' | 'partial' | 'failed'
 
+/**
+ * What the upload response says: 'stored' means that background processing is
+ * turned off, so nothing will process the file. Older servers say 'queued' then.
+ */
+export type UploadStatus = 'queued' | 'stored'
+
 export type FileClassification =
   'scanned_pdf' | 'born_digital_pdf' | 'image' | 'audio' | 'video' | 'document' | 'unknown'
 
@@ -20,12 +26,12 @@ export interface JobResponse {
   file_size_bytes: number
   classification: FileClassification
   pipeline: Pipeline
-  status: JobStatus
+  status: UploadStatus
 }
 
 export interface IngestResponse {
   batch_id: string
-  status: BatchStatus
+  status: UploadStatus
   total_files: number
   jobs: JobResponse[]
   message: string

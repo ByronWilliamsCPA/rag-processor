@@ -73,7 +73,7 @@ listed. Requests without an `Origin` header, such as from `curl`, are not affect
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `RAG_PROCESSOR_ENQUEUE_ENABLED` | Save uploads to Redis and queue them. Needs a running worker | `false` |
+| `RAG_PROCESSOR_ENQUEUE_ENABLED` | Save uploads to Redis and queue them. Needs a running worker. Off: files are only stored, and the upload response says `"status": "stored"` and `"tracked": false` | `false` |
 | `RAG_PROCESSOR_REDIS_HOST` | Redis host | `localhost` |
 | `RAG_PROCESSOR_REDIS_PORT` | Redis port | `6379` |
 | `RAG_PROCESSOR_REDIS_PASSWORD` | Redis password | empty |

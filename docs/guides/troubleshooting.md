@@ -236,7 +236,8 @@ instead. A refused file is not stored and does not appear in the batch.
   processing is turned off, so the files are stored but will not be processed", and each file is
   listed as "name - stored". There is no status, no result and no entry under
   **Recent batches**, and the batch page says "This batch was not found." Tell your operator
-  and give them the Batch ID.
+  and give them the Batch ID. A program that uses the API sees `"status": "stored"` for the
+  batch and each file, and `"tracked": false`.
 
 ## Queued or Processing for a long time
 
