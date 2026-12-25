@@ -49,17 +49,15 @@
 # Add your project's vulnerability exceptions below this line
 
 # ----------------------------------------------------------------------------
-# interrogate/py dependency - PYSEC-2022-42969 (DISPUTED)
+# pillow - GHSA-rr9w-vmjp-9cg9 / CVE-2026-137940 (no fixed release)
 # ----------------------------------------------------------------------------
-# Note: Use the PYSEC identifier as OSV-Scanner uses this as the primary ID
-# for Python ecosystem vulnerabilities.
 [[IgnoredVulns]]
-id = "PYSEC-2022-42969"
+id = "GHSA-rr9w-vmjp-9cg9"
+ignoreUntil = 2027-02-23
 reason = """
-DISPUTED ReDoS vulnerability in py package (transitive dependency of interrogate).
-Only affects Subversion repository path parsing, which this project does not use.
-interrogate is a dev dependency for docstring coverage checking.
-The py package is unmaintained but poses no security risk in this context.
-See: https://nvd.nist.gov/vuln/detail/CVE-2022-42969
-CVE: CVE-2022-42969, GHSA: GHSA-w596-4wvx-j9j6
+PIL.ImageMath integer divide/modulo can crash on INT32_MIN / -1. Moderate, local,
+availability only. pillow is a runtime dependency through pdfplumber, but neither
+pdfplumber nor rag_processor imports PIL.ImageMath, so the path is unreachable.
+All releases up to 13.0.0 (latest) are affected. Upgrade when a fix ships.
+See docs/known-vulnerabilities.md.
 """

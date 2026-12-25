@@ -840,17 +840,9 @@ upload_to_vcs_release = true
 # See docs/known-vulnerabilities.md for documented rationale on each ignored CVE.
 [tool.pip-audit]
 ignore-vuln = [
-    "PYSEC-2022-42969",  # py 1.11.0 - transitive via interrogate; no fix available
-    # markdown is only used by mkdocs at docs-build time, never to parse
-    # attacker-controlled input. CVE-2025-69534 has no upstream fix.
-    "PYSEC-2026-89",     # markdown - HTMLParser AssertionError on malformed input
-    # We use pyjwt only to VALIDATE Cloudflare-issued RS256 tokens (asymmetric).
-    # CVE-2025-45768 concerns symmetric-key length chosen by the calling app
-    # and is disputed by the supplier. No upstream fix.
-    "PYSEC-2025-183",    # pyjwt - disputed weak-encryption finding; N/A for RS256
-    # Starlette 0.50.0 fix requires upgrade to 1.0.1 (major version bump).
-    # FastAPI 0.123.9 does not yet pin a starlette >= 1.0.1 requirement; upgrading
-    # starlette independently risks silent incompatibility. Reassess when FastAPI
-    # releases a version that explicitly supports starlette >= 1.0.1.
-    "PYSEC-2026-161",    # starlette 0.50.0 - fix requires 1.0.1; blocked on FastAPI compat
+    # Pillow ImageMath divide/modulo can SIGFPE on INT32_MIN / -1. No fixed
+    # release exists (13.0.0 is latest). Nothing here or in pdfplumber uses
+    # PIL.ImageMath, so the code path is unreachable. Remove once Pillow > 13.0.0
+    # ships. Mirrored in osv-scanner.toml.
+    "CVE-2026-137940",   # pillow 13.0.0 (GHSA-rr9w-vmjp-9cg9)
 ]
