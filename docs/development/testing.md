@@ -76,8 +76,8 @@ tests/
 
 ### Test Markers
 
-`unit` and `integration` come from the directory a test is in, so do not add them by hand. The exception is
-`tests/e2e`, which marks itself `integration`. Mark a test that takes long as `slow`; `uv run nox -s fast` leaves
+`unit` and `integration` come from the directory a test is in, so do not add them by hand; tests in `tests/e2e`
+are marked `integration`. Mark a test that takes long as `slow`; `uv run nox -s fast` leaves
 those out.
 
 ```python

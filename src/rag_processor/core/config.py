@@ -52,7 +52,7 @@ class Settings(BaseSettings):
         pdf_probe_max_pages (int): Maximum pages read to classify a PDF.
         pdf_probe_timeout_seconds (float): Time limit for classifying one PDF.
         pdf_probe_memory_mb (int): Memory limit for classifying one PDF.
-        pdf_scanned_chars_threshold (int): PDFs with fewer chars per page classified as scanned.
+        pdf_scanned_chars_threshold (int): Chars per page under which a page may count as scanned.
         pdf_scanned_high_confidence_chars (int): Scanned-PDF high confidence chars per page threshold.
         pdf_digital_high_confidence_chars (int): Born-digital-PDF high confidence chars per page threshold.
         readiness_require_redis (bool): If true, readiness probe returns 503 when Redis is unreachable.
@@ -316,8 +316,9 @@ class Settings(BaseSettings):
         default=50,
         ge=0,
         description=(
-            "PDFs with fewer than this many extracted characters per page are "
-            "classified as scanned (image-based, needing OCR)."
+            "A PDF with fewer extracted characters per page than this is classified "
+            "as scanned if it also has no text, a picture, glyphs without characters "
+            "or text drawn as outlines. A picture page with fewer needs OCR."
         ),
     )
     pdf_scanned_high_confidence_chars: int = Field(

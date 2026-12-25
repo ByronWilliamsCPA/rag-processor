@@ -173,6 +173,35 @@ class TestCanonicalType:
         assert [mime for mime in allowed if mime not in MIME_EXTENSIONS] == []
 
 
+class TestPdfBehindWhiteSpace:
+    """PDF readers open these, so the upload has to accept them."""
+
+    @pytest.mark.parametrize(
+        "space",
+        [b"\r\n", b"  ", b"\n\n\n", b"\t\r\n "],
+        ids=["crlf", "blanks", "lines", "mixed"],
+    )
+    def test_is_a_pdf(self, tmp_path: Path, space: bytes) -> None:
+        content = space + samples.text_pdf()
+        path = tmp_path / "a.pdf"
+        path.write_bytes(content)
+
+        assert detect_mime_from_path(path) == "application/pdf"
+        assert detect_mime_from_bytes(content, "a.pdf") == "application/pdf"
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            b"\x00\x00" + samples.text_pdf(),
+            b"junk\r\n" + samples.text_pdf(),
+            b"\r\n" * 600 + samples.text_pdf(),
+        ],
+        ids=["nul-bytes", "other-text", "past-the-window"],
+    )
+    def test_anything_else_in_front_is_not(self, content: bytes) -> None:
+        assert detect_mime_from_bytes(content, "a.pdf") != "application/pdf"
+
+
 class TestUnrecognisedByLibmagic:
     """libmagic 5.46 answers "unknown" for many ZIP archives."""
 

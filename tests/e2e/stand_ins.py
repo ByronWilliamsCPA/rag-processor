@@ -675,14 +675,14 @@ def serve(app: FastAPI, stand_in: StandIn) -> Generator[None, None, None]:
         target=server.run, kwargs={"sockets": [listener]}, daemon=True
     )
     thread.start()
-    deadline = time.monotonic() + 10
-    while not server.started:
-        if not thread.is_alive() or time.monotonic() > deadline:
-            msg = "stand-in service did not start"
-            raise RuntimeError(msg)
-        time.sleep(0.01)
-    stand_in.url = f"http://127.0.0.1:{listener.getsockname()[1]}"
     try:
+        deadline = time.monotonic() + 10
+        while not server.started:
+            if not thread.is_alive() or time.monotonic() > deadline:
+                msg = "stand-in service did not start"
+                raise RuntimeError(msg)
+            time.sleep(0.01)
+        stand_in.url = f"http://127.0.0.1:{listener.getsockname()[1]}"
         yield
     finally:
         stand_in.release_all()

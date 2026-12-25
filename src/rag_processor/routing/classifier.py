@@ -15,7 +15,9 @@ from rag_processor.core.config import settings
 from rag_processor.models.job import FileClassification
 from rag_processor.routing.detector import FileTypeDetector
 from rag_processor.routing.pdf_probe import (
+    SCAN_COVERAGE,
     PdfText,
+    PicturePage,
     UnreadablePdfError,
     measure_text,
     probe_pdf,
@@ -51,11 +53,13 @@ class FileClassifier:
 
     Determines the appropriate processing pipeline based on file type
     and content analysis. For PDFs, distinguishes between scanned
-    (image-based) and born-digital (text-based) documents.
+    (image-based) and born-digital (text-based) documents. A document is
+    scanned as soon as one of its pages would be lost by extracting text.
 
     Args:
-        scanned_chars_threshold (int | None): Chars/page below which a PDF is scanned.
-            Defaults to the configured ``pdf_scanned_chars_threshold``.
+        scanned_chars_threshold (int | None): Characters below which a page holds
+            next to no text. Defaults to the configured
+            ``pdf_scanned_chars_threshold``.
         scanned_high_confidence_chars (int | None): Chars/page below which a scanned
             classification is 'high' confidence. Defaults to settings.
         digital_high_confidence_chars (int | None): Chars/page above which a born-digital
@@ -216,8 +220,11 @@ class FileClassifier:
     ) -> ClassificationResult:
         """Classify a PDF as scanned or born-digital.
 
-        PDFs with a low text density on the sampled pages are classified as
-        scanned.
+        It is scanned if a page is a picture whose text cannot be extracted, or a
+        page of glyphs whose characters the file does not say, or if the text is
+        scarce and there is something else the text could be in: no text at all,
+        a picture, glyphs of that kind, or a page drawn in curves. Scarce text
+        alone, as on slides and short letters, is still born-digital.
 
         Args:
             measure_pdf (Callable[[], PdfText]): Reads the text density.
@@ -238,7 +245,29 @@ class FileClassifier:
             )
 
         chars_per_page = text.sampled_chars / text.sampled_pages
-        if chars_per_page < self._scanned_chars_threshold:
+        needs_ocr = self._pages_needing_ocr(text)
+        scarce = chars_per_page < self._scanned_chars_threshold
+        # A page of glyphs without characters is lost like a scan. Fewer glyphs
+        # than the threshold may be decoration set in a symbol font.
+        unmapped = any(
+            count >= self._scanned_chars_threshold for count in text.unmapped_pages
+        )
+        # #ASSUME: Data Integrity: sending a text document to OCR costs time, while
+        # extracting text from a scan silently loses it, so doubt goes to OCR.
+        # #VERIFY: tests/unit/test_routing_accuracy.py counts both kinds of error.
+        if (
+            needs_ocr
+            or unmapped
+            or (
+                scarce
+                and (
+                    not text.sampled_chars
+                    or text.picture_pages
+                    or text.drawn_pages
+                    or text.unmapped_pages
+                )
+            )
+        ):
             classification = FileClassification.SCANNED_PDF
             is_clear_cut = chars_per_page < self._scanned_high_confidence_chars
         else:
@@ -251,6 +280,7 @@ class FileClassifier:
             "sampled_chars": text.sampled_chars,
             "chars_per_page": round(chars_per_page, 2),
             "threshold": self._scanned_chars_threshold,
+            "pages_needing_ocr": len(needs_ocr),
         }
         logger.debug("PDF classified", classification=classification.value, **details)
         return ClassificationResult(
@@ -258,6 +288,31 @@ class FileClassifier:
             confidence="high" if is_clear_cut else "medium",
             details=details,
         )
+
+    def _pages_needing_ocr(self, text: PdfText) -> list[PicturePage]:
+        """Pick the pages that extracting text would lose.
+
+        Args:
+            text (PdfText): What was found on the pages.
+
+        Returns:
+            list[PicturePage]: Pages that are one picture, with no text to speak
+            of or only invisible text.
+        """
+        pages = [
+            page
+            for page in text.picture_pages
+            if page.coverage >= SCAN_COVERAGE
+            and (page.hidden_text or page.chars < self._scanned_chars_threshold)
+        ]
+        # #EDGE: Data Integrity: a picture alone on the first page of a longer
+        # document is taken for its cover. A scanned first page in front of typed
+        # pages looks the same and is missed.
+        # #VERIFY: the accuracy set holds both and records the second as failing.
+        only_first = [page.number for page in pages] == [1]
+        if only_first and text.total_pages > 1 and not pages[0].hidden_text:
+            return []
+        return pages
 
     def _is_document_mime(self, mime_type: str) -> bool:
         """Check if MIME type is an office document.

@@ -169,6 +169,7 @@ nav:
       - Overview: guides/overview.md
       - Configuration: guides/configuration.md
       - Usage: guides/usage.md
+      - Routing Accuracy: guides/routing-accuracy.md
 
   - API Reference:
       - Overview: api-reference.md
