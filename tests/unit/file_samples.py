@@ -115,7 +115,11 @@ def zip_of(*members: str) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for member in members:
-            archive.writestr(member, "<xml/>" * 50)
+            # A fixed date: tests use these bytes as parameter ids, and ids
+            # that change with the clock stop `pytest -n auto`.
+            info = zipfile.ZipInfo(member, date_time=(2020, 1, 1, 0, 0, 0))
+            info.external_attr = 0o600 << 16  # what writestr() sets for a name
+            archive.writestr(info, "<xml/>" * 50, compress_type=zipfile.ZIP_DEFLATED)
     return buffer.getvalue()
 
 
