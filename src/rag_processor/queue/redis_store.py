@@ -69,6 +69,58 @@ FINISHED_FOLDERS_KEY = "files:finished"
 # Most records that are read in one round trip by a scan of all of them.
 SCAN_CHUNK_SIZE = 500
 
+# Recounts a batch inside Redis, so that nothing can change between reading the
+# jobs and storing the counts, and writes to the batch cannot make a recount start
+# over. These are the only rules for a batch's status.
+#
+# KEYS: the batch, its job list, anything else kept about it, then one key per
+# job (see `_batch_keys`). ARGV: number of job keys, retention in seconds (empty
+# to keep for good), time of the recount.
+# Returns nil if there is no such batch, "changed" if the job list is not the
+# size the caller saw, and else: status, previous status, completed, failed, total.
+_RECOUNT_SCRIPT = """
+local batch = redis.call('HMGET', KEYS[1], 'status', 'total_files')
+if not batch[1] then return false end
+local jobs = tonumber(ARGV[1])
+if redis.call('SCARD', KEYS[2]) ~= jobs then return 'changed' end
+
+local known, completed, failed, processing, warned = 0, 0, 0, 0, 0
+for i = #KEYS - jobs + 1, #KEYS do
+    local job = redis.call('HMGET', KEYS[i], 'status', 'warnings')
+    if job[1] then
+        known = known + 1
+        if job[1] == 'completed' then completed = completed + 1
+        elseif job[1] == 'failed' then failed = failed + 1
+        elseif job[1] == 'processing' then processing = processing + 1
+        end
+    end
+    if job[2] and job[2] ~= '' then warned = warned + 1 end
+end
+-- A file whose record is gone did not come through. Counted as failed, so the
+-- batch cannot read "completed" without it.
+local total = math.max(tonumber(batch[2]) or 0, known)
+failed = failed + total - known
+
+local status = 'queued'
+if total > 0 and completed + failed == total then
+    if failed == 0 then status = 'completed'
+    elseif completed == 0 then status = 'failed'
+    else status = 'partial'
+    end
+elseif processing > 0 or completed > 0 or failed > 0 then
+    status = 'processing'
+end
+
+-- The first write, and the only one that Redis can refuse (out of memory): a
+-- script that fails is not rolled back, so nothing may come before it.
+redis.call('HSET', KEYS[1], 'status', status, 'completed_files', completed,
+    'failed_files', failed, 'warning_files', warned, 'updated_at', ARGV[3])
+if ARGV[2] ~= '' then
+    for _, key in ipairs(KEYS) do redis.call('EXPIRE', key, ARGV[2]) end
+end
+return {status, batch[1], completed, failed, total}
+"""
+
 
 def batch_events_key(batch_id: UUID | str) -> str:
     """Build the key of a batch's replayable event history.
@@ -212,29 +264,6 @@ class BatchProgress:
             self.status in TERMINAL_BATCH_STATUSES
             and self.previous_status not in TERMINAL_BATCH_STATUSES
         )
-
-
-def _batch_status_from_counts(
-    *, completed: int, failed: int, processing: int, total: int
-) -> BatchStatus:
-    """Derive a batch's status from its job counts.
-
-    Args:
-        completed (int): Completed jobs.
-        failed (int): Failed jobs.
-        processing (int): Jobs being processed.
-        total (int): All jobs in the batch.
-
-    Returns:
-        BatchStatus: The batch status.
-    """
-    if total > 0 and completed + failed == total:
-        if failed == 0:
-            return BatchStatus.COMPLETED
-        return BatchStatus.FAILED if completed == 0 else BatchStatus.PARTIAL
-    if processing or completed or failed:
-        return BatchStatus.PROCESSING
-    return BatchStatus.QUEUED
 
 
 def _hget_optional(client: Any, key: str, field: str) -> str | None:
@@ -413,7 +442,7 @@ class RedisStore:
     def create_batch(self, batch: Batch, jobs: Sequence[Job]) -> None:
         """Save a new batch and all of its jobs in one transaction.
 
-        Either all of it is stored, with one expiry time, or nothing is. Saving
+        No reader sees only part of it, and all of it gets one expiry time. Saving
         the jobs one at a time would renew the expiry of all earlier ones each
         time, which grows with the square of the number of files.
 
@@ -516,61 +545,48 @@ class RedisStore:
         # #CRITICAL: Concurrency: two workers can finish jobs of one batch at the
         # same moment. A plain read-then-write lets the slower one overwrite the
         # final status with a stale "processing", and nothing would correct it.
-        # #VERIFY: WATCH the batch, so a recount that another one overtook starts
-        # again. That is enough because every job status change is followed by a
-        # recount: the last one to commit has seen them all. See
-        # TestBatchProgressRace.
+        # #VERIFY: one script reads the jobs and writes the counts, and every job
+        # status change is followed by a recount, so the last one has seen them
+        # all. See TestBatchProgressRace.
         batch_key = f"{BATCH_KEY_PREFIX}{batch_id}"
         jobs_key = f"{BATCH_JOBS_KEY_PREFIX}{batch_id}"
 
-        def _recount(pipe: Any) -> BatchProgress | None:
-            previous = _hget_optional(pipe, batch_key, "status")
-            if previous is None:
-                pipe.multi()
-                return None
-
-            job_keys = [
-                f"{JOB_KEY_PREFIX}{job_id}" for job_id in pipe.smembers(jobs_key)
-            ]
-            statuses = [pipe.hget(key, "status") for key in job_keys]
-            known = [s for s in statuses if s is not None]
-            with_warnings = sum(bool(pipe.hget(key, "warnings")) for key in job_keys)
-            completed = known.count(JobStatus.COMPLETED.value)
-            # A file whose record is gone did not come through. Counted as
-            # failed, so the batch cannot read "completed" without it.
-            total_files = _hget_optional(pipe, batch_key, "total_files")
-            total = max(int(total_files or 0), len(known))
-            failed = known.count(JobStatus.FAILED.value) + total - len(known)
-            status = _batch_status_from_counts(
-                completed=completed,
-                failed=failed,
-                processing=known.count(JobStatus.PROCESSING.value),
-                total=total,
+        while True:
+            # A script is given the keys it may touch, so ask for them first. Jobs
+            # are never taken off the list one by one, so the script can tell by
+            # its size that it is still the same list, and else asks to be given
+            # the new one.
+            pipe = self._redis.pipeline(transaction=False)
+            pipe.smembers(jobs_key)
+            pipe.hget(batch_key, "created_by_email")
+            job_ids, email = cast("tuple[set[str], str | None]", pipe.execute())
+            keys = self._batch_keys(batch_id, job_ids, email)
+            reply = cast(
+                "tuple[str, str, int, int, int] | str | None",
+                self._redis.eval(
+                    _RECOUNT_SCRIPT,
+                    len(keys),
+                    *keys,
+                    str(len(job_ids)),
+                    str(settings.job_retention_seconds or ""),
+                    datetime.now(tz=UTC).isoformat(),
+                ),
             )
+            if reply != "changed":
+                break
 
-            pipe.multi()
-            pipe.hset(
-                batch_key,
-                mapping={
-                    "status": status.value,
-                    "completed_files": str(completed),
-                    "failed_files": str(failed),
-                    "warning_files": str(with_warnings),
-                    "updated_at": datetime.now(tz=UTC).isoformat(),
-                },
-            )
-            return BatchProgress(
-                status=status,
-                previous_status=BatchStatus(previous),
-                completed=completed,
-                failed=failed,
-                total=total,
-            )
-
-        progress = self._transact(_recount, batch_key)
-        if progress is not None:
-            self._expire_batch(batch_id)
-        return progress
+        if reply is None:
+            return None
+        status, previous, completed, failed, total = cast(
+            "tuple[str, str, int, int, int]", reply
+        )
+        return BatchProgress(
+            status=BatchStatus(status),
+            previous_status=BatchStatus(previous),
+            completed=completed,
+            failed=failed,
+            total=total,
+        )
 
     def save_job(self, job: Job) -> None:
         """Save a job to Redis.

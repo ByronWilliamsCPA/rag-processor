@@ -85,6 +85,11 @@ def _creating(store: RedisStore, size: int) -> Callable[[], object]:
     return lambda: store.create_batch(batch, jobs)
 
 
+def _recounting(store: RedisStore, size: int) -> Callable[[], object]:
+    batch = _create(store, size)
+    return lambda: store.refresh_batch_progress(batch.batch_id)
+
+
 def _deleting(store: RedisStore, size: int) -> Callable[[], object]:
     batch = _create(store, size)
     return lambda: store.delete_batch(batch.batch_id)
@@ -95,7 +100,7 @@ def _scanning(store: RedisStore, size: int) -> Callable[[], object]:
     return store.recorded_folders
 
 
-@pytest.mark.parametrize("prepare", [_creating, _deleting, _scanning])
+@pytest.mark.parametrize("prepare", [_creating, _recounting, _deleting, _scanning])
 def test_round_trips_do_not_grow_with_the_number_of_files(
     store: RedisStore, prepare: Callable[[RedisStore, int], Callable[[], object]]
 ) -> None:
@@ -108,6 +113,25 @@ def test_round_trips_do_not_grow_with_the_number_of_files(
         taken.append(sent[0])
 
     assert taken[0] == taken[1], taken
+
+
+def test_a_recount_does_not_start_over_when_other_records_are_written(
+    store: RedisStore,
+) -> None:
+    """Every write renews the batch's expiry, which used to restart recounts."""
+    batch, jobs = _new_batch(JobStatus.COMPLETED, JobStatus.PROCESSING)
+    store.create_batch(batch, jobs)
+    with round_trips() as undisturbed:
+        store.refresh_batch_progress(batch.batch_id)
+
+    def write(number: int) -> None:
+        if number < 20:
+            store.update_job_status(jobs[1].job_id, retry_count=number)
+
+    with round_trips(write) as disturbed:
+        store.refresh_batch_progress(batch.batch_id)
+
+    assert disturbed == undisturbed
 
 
 def test_creating_a_batch_stores_what_saving_record_by_record_does(
