@@ -6,24 +6,28 @@ import { useCallback, useId, useMemo, useState } from 'react'
 import { ErrorCode, useDropzone, type FileRejection } from 'react-dropzone'
 import { useUploadStore } from '@/store/uploadStore'
 import { useUpload } from '@/hooks/useUpload'
+import { useUploadLimits } from '@/hooks/useUploadLimits'
 import { formatFileSize } from '@/lib/format'
-import {
-  ACCEPTED_FILE_TYPES,
-  MAX_FILE_SIZE_BYTES,
-  MAX_FILE_SIZE_MB,
-  type IngestResponse,
-} from '@/types/upload'
+import { describeLimits, maxFileSizeMb, MIB, typeLimitFor } from '@/lib/uploadLimits'
+import { ACCEPTED_FILE_TYPES, type IngestResponse } from '@/types/upload'
 import './FileUpload.css'
+
+/** Error code for a file over the limit of the service that processes it. */
+const TOO_LARGE_FOR_TYPE = 'too-large-for-type'
 
 /**
  * Say why a file was refused. The library's own text lists every accepted type.
  */
-function describeRejection({ file, errors }: FileRejection): string {
+function describeRejection({ file, errors }: FileRejection, maxMb: number): string {
+  // It names the smaller limit, so it says more than the general one
+  const forType = errors.find((error) => error.code === TOO_LARGE_FOR_TYPE)
+  if (forType) return `${file.name}: ${forType.message}`
+
   switch (errors[0]?.code) {
     case ErrorCode.FileInvalidType:
       return `${file.name}: this file type is not supported`
     case ErrorCode.FileTooLarge:
-      return `${file.name}: this file is ${formatFileSize(file.size)}. Files over ${MAX_FILE_SIZE_MB} MB cannot be uploaded.`
+      return `${file.name}: this file is ${formatFileSize(file.size)}. Files over ${maxMb} MB cannot be uploaded.`
     default:
       return `${file.name}: ${errors[0]?.message || 'Invalid file'}`
   }
@@ -58,6 +62,20 @@ export function FileUpload() {
   } = useUploadStore()
 
   const { upload } = useUpload()
+  const limits = useUploadLimits()
+  const maxMb = maxFileSizeMb(limits)
+
+  const checkTypeLimit = useCallback(
+    (file: File) => {
+      const limit = typeLimitFor(limits, file.name)
+      if (!limit || file.size <= limit.max_file_size_mb * MIB) return null
+      return {
+        code: TOO_LARGE_FOR_TYPE,
+        message: `this file is ${formatFileSize(file.size)}. ${limit.label} over ${limit.max_file_size_mb} MB cannot be processed.`,
+      }
+    },
+    [limits]
+  )
 
   // Why files of the last choice were left out, one line for each
   const [refusal, setRefusal] = useState<string | null>(null)
@@ -70,16 +88,18 @@ export function FileUpload() {
 
   const onDrop = useCallback(
     (acceptedFiles: File[], fileRejections: FileRejection[]) => {
-      setRefusal(fileRejections.map(describeRejection).join('\n') || null)
+      const lines = fileRejections.map((rejection) => describeRejection(rejection, maxMb))
+      setRefusal(lines.join('\n') || null)
       if (acceptedFiles.length > 0) addFiles(acceptedFiles)
     },
-    [addFiles]
+    [addFiles, maxMb]
   )
 
   const { getRootProps, getInputProps, isDragActive, isDragReject } = useDropzone({
     onDrop,
     accept: ACCEPTED_FILE_TYPES,
-    maxSize: MAX_FILE_SIZE_BYTES,
+    maxSize: maxMb * MIB,
+    validator: checkTypeLimit,
     disabled: isUploading,
   })
 
@@ -105,7 +125,7 @@ export function FileUpload() {
             <>
               <p>Drag and drop files here, or click to select files</p>
               <span className="dropzone-hint">
-                Max {MAX_FILE_SIZE_MB}MB per file. Supported: PDF, images, audio, video, documents
+                {describeLimits(limits)}. Supported: PDF, images, audio, video, documents
               </span>
             </>
           )}

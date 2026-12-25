@@ -121,4 +121,3 @@ export const MAX_FILES_PER_REQUEST = 100
 
 /** One file cannot be divided over several requests. */
 export const MAX_FILE_SIZE_MB = MAX_REQUEST_SIZE_MB
-export const MAX_FILE_SIZE_BYTES = MAX_REQUEST_SIZE_BYTES

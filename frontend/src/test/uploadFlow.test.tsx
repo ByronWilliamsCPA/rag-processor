@@ -11,6 +11,9 @@ import { useUploadStore } from '@/store/uploadStore'
 import type { IngestResponse } from '@/types/upload'
 import { mockApi, NoAnswer, restoreApi, type MockReply, type MockRequest } from './mockApi'
 
+// The server's limits are tested in uploadLimits.test.tsx
+vi.mock('@/hooks/useUploadLimits', () => ({ useUploadLimits: () => null }))
+
 const INGEST = 'POST /api/v1/ingest'
 
 const ingestResponse = {
