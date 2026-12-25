@@ -188,7 +188,6 @@ class BatchListResponse(BaseModel):
 
 @router.get(
     "",
-    response_model=BatchListResponse,
     status_code=status.HTTP_200_OK,
     summary="List batches",
     description=(
@@ -396,7 +395,6 @@ async def get_batch_results(
 
 @router.post(
     "/job/{job_id}/retry",
-    response_model=JobDetailResponse,
     status_code=status.HTTP_202_ACCEPTED,
     summary="Retry a failed job",
     description="Queue a failed job again, using the file that was uploaded.",

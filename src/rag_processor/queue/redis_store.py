@@ -113,6 +113,20 @@ def _batch_status_from_counts(
     return BatchStatus.QUEUED
 
 
+def _hget_optional(client: Any, key: str, field: str) -> str | None:
+    """Read one hash field that may be missing.
+
+    Args:
+        client (Any): Redis client, or a pipeline that is watching the key.
+        key (str): Hash to read.
+        field (str): Field name.
+
+    Returns:
+        str | None: The value, or None if the hash or field does not exist.
+    """
+    return cast("str | None", client.hget(key, field))
+
+
 class RedisStore:
     """Redis-based storage for batches and jobs.
 
@@ -260,7 +274,7 @@ class RedisStore:
         jobs_key = f"{BATCH_JOBS_KEY_PREFIX}{batch_id}"
 
         def _recount(pipe: Any) -> BatchProgress | None:
-            previous = cast("str | None", pipe.hget(batch_key, "status"))
+            previous = _hget_optional(pipe, batch_key, "status")
             if previous is None:
                 pipe.multi()
                 return None
@@ -300,7 +314,7 @@ class RedisStore:
         progress = self._transact(_recount, batch_key)
         if progress is not None:
             self._expire(batch_key, jobs_key, batch_events_key(batch_id))
-            email = cast("str | None", self._redis.hget(batch_key, "created_by_email"))
+            email = _hget_optional(self._redis, batch_key, "created_by_email")
             if email:
                 self._expire(f"{USER_BATCHES_KEY_PREFIX}{email}")
         return progress
@@ -397,7 +411,7 @@ class RedisStore:
         updates["updated_at"] = datetime.now(tz=UTC).isoformat()
 
         def _compare_and_set(pipe: Any) -> bool:
-            current = cast("str | None", pipe.hget(key, "status"))
+            current = _hget_optional(pipe, key, "status")
             allowed = current is not None and (
                 expected_status is None or JobStatus(current) in expected_status
             )
@@ -562,7 +576,7 @@ class RedisStore:
 
         # Delete batch
         batch_key = f"{BATCH_KEY_PREFIX}{batch_id}"
-        email = cast("str | None", self._redis.hget(batch_key, "created_by_email"))
+        email = _hget_optional(self._redis, batch_key, "created_by_email")
         if email:
             self._redis.zrem(f"{USER_BATCHES_KEY_PREFIX}{email}", str(batch_id))
         self._redis.delete(batch_key)
