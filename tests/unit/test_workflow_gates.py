@@ -157,10 +157,13 @@ def test_gate_fails_when_any_needed_job_did_not_succeed(
             assert _run_step(script, tmp_path, **outcome) == 1, outcome
 
 
-def test_a_failing_sonarcloud_quality_gate_fails_the_job() -> None:
+def test_sonarcloud_is_told_to_fail_on_a_red_quality_gate() -> None:
+    """Both settings; only a run on GitHub shows that the job then fails."""
     inputs = _job("sonarcloud.yml", "sonarcloud")["with"]
+    properties = (PROJECT_ROOT / "sonar-project.properties").read_text()
 
     assert inputs["fail-on-quality-gate"] is True
+    assert "sonar.qualitygate.wait=true" in properties.splitlines()
 
 
 @pytest.mark.parametrize("present", [True, False])

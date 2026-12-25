@@ -41,8 +41,8 @@ jobs:
       sonar-organization: 'byronwilliamscpa'
       sonar-project-key: 'ByronWilliamsCPA_rag-processor'
       skip-if-no-token: true
-      # A failing gate must not show green. Branch protection does not require
-      # this check, so a red result does not block a merge.
+      # A failing gate must not show green. sonar-project.properties also makes
+      # the scanner itself wait for the gate.
       fail-on-quality-gate: true
       no-build: false
     secrets:
