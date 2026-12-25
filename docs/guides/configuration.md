@@ -46,6 +46,7 @@ List values are JSON arrays, for example `["https://rag.example.com"]`.
 | `RAG_PROCESSOR_JWKS_STALE_SECONDS` | How long cached Cloudflare signing keys outlive their one-hour lifetime while the certs endpoint cannot be reached | `86400` |
 | `RAG_PROCESSOR_CORS_ALLOWED_ORIGINS` | Further origins that may call the API from a browser. `*` is refused at startup | `[]` |
 | `RAG_PROCESSOR_DOCS_ENABLED` | Serve `/openapi.json`, `/docs` and `/redoc`, which need no sign-in | `true` |
+| `RAG_PROCESSOR_METRICS_ENABLED` | Serve Prometheus metrics at `/metrics`, which needs no sign-in; see [Operations](operations.md#monitoring) | `true` |
 
 The API does not start when authentication is on and `RAG_PROCESSOR_CLOUDFLARE_TEAM_DOMAIN` (a host name, without
 `https://`) or `RAG_PROCESSOR_CLOUDFLARE_AUDIENCE_TAG` is missing.

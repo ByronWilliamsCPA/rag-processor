@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from rag_processor.core.config import settings
 from rag_processor.core.redis import get_redis_client as _get_shared_redis_client
+from rag_processor.job_outcomes import count_finished_job
 from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -143,6 +144,11 @@ def publish_event(event: BatchEvent, redis_client: redis.Redis | None = None) ->
         event_json = numbered.model_dump_json()
 
         pipe.multi()
+        # Counted with the announcement, which is made once per finished job.
+        if event.event_type is EventType.JOB_COMPLETED:
+            count_finished_job(pipe, None)
+        elif event.event_type is EventType.JOB_FAILED:
+            count_finished_job(pipe, str(event.data.get("error_code")))
         pipe.incr(sequence_key)
         # Publish to channel for real-time subscribers
         pipe.publish(channel, event_json)

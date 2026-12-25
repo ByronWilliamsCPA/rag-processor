@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from resource import struct_rusage
     from types import TracebackType
 
+    from redis.client import Pipeline
     from rq.job import Job as RQJob
     from rq.queue import Queue
 
@@ -186,6 +187,19 @@ class PipelineWorker(Worker):
             int: Seconds the next heartbeat stays valid.
         """
         return int(super().get_heartbeat_ttl(job)) + HEARTBEAT_MARGIN_SECONDS
+
+    def heartbeat(
+        self, timeout: int | None = None, pipeline: Pipeline | None = None
+    ) -> None:
+        """Keep this worker registered through a Redis outage it survives.
+
+        Args:
+            timeout (int | None): Seconds the registration stays valid without
+                another heartbeat, or None for RQ's default.
+            pipeline (Pipeline | None): Redis pipeline to use.
+        """
+        valid = (timeout or self.worker_ttl + 60) + HEARTBEAT_MARGIN_SECONDS
+        super().heartbeat(valid, pipeline)
 
     def perform_job(self, job: RQJob, queue: Queue) -> bool:
         """Run a job, keeping its personal data out of error reports.
