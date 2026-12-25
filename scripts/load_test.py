@@ -124,8 +124,9 @@ SMALL_KINDS = (
     Kind("wav-1m", ".wav", "audio/wav", MIB, 0.16),
 )
 LARGE_KINDS = (
-    Kind("scan-10m", ".pdf", "application/pdf", 10 * MIB, 0.7, large=True),
-    Kind("wav-10m", ".wav", "audio/wav", 10 * MIB, 0.3, large=True),
+    Kind("scan-10m", ".pdf", "application/pdf", 10 * MIB, 0.5, large=True),
+    Kind("pdf-10m", ".pdf", "application/pdf", 10 * MIB, 0.3, large=True),
+    Kind("wav-10m", ".wav", "audio/wav", 10 * MIB, 0.2, large=True),
 )
 KINDS = {kind.name: kind for kind in (*SMALL_KINDS, *LARGE_KINDS)}
 
@@ -868,16 +869,16 @@ def running_system(args: argparse.Namespace, root: Path) -> Iterator[System]:
                 "PREPARE_AUDIO_URL": f"http://127.0.0.1:{audio_port}",
                 "PREPARE_AUDIO_API_KEY": AUDIO_KEY,
             }
-            workers = [
-                Process(
+            workers: list[Any] = []
+            for number in range(1, args.workers + 1):
+                worker = Process(
                     f"worker-{number}",
                     ["-m", "rag_processor.queue.worker"],
                     worker_env,
                     root / f"worker-{number}.log",
                 )
-                for number in range(1, args.workers + 1)
-            ]
-            processes.extend(workers)
+                workers.append(worker)
+                processes.append(worker)
 
             def registered() -> bool:
                 for worker in workers:
@@ -1180,7 +1181,14 @@ class Load:
                 # What the upload page asks for when it opens.
                 await self._get(client, "/api/v1/user/me", "page")
                 await self._get(client, "/api/v1/ingest/limits", "page")
+                live = number < self.args.ws_listeners
                 followers: list[asyncio.Task[None]] = []
+                # Batches of a polling client that takes them in turn.
+                taking_turns: list[BatchView] = []
+                all_uploaded = asyncio.Event()
+                if not live and not self.args.poll_each_batch:
+                    turns = self._poll_in_turn(client, taking_turns, all_uploaded)
+                    followers.append(asyncio.create_task(turns))
                 for index, files in enumerate(requests):
                     if index:
                         pause = rng.uniform(0.5, 1.5) * self.args.think_seconds
@@ -1188,13 +1196,17 @@ class Load:
                     batch_id = await self._upload(client, files)
                     if batch_id is None:
                         continue
-                    view = BatchView(batch_id, live=number < self.args.ws_listeners)
-                    follow = (
-                        self._follow_live(client, view, headers)
-                        if view.live
-                        else self._follow_polling(client, view)
-                    )
-                    followers.append(asyncio.create_task(follow))
+                    view = BatchView(batch_id, live=live)
+                    if live:
+                        follow = self._follow_live(client, view, headers)
+                        followers.append(asyncio.create_task(follow))
+                    elif self.args.poll_each_batch:
+                        follow = self._follow_polling(client, view)
+                        followers.append(asyncio.create_task(follow))
+                    else:
+                        await self._status(view, client)
+                        taking_turns.append(view)
+                all_uploaded.set()
                 await asyncio.gather(*followers)
             finally:
                 self.sessions -= 1
@@ -1274,6 +1286,26 @@ class Load:
                 if finished and job["started_at"]:
                     self.job_seconds.append(finished - _timestamp(job["started_at"]))
             self.jobs[job["job_id"]] = (job["status"], finished)
+
+    async def _poll_in_turn(
+        self,
+        client: httpx.AsyncClient,
+        views: list[BatchView],
+        all_uploaded: asyncio.Event,
+    ) -> None:
+        """Ask about one unfinished batch per interval, each in its turn.
+
+        This stays within the rate limit however many batches a user has.
+        """
+        turn = 0
+        while True:
+            await asyncio.sleep(UI_POLL_SECONDS)
+            waiting = [view for view in views if not view.finished]
+            if waiting:
+                await self._status(waiting[turn % len(waiting)], client)
+                turn += 1
+            elif all_uploaded.is_set():
+                return
 
     async def _follow_polling(self, client: httpx.AsyncClient, view: BatchView) -> None:
         """Ask for the status until the batch has finished."""
@@ -1598,10 +1630,12 @@ def report(load: Load, sampler: Sampler, busy_before: float) -> str:
         {f"job failed: {code}": n for code, n in load.job_failures.items()}
     )
     pinned = f", gateway pinned to {args.gateway_cpus} CPU" if args.gateway_cpus else ""
+    polled = "every batch" if args.poll_each_batch else "one batch"
     settings = (
         f"{args.users} users, {args.files} files ({args.large_share:.0%} of them "
         f"10 MB), {args.workers} worker(s), {args.processing_seconds} s processing "
-        f"per file, {min(args.ws_listeners, args.users)} users with a WebSocket, "
+        f"per file, {min(args.ws_listeners, args.users)} users with a WebSocket "
+        f"and the rest asking about {polled} every {UI_POLL_SECONDS:.0f} s, "
         f"users start over {args.ramp_up:.0f} s, {args.users_per_address} user(s) "
         f"per client address, {cpus} CPUs{pinned}."
     )
@@ -1659,12 +1693,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="time a stand-in takes for each file (default %(default)s)",
     )
     add("--ws-listeners", type=int, default=10, help="users with a WebSocket")
+    add(
+        "--poll-each-batch",
+        action="store_true",
+        help="users without a socket ask about every batch every 5 s, as the web "
+        "UI does when it has none; default: about one batch every 5 s",
+    )
     add("--files-per-upload", type=int, default=5, help="small files per request")
     add("--large-share", type=float, default=0.1, help="share of 10 MB files")
     add("--users-per-address", type=int, default=1, help="users behind one address")
     add("--ramp-up", type=float, default=30.0, help="seconds until all have started")
     add("--think-seconds", type=float, default=5.0, help="mean pause between uploads")
-    add("--gateway-cpus", type=int, default=0, help="pin the gateway; 0: do not")
+    add(
+        "--gateway-cpus",
+        type=int,
+        default=1,
+        help="pin the gateway and its children; 0: do not (compose allows 1)",
+    )
     add("--timeout", type=float, help="give up after this many seconds")
     add("--seed", type=int, default=1)
     add("--log-level", default="WARNING", help="of the gateway and workers")

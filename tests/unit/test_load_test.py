@@ -239,6 +239,7 @@ def test_describe_status(response: httpx.Response, name: str) -> None:
         ("png-500k", Pipeline.OCR),
         ("wav-1m", Pipeline.TRANSCRIPTION),
         ("scan-10m", Pipeline.OCR),
+        ("pdf-10m", Pipeline.DOC_PROCESSING),
         ("wav-10m", Pipeline.TRANSCRIPTION),
     ],
 )
