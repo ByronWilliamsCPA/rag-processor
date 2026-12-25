@@ -24,6 +24,11 @@ between the batch and its end has no duration to go by:
 * a file of the batch is in no queue and on no live worker (a lost or stalled
   worker), or more than `QUEUE_LOOKAHEAD` jobs may be ahead of it.
 
+# #EDGE: Data integrity: size is all that is known about a file's content. One
+# that takes far longer than others of its size (a recording at a much lower bit
+# rate) is under-estimated until it has run past the usual time.
+# #VERIFY: predict on the recording's duration, if the gateway comes to read it.
+
 # #ASSUME: Data integrity: about the queues only this is assumed. Each is first
 # in, first out; a worker takes one job at a time, from the first of its queues
 # that has one (the order in its registration); and `QueueClient.queue_lists`

@@ -157,6 +157,10 @@ worked out from:
 It assumes that nothing further is uploaded. A file of high priority that someone uploads after
 yours can push your time back.
 
+It can also be plainly wrong. A file that takes much longer than others of its size did, such as a
+heavily compressed recording that plays for far longer, cannot be foreseen. The estimate is too
+short until that file has run over its usual time, and then it disappears.
+
 Often there is no estimate at all. That is deliberate: none is shown rather than a doubtful one.
 For example:
 

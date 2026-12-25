@@ -138,6 +138,11 @@ even if other workers are free.
 
 The run times say nothing about the load on a service. If it slows down, estimates lag until new runs are recorded.
 
+Size is the only thing known about a file's content, and for recordings it says little when bit rates differ. In a test
+with stand-in services, a recording that took 85 seconds where others of its size had taken 26 was first estimated at
+25 seconds, and documents queued behind it at up to 30 seconds too little. The estimate is withdrawn once a job has run
+5 seconds past the upper end of its usual time.
+
 ## Restarts and failures
 
 | What happens | Effect | What to do |
