@@ -106,13 +106,13 @@ The result column says:
 | met | The figure is within the target, in a full run with nothing against it |
 | met at reduced load | Within the target, but with fewer than 100 users or 1,000 files |
 | not judged | Within the target, but the run has a **Caution** (see below) |
-| NOT MET | The figure is outside the target |
+| NOT MET | The figure is outside the target. With "(see Caution)", the conditions of the run may be the cause |
 | not tested, not measured | The run could not show it |
 
 A **Caution** line under the heading says why a run's figures must not be used: it did not finish, not every file was
 completed, the machine was more than 20% busy before it or used more than 85% of its CPUs during it, the load generator
 ran more than 100 ms late (which adds to every latency), or the processes were not sampled for more than 5 s. Run it
-again on an idle machine. Do not quote a NOT MET from such a run either.
+again on an idle machine.
 
 The other figures help to find the cause of a miss: queue drain time and depth, the time each job occupied a worker,
 upload time for all sizes, events expected and missed, memory of the workers and Redis, and which processes used the

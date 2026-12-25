@@ -574,7 +574,8 @@ def _spread(values: Sequence[float]) -> str:
 
 def _verdict(met: bool, m: Measured) -> str:
     if not met:
-        return "NOT MET"
+        # A miss stays visible, but a busy machine can cause one.
+        return "NOT MET (see Caution)" if m.problems else "NOT MET"
     # A pass must not be quoted from a run that does not show it.
     if m.problems:
         return "not judged (see Caution)"

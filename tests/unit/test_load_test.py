@@ -288,7 +288,7 @@ def test_a_run_with_problems_cannot_pass_but_can_fail() -> None:
     broken = _measured(problems=["the run did not finish"], upload_large=[2.5])
 
     upload, *others = _results(broken)
-    assert upload == "NOT MET"
+    assert upload == "NOT MET (see Caution)"
     assert others == ["not judged (see Caution)"] * 5
 
 
