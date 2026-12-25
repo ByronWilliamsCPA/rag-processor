@@ -8,7 +8,10 @@
 #   api_key_env  Name of the environment variable that holds the API key, sent as
 #                `X-API-Key`. Never put the key itself in this file.
 #   timeout      Seconds one job may take in total, including retries and waiting.
-#   retries      Only for temporary failures: no connection, HTTP 429 and 5xx.
+#   retries      Only for temporary failures: no connection, HTTP 429 and 5xx. A
+#                recording is sent to Prepare-Audio again only if it cannot have
+#                been taken (no connection, 429 or 503): a second copy would be
+#                transcribed, and billed, again.
 #   options      Extra request parameters, passed to the service unchanged.
 
 pipelines:

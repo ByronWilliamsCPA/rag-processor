@@ -43,6 +43,9 @@ BATCH_JOBS_KEY_PREFIX = "batch_jobs:"
 # the job can no longer be running. Lets the sweeper find jobs whose worker died.
 ACTIVE_JOBS_KEY = "jobs:active"
 
+# Sorted set of one user's batch IDs, scored by creation time.
+USER_BATCHES_KEY_PREFIX = "user_batches:"
+
 
 def batch_events_key(batch_id: UUID | str) -> str:
     """Build the key of a batch's replayable event history.
@@ -110,6 +113,20 @@ def _batch_status_from_counts(
     return BatchStatus.QUEUED
 
 
+def _hget_optional(client: Any, key: str, field: str) -> str | None:
+    """Read one hash field that may be missing.
+
+    Args:
+        client (Any): Redis client, or a pipeline that is watching the key.
+        key (str): Hash to read.
+        field (str): Field name.
+
+    Returns:
+        str | None: The value, or None if the hash or field does not exist.
+    """
+    return cast("str | None", client.hget(key, field))
+
+
 class RedisStore:
     """Redis-based storage for batches and jobs.
 
@@ -175,6 +192,10 @@ class RedisStore:
             key, mapping=cast("Mapping[FieldT, EncodableT]", batch.to_redis_dict())
         )
         self._expire(key)
+        if batch.created_by_email:
+            index = f"{USER_BATCHES_KEY_PREFIX}{batch.created_by_email}"
+            self._redis.zadd(index, {str(batch.batch_id): batch.created_at.timestamp()})
+            self._expire(index)
         logger.debug("Batch saved to Redis", batch_id=str(batch.batch_id))
 
     def get_batch(self, batch_id: UUID | str) -> Batch | None:
@@ -253,7 +274,7 @@ class RedisStore:
         jobs_key = f"{BATCH_JOBS_KEY_PREFIX}{batch_id}"
 
         def _recount(pipe: Any) -> BatchProgress | None:
-            previous = cast("str | None", pipe.hget(batch_key, "status"))
+            previous = _hget_optional(pipe, batch_key, "status")
             if previous is None:
                 pipe.multi()
                 return None
@@ -293,6 +314,9 @@ class RedisStore:
         progress = self._transact(_recount, batch_key)
         if progress is not None:
             self._expire(batch_key, jobs_key, batch_events_key(batch_id))
+            email = _hget_optional(self._redis, batch_key, "created_by_email")
+            if email:
+                self._expire(f"{USER_BATCHES_KEY_PREFIX}{email}")
         return progress
 
     def save_job(self, job: Job) -> None:
@@ -387,7 +411,7 @@ class RedisStore:
         updates["updated_at"] = datetime.now(tz=UTC).isoformat()
 
         def _compare_and_set(pipe: Any) -> bool:
-            current = cast("str | None", pipe.hget(key, "status"))
+            current = _hget_optional(pipe, key, "status")
             allowed = current is not None and (
                 expected_status is None or JobStatus(current) in expected_status
             )
@@ -454,6 +478,84 @@ class RedisStore:
         # that polls does not see rows jump around.
         return sorted(jobs, key=lambda job: (job.created_at, str(job.job_id)))
 
+    def get_batches_by_email(self, email: str) -> list[Batch]:
+        """List the batches that were uploaded under an email address.
+
+        Entries whose batch has expired are removed from the index on the way.
+        The caller still has to check ownership.
+
+        Args:
+            email (str): Uploader's email address.
+
+        Returns:
+            list[Batch]: Batches, newest first.
+        """
+        index = f"{USER_BATCHES_KEY_PREFIX}{email}"
+        batch_ids = cast("list[str]", self._redis.zrevrange(index, 0, -1))
+        if not batch_ids:
+            return []
+
+        pipe = self._redis.pipeline(transaction=False)
+        for batch_id in batch_ids:
+            pipe.hgetall(f"{BATCH_KEY_PREFIX}{batch_id}")
+        rows = cast("list[dict[str, str]]", pipe.execute())
+
+        batches: list[Batch] = []
+        expired: list[str] = []
+        for batch_id, row in zip(batch_ids, rows, strict=True):
+            if not row:
+                expired.append(batch_id)
+                continue
+            try:
+                batches.append(Batch.from_redis_dict(row))
+            except (KeyError, ValueError):
+                logger.warning("Ignoring unreadable batch record", batch_id=batch_id)
+        if expired:
+            self._redis.zrem(index, *expired)
+        return batches
+
+    def requeue_failed_job(self, job_id: UUID | str, trace_id: UUID) -> bool:
+        """Reset a failed job so that it can be run again.
+
+        Args:
+            job_id (UUID | str): Job identifier.
+            trace_id (UUID): Identifier for the new run.
+
+        Returns:
+            bool: True if this call reset the job, False if it is not failed or
+                no longer exists.
+        """
+        key = f"{JOB_KEY_PREFIX}{job_id}"
+
+        def _reset(pipe: Any) -> bool:
+            if pipe.hget(key, "status") != JobStatus.FAILED.value:
+                pipe.multi()
+                return False
+            retries = int(pipe.hget(key, "retry_count") or 0)
+            pipe.multi()
+            pipe.hset(
+                key,
+                mapping={
+                    "status": JobStatus.QUEUED.value,
+                    "trace_id": str(trace_id),
+                    "retry_count": str(retries + 1),
+                    "error_code": "",
+                    "error_message": "",
+                    "result_path": "",
+                    "started_at": "",
+                    "completed_at": "",
+                    "updated_at": datetime.now(tz=UTC).isoformat(),
+                },
+            )
+            return True
+
+        # #CRITICAL: Concurrency: two retry requests can arrive together.
+        # #VERIFY: WATCH the job, so only one of them sees it as failed.
+        reset = self._transact(_reset, key)
+        if reset:
+            self._expire(key)
+        return reset
+
     def delete_batch(self, batch_id: UUID | str) -> None:
         """Delete a batch and its jobs from Redis.
 
@@ -473,7 +575,11 @@ class RedisStore:
         self._redis.delete(batch_jobs_key, batch_events_key(batch_id))
 
         # Delete batch
-        self._redis.delete(f"{BATCH_KEY_PREFIX}{batch_id}")
+        batch_key = f"{BATCH_KEY_PREFIX}{batch_id}"
+        email = _hget_optional(self._redis, batch_key, "created_by_email")
+        if email:
+            self._redis.zrem(f"{USER_BATCHES_KEY_PREFIX}{email}", str(batch_id))
+        self._redis.delete(batch_key)
 
         logger.info("Batch deleted", batch_id=str(batch_id), jobs_deleted=len(job_ids))
 
