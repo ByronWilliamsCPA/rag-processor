@@ -5,19 +5,21 @@ Provides Redis-based storage for batch and job metadata.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 from uuid import UUID  # noqa: TC003 - Used at runtime in function signatures
 
 import redis
 
+from rag_processor.core.config import settings
 from rag_processor.core.redis import get_redis_client
-from rag_processor.models.batch import Batch
-from rag_processor.models.job import Job
+from rag_processor.models.batch import TERMINAL_BATCH_STATUSES, Batch, BatchStatus
+from rag_processor.models.job import Job, JobStatus
 from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Collection, Mapping
 
     # redis-py's hset() takes Mapping[FieldT, EncodableT], a Mapping keyed by
     # a Union type. Mapping's key parameter is invariant, so a plain
@@ -28,12 +30,84 @@ if TYPE_CHECKING:
 
 UTC = timezone.utc  # noqa: UP017
 
+_T = TypeVar("_T")
+
 logger = get_logger(__name__)
 
 # Redis key prefixes
 BATCH_KEY_PREFIX = "batch:"
 JOB_KEY_PREFIX = "job:"
 BATCH_JOBS_KEY_PREFIX = "batch_jobs:"
+
+# Sorted set of running job IDs, scored by the time (epoch seconds) after which
+# the job can no longer be running. Lets the sweeper find jobs whose worker died.
+ACTIVE_JOBS_KEY = "jobs:active"
+
+
+def batch_events_key(batch_id: UUID | str) -> str:
+    """Build the key of a batch's replayable event history.
+
+    Args:
+        batch_id (UUID | str): Batch identifier.
+
+    Returns:
+        str: Redis list key (written by `websocket.events.publish_event`).
+    """
+    return f"{BATCH_KEY_PREFIX}{batch_id}:event_history"
+
+
+@dataclass(frozen=True)
+class BatchProgress:
+    """Outcome of recounting a batch.
+
+    Attributes:
+        status (BatchStatus): Status after the recount.
+        previous_status (BatchStatus): Status before the recount.
+        completed (int): Completed jobs.
+        failed (int): Failed jobs.
+        total (int): Jobs in the batch.
+    """
+
+    status: BatchStatus
+    previous_status: BatchStatus
+    completed: int
+    failed: int
+    total: int
+
+    @property
+    def just_finished(self) -> bool:
+        """Whether this recount is the one that finished the batch.
+
+        Returns:
+            bool: True for exactly one caller per time the batch finishes.
+        """
+        return (
+            self.status in TERMINAL_BATCH_STATUSES
+            and self.previous_status not in TERMINAL_BATCH_STATUSES
+        )
+
+
+def _batch_status_from_counts(
+    *, completed: int, failed: int, processing: int, total: int
+) -> BatchStatus:
+    """Derive a batch's status from its job counts.
+
+    Args:
+        completed (int): Completed jobs.
+        failed (int): Failed jobs.
+        processing (int): Jobs being processed.
+        total (int): All jobs in the batch.
+
+    Returns:
+        BatchStatus: The batch status.
+    """
+    if total > 0 and completed + failed == total:
+        if failed == 0:
+            return BatchStatus.COMPLETED
+        return BatchStatus.FAILED if completed == 0 else BatchStatus.PARTIAL
+    if processing or completed or failed:
+        return BatchStatus.PROCESSING
+    return BatchStatus.QUEUED
 
 
 class RedisStore:
@@ -58,6 +132,38 @@ class RedisStore:
             # Decoded (str) client from the shared pool; see core/redis.py.
             self._redis = get_redis_client(decode_responses=True)
 
+    def _expire(self, *keys: str) -> None:
+        """(Re)start the retention period on keys that were just written.
+
+        Args:
+            *keys (str): Redis keys to expire.
+        """
+        ttl = settings.job_retention_seconds
+        if ttl is None:
+            return
+        for key in keys:
+            self._redis.expire(key, ttl)
+
+    def _transact(self, func: Callable[[Any], _T], *keys: str) -> _T:
+        """Run a read-then-write that is retried if a watched key changes.
+
+        Args:
+            func (Callable[[Any], _T]): Reads with the pipeline it is given, calls
+                `multi()`, queues its writes, and returns the result.
+            *keys (str): Keys to watch from the start.
+
+        Returns:
+            _T: Whatever `func` returned on the attempt that was committed.
+        """
+        # redis-py types the callback as returning None, although it supports
+        # returning a value through `value_from_callable`.
+        return cast(
+            "_T",
+            self._redis.transaction(
+                cast("Callable[[Any], None]", func), *keys, value_from_callable=True
+            ),
+        )
+
     def save_batch(self, batch: Batch) -> None:
         """Save a batch to Redis.
 
@@ -68,6 +174,7 @@ class RedisStore:
         self._redis.hset(
             key, mapping=cast("Mapping[FieldT, EncodableT]", batch.to_redis_dict())
         )
+        self._expire(key)
         logger.debug("Batch saved to Redis", batch_id=str(batch.batch_id))
 
     def get_batch(self, batch_id: UUID | str) -> Batch | None:
@@ -114,10 +221,75 @@ class RedisStore:
             updates["status"] = status
 
         if updates:
+            updates["updated_at"] = datetime.now(tz=UTC).isoformat()
             self._redis.hset(key, mapping=cast("Mapping[FieldT, EncodableT]", updates))
+            self._expire(key)
             logger.debug(
                 "Batch status updated", batch_id=str(batch_id), updates=updates
             )
+
+    def refresh_batch_progress(self, batch_id: UUID | str) -> BatchProgress | None:
+        """Recount a batch's jobs and store the result atomically.
+
+        Args:
+            batch_id (UUID | str): Batch identifier.
+
+        Returns:
+            BatchProgress | None: The new counts and status, or None if the batch
+                no longer exists.
+        """
+        # #CRITICAL: Concurrency: two workers can finish jobs of one batch at the
+        # same moment. A plain read-then-write lets the slower one overwrite the
+        # final status with a stale "processing", and nothing would correct it.
+        # #VERIFY: WATCH the batch, so a recount that another one overtook starts
+        # again. That is enough because every job status change is followed by a
+        # recount: the last one to commit has seen them all. See
+        # TestBatchProgressRace.
+        batch_key = f"{BATCH_KEY_PREFIX}{batch_id}"
+        jobs_key = f"{BATCH_JOBS_KEY_PREFIX}{batch_id}"
+
+        def _recount(pipe: Any) -> BatchProgress | None:
+            previous = cast("str | None", pipe.hget(batch_key, "status"))
+            if previous is None:
+                pipe.multi()
+                return None
+
+            statuses = [
+                pipe.hget(f"{JOB_KEY_PREFIX}{job_id}", "status")
+                for job_id in pipe.smembers(jobs_key)
+            ]
+            known = [s for s in statuses if s is not None]
+            completed = known.count(JobStatus.COMPLETED.value)
+            failed = known.count(JobStatus.FAILED.value)
+            status = _batch_status_from_counts(
+                completed=completed,
+                failed=failed,
+                processing=known.count(JobStatus.PROCESSING.value),
+                total=len(known),
+            )
+
+            pipe.multi()
+            pipe.hset(
+                batch_key,
+                mapping={
+                    "status": status.value,
+                    "completed_files": str(completed),
+                    "failed_files": str(failed),
+                    "updated_at": datetime.now(tz=UTC).isoformat(),
+                },
+            )
+            return BatchProgress(
+                status=status,
+                previous_status=BatchStatus(previous),
+                completed=completed,
+                failed=failed,
+                total=len(known),
+            )
+
+        progress = self._transact(_recount, batch_key)
+        if progress is not None:
+            self._expire(batch_key, jobs_key, batch_events_key(batch_id))
+        return progress
 
     def save_job(self, job: Job) -> None:
         """Save a job to Redis.
@@ -133,6 +305,7 @@ class RedisStore:
         # Add to batch's job list
         batch_jobs_key = f"{BATCH_JOBS_KEY_PREFIX}{job.batch_id}"
         self._redis.sadd(batch_jobs_key, str(job.job_id))
+        self._expire(key, batch_jobs_key)
 
         logger.debug(
             "Job saved to Redis",
@@ -162,39 +335,91 @@ class RedisStore:
         job_id: UUID | str,
         *,
         status: str | None = None,
+        error_code: str | None = None,
         error_message: str | None = None,
         retry_count: int | None = None,
         started_at: str | None = None,
         completed_at: str | None = None,
-    ) -> None:
+        expected_status: Collection[JobStatus] | None = None,
+    ) -> bool:
         """Update job status fields.
+
+        Never creates a job: updating one that was deleted or has expired is a
+        no-op, so a late worker cannot leave behind a partial record.
 
         Args:
             job_id (UUID | str): Job identifier.
             status (str | None): New status value.
+            error_code (str | None): Machine-readable failure reason.
             error_message (str | None): Error message if failed.
             retry_count (int | None): Updated retry count.
             started_at (str | None): Processing start time (ISO format).
             completed_at (str | None): Processing completion time (ISO format).
+            expected_status (Collection[JobStatus] | None): Only update if the job
+                is currently in one of these states.
+
+        Returns:
+            bool: True if the job was updated.
         """
         key = f"{JOB_KEY_PREFIX}{job_id}"
-        updates: dict[str, str] = {}
+        fields = {
+            "status": status,
+            "error_code": error_code,
+            "error_message": error_message,
+            "retry_count": retry_count,
+            "started_at": started_at,
+            "completed_at": completed_at,
+        }
+        updates = {name: str(v) for name, v in fields.items() if v is not None}
+        if not updates:
+            return False
+        updates["updated_at"] = datetime.now(tz=UTC).isoformat()
 
-        if status is not None:
-            updates["status"] = status
-        if error_message is not None:
-            updates["error_message"] = error_message
-        if retry_count is not None:
-            updates["retry_count"] = str(retry_count)
-        if started_at is not None:
-            updates["started_at"] = started_at
-        if completed_at is not None:
-            updates["completed_at"] = completed_at
+        def _compare_and_set(pipe: Any) -> bool:
+            current = cast("str | None", pipe.hget(key, "status"))
+            allowed = current is not None and (
+                expected_status is None or JobStatus(current) in expected_status
+            )
+            pipe.multi()
+            if allowed:
+                pipe.hset(key, mapping=updates)
+            return allowed
 
-        if updates:
-            updates["updated_at"] = datetime.now(tz=UTC).isoformat()
-            self._redis.hset(key, mapping=cast("Mapping[FieldT, EncodableT]", updates))
+        updated = self._transact(_compare_and_set, key)
+        if updated:
+            self._expire(key)
             logger.debug("Job status updated", job_id=str(job_id), updates=updates)
+        return updated
+
+    def mark_active(self, job_id: UUID | str, deadline: float) -> None:
+        """Record that a job is running and must be done by a deadline.
+
+        Args:
+            job_id (UUID | str): Job identifier.
+            deadline (float): Epoch seconds after which the job cannot still run.
+        """
+        self._redis.zadd(ACTIVE_JOBS_KEY, {str(job_id): deadline})
+
+    def clear_active(self, job_id: UUID | str) -> None:
+        """Forget that a job is running.
+
+        Args:
+            job_id (UUID | str): Job identifier.
+        """
+        self._redis.zrem(ACTIVE_JOBS_KEY, str(job_id))
+
+    def get_overdue_jobs(self, now: float) -> list[str]:
+        """List jobs that should have finished by now but never reported back.
+
+        Args:
+            now (float): Current time in epoch seconds.
+
+        Returns:
+            list[str]: Job IDs, most overdue first.
+        """
+        return cast(
+            "list[str]", self._redis.zrangebyscore(ACTIVE_JOBS_KEY, "-inf", now)
+        )
 
     def get_batch_jobs(self, batch_id: UUID | str) -> list[Job]:
         """Get all jobs for a batch.
@@ -203,18 +428,20 @@ class RedisStore:
             batch_id (UUID | str): Batch identifier.
 
         Returns:
-            list[Job]: List of jobs in the batch.
+            list[Job]: Jobs in the batch, in upload order.
         """
         batch_jobs_key = f"{BATCH_JOBS_KEY_PREFIX}{batch_id}"
         job_ids = cast("set[str]", self._redis.smembers(batch_jobs_key))
 
-        jobs = []
+        pipe = self._redis.pipeline(transaction=False)
         for job_id in job_ids:
-            job = self.get_job(job_id)
-            if job:
-                jobs.append(job)
+            pipe.hgetall(f"{JOB_KEY_PREFIX}{job_id}")
+        records = cast("list[dict[str, str]]", pipe.execute())
+        jobs = [Job.from_redis_dict(record) for record in records if record]
 
-        return jobs
+        # The IDs come from a Redis set, which has no order. Sort so a client
+        # that polls does not see rows jump around.
+        return sorted(jobs, key=lambda job: (job.created_at, str(job.job_id)))
 
     def delete_batch(self, batch_id: UUID | str) -> None:
         """Delete a batch and its jobs from Redis.
@@ -229,9 +456,10 @@ class RedisStore:
         # Delete jobs
         for job_id in job_ids:
             self._redis.delete(f"{JOB_KEY_PREFIX}{job_id}")
+            self.clear_active(job_id)
 
-        # Delete batch jobs set
-        self._redis.delete(batch_jobs_key)
+        # Delete batch jobs set and the event history kept for replay
+        self._redis.delete(batch_jobs_key, batch_events_key(batch_id))
 
         # Delete batch
         self._redis.delete(f"{BATCH_KEY_PREFIX}{batch_id}")

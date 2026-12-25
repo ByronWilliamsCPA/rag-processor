@@ -6,18 +6,30 @@ Functions for enqueuing jobs and checking their status.
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
-from uuid import UUID  # noqa: TC003 - Used at runtime in function signatures
+from uuid import UUID
+
+from redis.exceptions import RedisError
+from rq.timeouts import JobTimeoutException
 
 from rag_processor.models.batch import Batch, BatchStatus
 from rag_processor.models.job import Job, JobStatus
+from rag_processor.models.job_errors import JobErrorCode, describe_job_error
 from rag_processor.queue.client import get_queue_client
 from rag_processor.queue.redis_store import get_redis_store
 from rag_processor.utils.logging import get_logger
+from rag_processor.websocket.events import (
+    BatchEvent,
+    EventType,
+    create_batch_event,
+    create_job_event,
+    publish_event,
+)
 
 if TYPE_CHECKING:
-    from rag_processor.queue.redis_store import RedisStore
+    from rag_processor.queue.redis_store import BatchProgress, RedisStore
 
 UTC = timezone.utc  # noqa: UP017
 
@@ -25,6 +37,30 @@ logger = get_logger(__name__)
 
 # Default per-job processing timeout (seconds) applied when enqueuing to RQ.
 JOB_TIMEOUT_SECONDS = 600
+
+# Extra time after the timeout before a silent job is declared lost. RQ enforces
+# the timeout, so a job past this point has no live worker.
+LOST_JOB_GRACE_SECONDS = 60
+
+
+def _publish(event: BatchEvent) -> None:
+    """Publish a live-update event without ever failing the caller.
+
+    Args:
+        event (BatchEvent): Event to publish.
+    """
+    # #ASSUME: External Resources: events are only a hint to refresh. The job
+    # and batch records are the source of truth, so losing one is acceptable.
+    # #VERIFY: call this after the matching record was written, never before.
+    try:
+        publish_event(event)
+    except (RedisError, OSError) as exc:
+        logger.warning(
+            "Could not publish batch event",
+            event_type=event.event_type.value,
+            batch_id=str(event.batch_id),
+            error=str(exc),
+        )
 
 
 def enqueue_job(job: Job) -> str:
@@ -86,13 +122,36 @@ def enqueue_batch_jobs(batch: Batch, jobs: list[Job]) -> list[str]:
 
     # Save batch first
     store.save_batch(batch)
+    _publish(
+        create_batch_event(
+            EventType.BATCH_CREATED,
+            batch.batch_id,
+            batch.status.value,
+            f"Batch created with {len(jobs)} file(s)",
+            total_files=len(jobs),
+        )
+    )
 
+    # Persist every job before enqueuing any. A fast worker could otherwise
+    # finish the first job while it is still the only one saved, and the batch
+    # would be reported as complete.
     enqueued_rq_jobs: list[Any] = []
     try:
         for job in jobs:
-            # Persist job metadata, then enqueue. Tracking the RQ job lets us
-            # cancel it during rollback if a later job fails to enqueue.
             store.save_job(job)
+            _publish(
+                create_job_event(
+                    EventType.JOB_QUEUED,
+                    job.batch_id,
+                    job.job_id,
+                    job.status.value,
+                    f"{job.filename} is waiting to be processed",
+                    filename=job.filename,
+                )
+            )
+        for job in jobs:
+            # Tracking the RQ job lets us cancel it during rollback if a later
+            # job fails to enqueue.
             rq_job = client.enqueue(
                 process_job_task,
                 str(job.job_id),
@@ -129,10 +188,8 @@ def _rollback_enqueued_batch(
     the remaining cleanup, since this runs while handling an enqueue failure.
 
     Note: ``rq_job.cancel()`` only removes a job that is still *queued*; it
-    cannot stop one a worker has already started. A worker mid-run could write
-    job status after ``delete_batch`` here, recreating an orphaned ``job:{id}``
-    hash. ``process_job_task`` guards against this by bailing if its parent
-    batch has disappeared, which closes all but a narrow TOCTOU window.
+    cannot stop one a worker has already started. That worker cannot bring the
+    deleted job back: ``RedisStore.update_job_status`` never creates a record.
 
     Args:
         store (RedisStore): Redis store used to delete the batch and its jobs.
@@ -217,60 +274,63 @@ async def get_batch_status_async(
 
 
 def update_batch_progress(batch_id: UUID | str) -> None:
-    """Update batch progress based on job statuses.
+    """Recount a batch and announce it if this call finished it.
 
     Args:
         batch_id (UUID | str): Batch identifier.
     """
-    store = get_redis_store()
-    batch = store.get_batch(batch_id)
+    progress = get_redis_store().refresh_batch_progress(batch_id)
 
-    if batch is None:
+    if progress is None:
         logger.warning("Batch not found for progress update", batch_id=str(batch_id))
         return
-
-    jobs = store.get_batch_jobs(batch_id)
-
-    # Count job statuses
-    completed = sum(1 for j in jobs if j.status == JobStatus.COMPLETED)
-    failed = sum(1 for j in jobs if j.status == JobStatus.FAILED)
-    processing = sum(1 for j in jobs if j.status == JobStatus.PROCESSING)
-
-    # Determine batch status
-    if completed + failed == len(jobs) and len(jobs) > 0:
-        if failed == 0:
-            new_status = BatchStatus.COMPLETED
-        elif completed == 0:
-            new_status = BatchStatus.FAILED
-        else:
-            new_status = BatchStatus.PARTIAL
-    elif processing > 0 or completed > 0:
-        new_status = BatchStatus.PROCESSING
-    else:
-        new_status = BatchStatus.QUEUED
-
-    store.update_batch_status(
-        batch_id,
-        completed_files=completed,
-        failed_files=failed,
-        status=new_status.value,
-    )
 
     logger.debug(
         "Batch progress updated",
         batch_id=str(batch_id),
-        status=new_status.value,
-        completed=completed,
-        failed=failed,
-        total=len(jobs),
+        status=progress.status.value,
+        completed=progress.completed,
+        failed=progress.failed,
+        total=progress.total,
+    )
+    if progress.just_finished:
+        _publish(_batch_finished_event(batch_id, progress))
+
+
+def _batch_finished_event(batch_id: UUID | str, progress: BatchProgress) -> BatchEvent:
+    """Build the event that announces a finished batch.
+
+    A partly failed batch is announced as `batch_completed` with the status
+    `partial`; `batch_failed` means nothing succeeded.
+
+    Args:
+        batch_id (UUID | str): Batch identifier.
+        progress (BatchProgress): Final counts and status.
+
+    Returns:
+        BatchEvent: The event to publish.
+    """
+    event_type = (
+        EventType.BATCH_FAILED
+        if progress.status is BatchStatus.FAILED
+        else EventType.BATCH_COMPLETED
+    )
+    return create_batch_event(
+        event_type,
+        UUID(str(batch_id)),
+        progress.status.value,
+        f"{progress.completed} of {progress.total} file(s) processed",
+        completed_files=progress.completed,
+        failed_files=progress.failed,
+        total_files=progress.total,
     )
 
 
 def process_job_task(job_id: str) -> dict[str, str]:
     """RQ task to process a job.
 
-    This function is called by RQ workers. It loads the job,
-    simulates processing (for now), and updates the status.
+    Runs in an RQ worker. Claims the job, runs its pipeline, and records the
+    outcome on the job and its batch.
 
     Args:
         job_id (str): Job identifier.
@@ -285,28 +345,11 @@ def process_job_task(job_id: str) -> dict[str, str]:
         logger.error("Job not found for processing", job_id=job_id)
         return {"status": "error", "error": "Job not found"}
 
-    logger.info(
-        "Processing job",
-        job_id=job_id,
-        batch_id=str(job.batch_id),
-        filename=job.filename,
-        pipeline=job.routed_to.value,
-    )
-
-    # Guard against the enqueue-rollback orphan race: if the parent batch has
-    # been deleted (e.g. _rollback_enqueued_batch ran after this job was already
-    # picked up by a worker), do not write any job status — doing so would
-    # recreate an orphaned job:{id} hash with no parent batch. Bail cleanly.
-    # A narrow TOCTOU window remains between this check and the writes below;
-    # it is acceptable given enqueue is gated behind enqueue_enabled and the
-    # rollback path is itself an error path.
-    # FIXME(reconciliation): there is currently no automated reconciler for jobs
-    # orphaned by this race or left in PROCESSING when failure recording fails
-    # (see the best-effort handler below). Recovery is manual until a periodic
-    # sweep (e.g. reconcile_orphaned_jobs) is added alongside the rollback path.
+    # An enqueue that failed partway deletes its batch, but cannot recall a job
+    # a worker has already picked up.
     if store.get_batch(job.batch_id) is None:
         logger.warning(
-            "Parent batch missing; skipping job to avoid orphan",
+            "Parent batch missing; skipping job",
             job_id=job_id,
             batch_id=str(job.batch_id),
         )
@@ -316,45 +359,68 @@ def process_job_task(job_id: str) -> dict[str, str]:
             "error": "Parent batch not found",
         }
 
-    # Mark job as processing
-    store.update_job_status(
+    # #CRITICAL: Concurrency: RQ can hand the same job to a second worker, and
+    # the batch may be deleted between the check above and this write.
+    # #VERIFY: claim the job with a compare-and-set, which fails if it is gone or
+    # no longer queued. The deadline is recorded first, so a worker that dies
+    # right after claiming is still found by fail_stale_jobs().
+    store.mark_active(
+        job_id, time.time() + JOB_TIMEOUT_SECONDS + LOST_JOB_GRACE_SECONDS
+    )
+    claimed = store.update_job_status(
         job_id,
         status=JobStatus.PROCESSING.value,
         started_at=datetime.now(tz=UTC).isoformat(),
+        expected_status=(JobStatus.QUEUED,),
     )
+    if not claimed:
+        logger.warning(
+            "Job is no longer queued; skipping",
+            job_id=job_id,
+            batch_id=str(job.batch_id),
+        )
+        return {"status": "skipped", "job_id": job_id, "error": "Job not queued"}
 
-    # Update batch progress
+    logger.info(
+        "Processing job",
+        job_id=job_id,
+        batch_id=str(job.batch_id),
+        filename=job.filename,
+        pipeline=job.routed_to.value,
+    )
+    _publish(
+        create_job_event(
+            EventType.JOB_PROCESSING,
+            job.batch_id,
+            job.job_id,
+            JobStatus.PROCESSING.value,
+            f"Processing {job.filename}",
+            filename=job.filename,
+        )
+    )
     update_batch_progress(job.batch_id)
 
     try:
-        # TODO: Actually call the pipeline adapter here (Sprint 1.15)
-        # For now, we just simulate success
-        # In production, this would:
-        # 1. Call the appropriate PipelineAdapter based on job.routed_to
-        # 2. Poll for completion
         _run_pipeline(job)
     except Exception as exc:
         # Worker boundary: any pipeline failure must be recorded against the
         # job and reflected in the batch rather than crashing the worker and
-        # leaving the batch stuck in PROCESSING forever.
+        # leaving the batch stuck in PROCESSING.
         logger.exception(
             "Job processing failed",
             job_id=job_id,
             batch_id=str(job.batch_id),
         )
-        # Best-effort failure recording. If the pipeline failed because Redis
-        # itself is down (a likely correlated cause), these writes can raise
-        # too; swallow so the worker exits cleanly. RQ will mark the task
-        # failed, and a later reconciliation/retry can recover the stuck job —
-        # better than crashing the worker here.
+        code = (
+            JobErrorCode.TIMEOUT
+            if isinstance(exc, JobTimeoutException)
+            else JobErrorCode.INTERNAL_ERROR
+        )
+        # If Redis itself is down these writes fail too. Swallow that so the
+        # worker exits cleanly: the job keeps its deadline in the active set, so
+        # fail_stale_jobs() records the failure once Redis is back.
         try:
-            store.update_job_status(
-                job_id,
-                status=JobStatus.FAILED.value,
-                error_message=str(exc),
-                completed_at=datetime.now(tz=UTC).isoformat(),
-            )
-            update_batch_progress(job.batch_id)
+            _fail_job(store, job, code)
         except Exception:
             logger.exception(
                 "Failed to record job failure (Redis may be unavailable)",
@@ -363,37 +429,120 @@ def process_job_task(job_id: str) -> dict[str, str]:
             )
         return {"status": "failed", "job_id": job_id, "error": str(exc)}
 
-    # Mark job as completed
-    store.update_job_status(
+    completed = store.update_job_status(
         job_id,
         status=JobStatus.COMPLETED.value,
         completed_at=datetime.now(tz=UTC).isoformat(),
+        expected_status=(JobStatus.PROCESSING,),
     )
+    store.clear_active(job_id)
+    if not completed:
+        logger.warning(
+            "Job finished after it was deleted or marked failed; result ignored",
+            job_id=job_id,
+            batch_id=str(job.batch_id),
+        )
+        return {"status": "skipped", "job_id": job_id, "error": "Job not processing"}
 
-    # Update batch progress
+    _publish(
+        create_job_event(
+            EventType.JOB_COMPLETED,
+            job.batch_id,
+            job.job_id,
+            JobStatus.COMPLETED.value,
+            f"{job.filename} is done",
+            filename=job.filename,
+        )
+    )
     update_batch_progress(job.batch_id)
-
-    logger.info(
-        "Job completed",
-        job_id=job_id,
-        batch_id=str(job.batch_id),
-    )
+    logger.info("Job completed", job_id=job_id, batch_id=str(job.batch_id))
 
     return {"status": "completed", "job_id": job_id}
+
+
+def _fail_job(store: RedisStore, job: Job, code: JobErrorCode) -> bool:
+    """Record a failure on a job that has not finished, and update its batch.
+
+    Args:
+        store (RedisStore): Redis store.
+        job (Job): The job that failed.
+        code (JobErrorCode): Why it failed.
+
+    Returns:
+        bool: True if this call marked the job failed, False if it had already
+            finished or no longer exists.
+    """
+    message = describe_job_error(code).message
+    failed = store.update_job_status(
+        job.job_id,
+        status=JobStatus.FAILED.value,
+        error_code=code.value,
+        error_message=message,
+        completed_at=datetime.now(tz=UTC).isoformat(),
+        expected_status=(JobStatus.QUEUED, JobStatus.PROCESSING),
+    )
+    if failed:
+        _publish(
+            create_job_event(
+                EventType.JOB_FAILED,
+                job.batch_id,
+                job.job_id,
+                JobStatus.FAILED.value,
+                message,
+                filename=job.filename,
+                error_code=code.value,
+            )
+        )
+    # Recount even if the job was already failed: an earlier attempt may have
+    # been interrupted between the two writes.
+    update_batch_progress(job.batch_id)
+    store.clear_active(job.job_id)
+    return failed
+
+
+def fail_stale_jobs() -> int:
+    """Fail jobs whose worker died before it could report a result.
+
+    A worker that is killed (out of memory, container restart) writes nothing,
+    which would leave the job and its batch in `processing` forever. Safe to run
+    from several gateways at once.
+
+    Returns:
+        int: Number of jobs marked failed.
+    """
+    store = get_redis_store()
+    recovered = 0
+    for job_id in store.get_overdue_jobs(time.time()):
+        try:
+            job = store.get_job(job_id)
+        except (KeyError, ValueError):
+            # Overdue jobs come back in the same order every time, so raising
+            # here would block recovery of every job behind this one for good.
+            logger.exception("Unreadable job record; skipping", job_id=job_id)
+            job = None
+        if job is None:
+            store.clear_active(job_id)
+            continue
+        if _fail_job(store, job, JobErrorCode.WORKER_LOST):
+            recovered += 1
+            logger.warning(
+                "Job lost its worker; marked failed",
+                job_id=job_id,
+                batch_id=str(job.batch_id),
+            )
+    return recovered
 
 
 def _run_pipeline(job: Job) -> None:
     """Execute the processing pipeline for a job.
 
-    Placeholder for the pipeline adapter call (Sprint 1.15). Isolated into its
-    own function so the failure-handling boundary in ``process_job_task`` has a
-    single, mockable seam and real pipeline errors are captured per-job.
+    Placeholder for the pipeline adapter call. Isolated into its own function so
+    the failure-handling boundary in ``process_job_task`` has a single, mockable
+    seam and real pipeline errors are captured per job.
 
     Args:
         job (Job): The job to process.
     """
-    # Intentionally a no-op until the pipeline adapter lands. The job is logged
-    # so the seam is observable and the argument is meaningfully used.
     logger.debug(
         "Running pipeline (no-op placeholder)",
         job_id=str(job.job_id),

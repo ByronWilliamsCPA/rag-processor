@@ -34,6 +34,12 @@ class BatchStatus(StrEnum):
     FAILED = "failed"
 
 
+# States in which every job in the batch has finished.
+TERMINAL_BATCH_STATUSES = frozenset(
+    {BatchStatus.COMPLETED, BatchStatus.PARTIAL, BatchStatus.FAILED}
+)
+
+
 class Batch(BaseModel):
     """A batch of files uploaded together.
 

@@ -396,27 +396,52 @@ class TestWebSocketEndpoint:
         )
         mock_cm.connect.assert_not_called()
 
-    @pytest.mark.skip(
-        reason="Module-level Redis import fires before fakeredis patches; "
-        "tracked in https://github.com/ByronWilliamsCPA/rag-processor/issues/44"
-    )
     @pytest.mark.asyncio
     async def test_websocket_accepts_valid_connection(
         self, mock_ws_logger: MagicMock
     ) -> None:
-        """Test WebSocket accepts valid authenticated connection.
+        """The batch owner is connected, greeted, and disconnected at the end."""
+        from fastapi import WebSocket, WebSocketDisconnect
 
-        This test verifies the websocket_batch_status function properly:
-        1. Connects via connection_manager
-        2. Sends initial connected message
-        3. Disconnects on WebSocketDisconnect
-        4. Logs connection info
+        batch_id = uuid4()
+        mock_websocket = AsyncMock(spec=WebSocket)
+        mock_batch = MagicMock()
+        mock_batch.created_by_user_id = "user-123"
+        mock_batch.created_by_email = "user@example.com"
 
-        Note: This test is skipped because the websocket router module imports
-        get_batch_status from queue.jobs at module level, which triggers a
-        Redis connection during import before any patches can be applied.
-        The individual functions are tested elsewhere.
-        """
+        mock_cm = MagicMock()
+        mock_cm.connect = AsyncMock()
+        mock_cm.send_personal = AsyncMock()
+
+        with (
+            patch(
+                "rag_processor.websocket.router.verify_ws_token",
+                AsyncMock(
+                    return_value={"email": "user@example.com", "user_id": "user-123"}
+                ),
+            ),
+            patch(
+                "rag_processor.websocket.router.get_batch_status_async",
+                AsyncMock(return_value=(mock_batch, [])),
+            ),
+            patch("rag_processor.websocket.router.connection_manager", mock_cm),
+            patch(
+                "rag_processor.websocket.router._websocket_message_loop",
+                AsyncMock(side_effect=WebSocketDisconnect),
+            ),
+        ):
+            from rag_processor.websocket.router import websocket_batch_status
+
+            await websocket_batch_status(
+                mock_websocket, batch_id, cf_access_token="valid-token"
+            )
+
+        mock_cm.connect.assert_awaited_once_with(mock_websocket, batch_id)
+        greeting = mock_cm.send_personal.await_args_list[0].args[1]
+        assert greeting["type"] == "connected"
+        assert greeting["batch_id"] == str(batch_id)
+        mock_cm.disconnect.assert_called_once_with(mock_websocket, batch_id)
+        mock_websocket.close.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_websocket_replays_events_on_reconnect(

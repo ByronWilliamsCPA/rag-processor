@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
 
+from rag_processor.core.config import settings
 from rag_processor.core.redis import get_redis_client as _get_shared_redis_client
 from rag_processor.utils.logging import get_logger
 
@@ -129,6 +130,8 @@ def publish_event(event: BatchEvent, redis_client: redis.Redis | None = None) ->
     # Store in list for replay (keep last 100 events)
     client.lpush(history_key, event_json)
     client.ltrim(history_key, 0, 99)
+    if settings.job_retention_seconds is not None:
+        client.expire(history_key, settings.job_retention_seconds)
 
     logger.debug(
         "Event published",

@@ -489,6 +489,11 @@
             "type": "array",
             "title": "Jobs"
           },
+          "tracked": {
+            "type": "boolean",
+            "title": "Tracked",
+            "default": false
+          },
           "message": {
             "type": "string",
             "title": "Message",
@@ -503,7 +508,7 @@
           "jobs"
         ],
         "title": "IngestResponse",
-        "description": "Response model for file ingestion.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    status (BatchStatus): Batch status.\n    total_files (int): Total number of files uploaded.\n    jobs (list[JobResponse]): List of created jobs.\n    message (str): Human-readable message."
+        "description": "Response model for file ingestion.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    status (BatchStatus): Batch status.\n    total_files (int): Total number of files uploaded.\n    jobs (list[JobResponse]): List of created jobs.\n    tracked (bool): Whether the batch was queued, so its status can be\n        followed. False when background processing is turned off.\n    message (str): Human-readable message."
       },
       "JobDetailResponse": {
         "properties": {
@@ -538,6 +543,17 @@
           "status": {
             "$ref": "#/components/schemas/JobStatus"
           },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
           "error_message": {
             "anyOf": [
               {
@@ -548,6 +564,17 @@
               }
             ],
             "title": "Error Message"
+          },
+          "suggested_action": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suggested Action"
           },
           "retry_count": {
             "type": "integer",
@@ -594,7 +621,7 @@
           "created_at"
         ],
         "title": "JobDetailResponse",
-        "description": "Response model for job details.\n\nAttributes:\n    job_id (UUID): Unique job identifier.\n    batch_id (UUID): Parent batch identifier.\n    filename (str): Original filename.\n    file_type (str): MIME type of the file.\n    file_size_bytes (int): Size in bytes.\n    classification (FileClassification): File classification.\n    pipeline (Pipeline): Target processing pipeline.\n    status (JobStatus): Current job status.\n    error_message (str | None): Error message if failed.\n    retry_count (int): Number of retry attempts.\n    created_at (str): When the job was created.\n    started_at (str | None): When processing started.\n    completed_at (str | None): When processing completed."
+        "description": "Response model for job details.\n\nAttributes:\n    job_id (UUID): Unique job identifier.\n    batch_id (UUID): Parent batch identifier.\n    filename (str): Original filename.\n    file_type (str): MIME type of the file.\n    file_size_bytes (int): Size in bytes.\n    classification (FileClassification): File classification.\n    pipeline (Pipeline): Target processing pipeline.\n    status (JobStatus): Current job status.\n    error_code (str | None): Machine-readable failure reason.\n    error_message (str | None): Error message if failed.\n    suggested_action (str | None): What the user can do about the failure.\n    retry_count (int): Number of retry attempts.\n    created_at (str): When the job was created.\n    started_at (str | None): When processing started.\n    completed_at (str | None): When processing completed."
       },
       "JobResponse": {
         "properties": {
