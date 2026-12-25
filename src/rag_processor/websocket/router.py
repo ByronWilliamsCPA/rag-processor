@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Annotated, Any, cast
-from urllib.parse import urlsplit
 from uuid import UUID  # noqa: TC003 - Used at runtime by FastAPI
 
 import jwt
@@ -25,6 +24,7 @@ from fastapi import (
 from rag_processor.auth.cloudflare import CF_ACCESS_JWT_HEADER, verify_cloudflare_token
 from rag_processor.auth.dependencies import batch_is_owned_by
 from rag_processor.core.config import settings
+from rag_processor.middleware import is_origin_allowed
 from rag_processor.queue.jobs import get_batch_status_async
 from rag_processor.utils.logging import get_logger
 from rag_processor.websocket.connection_manager import connection_manager
@@ -41,42 +41,6 @@ WS_BATCH_NOT_FOUND = 4404
 
 # Cookie in which Cloudflare Access keeps the same JWT in the user's browser.
 CF_ACCESS_JWT_COOKIE = "CF_Authorization"
-
-_DEFAULT_PORTS = {"http": 80, "https": 443}
-
-
-def _origin_is_allowed(origin: str | None, host: str | None) -> bool:
-    """Check whether a page on ``origin`` may open a connection.
-
-    # #CRITICAL: Security: browsers let any site open a WebSocket to this service
-    # and send the user's Cloudflare cookie along, and CORS does not apply. The
-    # Origin header is the only thing that tells such a connection apart.
-    # #VERIFY: browsers always send Origin and scripts cannot change it. Programs
-    # that are not browsers may leave it out; they carry no ambient login.
-    # #ASSUME: External Resources: the reverse proxy passes the public Host on.
-    # #VERIFY: if it does not, list the public origin in
-    # RAG_PROCESSOR_CORS_ALLOWED_ORIGINS. X-Forwarded-Host is not used, because
-    # nothing guarantees that a proxy set it.
-
-    Args:
-        origin (str | None): Origin header.
-        host (str | None): Host header.
-
-    Returns:
-        bool: True without an Origin, for the service's own host, and for origins
-        in ``cors_allowed_origins``.
-    """
-    if origin is None or origin in settings.cors_allowed_origins:
-        return True
-    try:
-        page = urlsplit(origin)
-        service = urlsplit(f"//{host}")
-        default_port = _DEFAULT_PORTS[page.scheme]
-        page_address = (page.hostname, page.port or default_port)
-        service_address = (service.hostname, service.port or default_port)
-    except (KeyError, ValueError):
-        return False
-    return page_address == service_address
 
 
 def _seconds_until_expiry(user: dict[str, Any]) -> float | None:
@@ -298,7 +262,7 @@ async def websocket_batch_status(
         host (Annotated[str | None, Header()]): Host the client addressed.
         last_event_id (Annotated[str | None, Query()]): Last received event ID for replay.
     """
-    if not _origin_is_allowed(origin, host):
+    if not is_origin_allowed(origin, host, settings.cors_allowed_origins):
         logger.warning("WebSocket refused: origin not allowed", origin=origin)
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return

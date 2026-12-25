@@ -1,20 +1,21 @@
-"""Tests for uncovered paths in src/rag_processor/auth/cloudflare.py.
-
-Focuses on _JWKSCache unit behavior and verify_cloudflare_token() which
-have 0% coverage in the existing test_auth_middleware.py suite.
-"""
+"""Tests for JWKS caching and token verification in auth/cloudflare.py."""
 
 from __future__ import annotations
 
+import asyncio
 import time
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import jwt
 import pytest
+import respx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from rag_processor.auth import cloudflare
 from rag_processor.auth.cloudflare import (
     _jwks_cache,
     _JWKSCache,
@@ -22,11 +23,14 @@ from rag_processor.auth.cloudflare import (
     clear_jwks_cache,
     verify_cloudflare_token,
 )
+from rag_processor.core.exceptions import AuthorizationError, ExternalServiceError
 
 UTC = timezone.utc  # noqa: UP017  # Python 3.10 compat: datetime.UTC added in 3.11
 
 TEST_TEAM_DOMAIN = "test-team.cloudflareaccess.com"
 TEST_AUDIENCE = "test-audience-tag"
+CERTS_URL = f"https://{TEST_TEAM_DOMAIN}/cdn-cgi/access/certs"
+STALE_SECONDS = 86400
 
 
 # ---------------------------------------------------------------------------
@@ -64,9 +68,11 @@ def _make_token(
     audience: str = TEST_AUDIENCE,
     kid: str = "cf-test-key",
     include_kid: bool = True,
+    **claims: object,
 ) -> str:
+    """Sign a token. ``claims`` override the defaults; None removes a claim."""
     now = datetime.now(tz=UTC)
-    payload = {
+    payload: dict[str, object] = {
         "iss": f"https://{TEST_TEAM_DOMAIN}",
         "sub": "user-xyz",
         "aud": audience,
@@ -74,7 +80,9 @@ def _make_token(
         "iat": int(now.timestamp()),
         "email": "cf@example.com",
         "groups": [],
+        **claims,
     }
+    payload = {name: value for name, value in payload.items() if value is not None}
     private_pem = PRIVATE_KEY.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,
@@ -97,6 +105,7 @@ def mock_cf_settings():
         m.cloudflare_enabled = True
         m.cloudflare_team_domain = TEST_TEAM_DOMAIN
         m.cloudflare_audience_tag = TEST_AUDIENCE
+        m.jwks_stale_seconds = STALE_SECONDS
         yield m
 
 
@@ -286,3 +295,218 @@ class TestParseJWKSPayload:
     def test_malformed_payload_raises(self, payload: object) -> None:
         with pytest.raises(jwt.InvalidTokenError):
             _parse_jwks_payload(payload)
+
+
+# ---------------------------------------------------------------------------
+# JWKS refresh: cooldown, stale keys, concurrency
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def certs() -> Iterator[respx.Route]:
+    """The certs endpoint, answering with the test key unless changed."""
+    with respx.mock:
+        yield respx.get(CERTS_URL).respond(json={"keys": [PUBLIC_JWK]})
+
+
+def _age_cache(seconds: float) -> None:
+    """Fill the cache with keys fetched ``seconds`` ago."""
+    _jwks_cache.update({"keys": [PUBLIC_JWK]})
+    _jwks_cache.timestamp = time.time() - seconds
+
+
+class TestForcedRefreshCooldown:
+    @pytest.mark.anyio
+    async def test_made_up_key_ids_cause_one_fetch(self, certs: respx.Route) -> None:
+        _jwks_cache.update({"keys": [PUBLIC_JWK]})
+        for i in range(20):
+            with pytest.raises(jwt.InvalidTokenError, match="not found in JWKS"):
+                await verify_cloudflare_token(_make_token(kid=f"made-up-{i}"))
+        assert certs.call_count == 1
+
+    @pytest.mark.anyio
+    async def test_known_keys_work_during_the_cooldown(
+        self, certs: respx.Route
+    ) -> None:
+        _jwks_cache.update({"keys": [PUBLIC_JWK]})
+        with pytest.raises(jwt.InvalidTokenError):
+            await verify_cloudflare_token(_make_token(kid="made-up"))
+        user = await verify_cloudflare_token(_make_token())
+        assert user["email"] == "cf@example.com"
+        assert certs.call_count == 1
+
+    @pytest.mark.anyio
+    async def test_rotated_key_is_found_once_the_cooldown_ends(
+        self, certs: respx.Route
+    ) -> None:
+        _jwks_cache.update({"keys": []})
+        certs.respond(json={"keys": []})
+        with pytest.raises(jwt.InvalidTokenError):
+            await verify_cloudflare_token(_make_token())
+
+        certs.respond(json={"keys": [PUBLIC_JWK]})
+        with pytest.raises(jwt.InvalidTokenError):
+            await verify_cloudflare_token(_make_token())
+        assert _jwks_cache.cooldown_until <= time.time() + 30
+        _jwks_cache.cooldown_until = time.time() - 1
+
+        user = await verify_cloudflare_token(_make_token())
+        assert user["email"] == "cf@example.com"
+        assert certs.call_count == 2
+
+
+FAILURES = [
+    pytest.param({"status_code": 503}, id="http-error"),
+    pytest.param({"status_code": 200, "text": "<html>"}, id="not-json"),
+    pytest.param({"status_code": 200, "json": {"keys": 1}}, id="wrong-shape"),
+]
+
+
+class TestCertsEndpointFailure:
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("failure", FAILURES)
+    async def test_expired_keys_serve_within_the_stale_window(
+        self, certs: respx.Route, failure: dict[str, object]
+    ) -> None:
+        certs.respond(**failure)
+        _age_cache(_jwks_cache.ttl + STALE_SECONDS - 60)
+
+        for _ in range(5):
+            user = await verify_cloudflare_token(_make_token())
+            assert user["email"] == "cf@example.com"
+        assert certs.call_count == 1
+
+    @pytest.mark.anyio
+    async def test_network_errors_count_as_failures(self, certs: respx.Route) -> None:
+        certs.mock(side_effect=httpx.ConnectTimeout("timed out"))
+        _age_cache(_jwks_cache.ttl + 60)
+        user = await verify_cloudflare_token(_make_token())
+        assert user["email"] == "cf@example.com"
+
+    @pytest.mark.anyio
+    async def test_keys_are_refused_after_the_stale_window(
+        self, certs: respx.Route
+    ) -> None:
+        certs.respond(status_code=503)
+        _age_cache(_jwks_cache.ttl + STALE_SECONDS + 1)
+        with pytest.raises(ExternalServiceError) as raised:
+            await verify_cloudflare_token(_make_token())
+        assert raised.value.message == "Authentication service unavailable"
+
+    @pytest.mark.anyio
+    async def test_no_stale_window_means_no_grace(
+        self, certs: respx.Route, mock_cf_settings: MagicMock
+    ) -> None:
+        mock_cf_settings.jwks_stale_seconds = 0
+        certs.respond(status_code=503)
+        _age_cache(_jwks_cache.ttl + 1)
+        with pytest.raises(ExternalServiceError):
+            await verify_cloudflare_token(_make_token())
+
+    @pytest.mark.anyio
+    async def test_expired_keys_are_replaced_when_the_endpoint_recovers(
+        self, certs: respx.Route
+    ) -> None:
+        _age_cache(_jwks_cache.ttl + 60)
+        certs.respond(status_code=503)
+        await verify_cloudflare_token(_make_token())
+        certs.respond(json={"keys": [PUBLIC_JWK]})
+        _jwks_cache.cooldown_until = time.time() - 1
+
+        await verify_cloudflare_token(_make_token())
+        assert certs.call_count == 2
+        assert _jwks_cache.is_valid()
+
+    @pytest.mark.anyio
+    async def test_without_any_keys_fetches_are_spaced_out(
+        self, certs: respx.Route
+    ) -> None:
+        """A flood during an outage must not become a flood of fetches."""
+        certs.respond(status_code=503)
+        for _ in range(5):
+            with pytest.raises(ExternalServiceError):
+                await verify_cloudflare_token(_make_token())
+        assert certs.call_count == 1
+
+        certs.respond(json={"keys": [PUBLIC_JWK]})
+        # The retry interval, far shorter than the cooldown, has passed.
+        assert _jwks_cache.retry_at < _jwks_cache.cooldown_until
+        _jwks_cache.retry_at = time.time() - 1
+        user = await verify_cloudflare_token(_make_token())
+        assert user["email"] == "cf@example.com"
+
+
+class TestConcurrentLoads:
+    @pytest.fixture(autouse=True)
+    def lock_of_this_loop(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A contended asyncio.Lock belongs to one event loop for good."""
+        monkeypatch.setattr(cloudflare, "_jwks_lock", asyncio.Lock())
+
+    @pytest.mark.asyncio
+    async def test_requests_queued_behind_a_failed_fetch_share_its_result(
+        self, certs: respx.Route
+    ) -> None:
+        async def slow_failure(_request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(0.05)
+            return httpx.Response(503)
+
+        certs.mock(side_effect=slow_failure)
+        results = await asyncio.gather(
+            *(verify_cloudflare_token(_make_token()) for _ in range(10)),
+            return_exceptions=True,
+        )
+        assert [type(result) for result in results] == [ExternalServiceError] * 10
+        assert certs.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_expired_keys_serve_while_a_refresh_is_running(
+        self, certs: respx.Route
+    ) -> None:
+        asked = asyncio.Event()
+        answer = asyncio.Event()
+
+        async def wait_for_answer(_request: httpx.Request) -> httpx.Response:
+            asked.set()
+            await answer.wait()
+            return httpx.Response(200, json={"keys": [PUBLIC_JWK]})
+
+        certs.mock(side_effect=wait_for_answer)
+        _age_cache(_jwks_cache.ttl + 60)
+        refreshing = asyncio.create_task(verify_cloudflare_token(_make_token()))
+        # respx counts a call only once it has been answered.
+        async with asyncio.timeout(1):
+            await asked.wait()
+
+        async with asyncio.timeout(1):
+            user = await verify_cloudflare_token(_make_token())
+        assert user["email"] == "cf@example.com"
+        assert not refreshing.done()
+
+        answer.set()
+        await refreshing
+        assert certs.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Claims of correctly signed tokens
+# ---------------------------------------------------------------------------
+
+
+class TestClaims:
+    @pytest.fixture(autouse=True)
+    def known_key(self) -> None:
+        _jwks_cache.update({"keys": [PUBLIC_JWK]})
+
+    @pytest.mark.anyio
+    async def test_service_token_is_refused_by_name(self) -> None:
+        """The shape Cloudflare issues for a service token."""
+        token = _make_token(email=None, sub="", common_name="abc123.access")
+        with pytest.raises(AuthorizationError, match="Service tokens"):
+            await verify_cloudflare_token(token)
+
+    @pytest.mark.anyio
+    async def test_missing_claims_are_named_without_their_values(self) -> None:
+        token = _make_token(email=None, sub="confidential-subject")
+        with pytest.raises(jwt.InvalidTokenError) as raised:
+            await verify_cloudflare_token(token)
+        assert str(raised.value) == "Unexpected token claims: email"

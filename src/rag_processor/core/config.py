@@ -6,7 +6,7 @@ Pydantic-settings handles the parsing and validation.
 
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, IPvAnyNetwork
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -23,14 +23,17 @@ class Settings(BaseSettings):
         cloudflare_team_domain (str): Cloudflare Access team domain.
         cloudflare_audience_tag (str): Cloudflare Access audience tag.
         cloudflare_enabled (bool): Enable/disable Cloudflare authentication.
+        environment (Literal['development', 'staging', 'production']): Kind of deployment; production refuses to start without authentication.
+        docs_enabled (bool): Serve /docs, /redoc and /openapi.json.
+        jwks_stale_seconds (int): How long cached signing keys outlive their TTL while Cloudflare cannot be reached.
         cors_allowed_origins (list[str]): Allowed CORS origins list.
         enqueue_enabled (bool): Enable background processing via Redis/RQ.
         job_retention_days (int): Days to keep batch, job and event data in Redis (0 keeps it forever).
         stale_job_sweep_interval_seconds (int): Seconds between checks for jobs whose worker died.
         rate_limiting_enabled (bool): Enable rate limiting middleware.
         rate_limit_rpm (int): Rate limit requests per minute per IP.
-        rate_limit_trust_proxy (bool): Trust proxy-provided client IP header for rate limiting.
-        rate_limit_client_ip_header (str): Header to read the real client IP from when rate_limit_trust_proxy is true.
+        rate_limit_trusted_proxies (list[IPvAnyNetwork]): Networks whose client IP header the rate limiter believes.
+        rate_limit_client_ip_header (str): Header to read the real client IP from when a trusted proxy connects.
         redis_host (str): Redis server hostname.
         redis_port (int): Redis server port.
         redis_password (str): Redis password (empty for no auth).
@@ -74,6 +77,34 @@ class Settings(BaseSettings):
     cloudflare_enabled: bool = Field(
         default=True,
         description="Enable Cloudflare authentication (set to false for local dev)",
+    )
+
+    # Deployment and authentication safety. The combination of these values with
+    # the Cloudflare settings above is checked when the application starts, not
+    # here, because importing the app must work without any configuration (tests,
+    # OpenAPI export).
+    environment: Literal["development", "staging", "production"] = Field(
+        default="development",
+        description=(
+            "Kind of deployment. With 'production' the app refuses to start "
+            "while Cloudflare authentication is disabled."
+        ),
+    )
+    docs_enabled: bool = Field(
+        default=True,
+        description=(
+            "Serve the API schema and its viewers at /openapi.json, /docs and "
+            "/redoc. These paths are public, so turn them off in production."
+        ),
+    )
+    jwks_stale_seconds: int = Field(
+        default=86400,
+        ge=0,
+        description=(
+            "How long cached Cloudflare signing keys stay usable past their "
+            "one-hour lifetime while the certs endpoint cannot be reached. 0 "
+            "rejects every token as soon as a due refresh fails."
+        ),
     )
 
     # CORS
@@ -132,21 +163,21 @@ class Settings(BaseSettings):
         ge=1,
         description="Rate limit requests per minute per IP",
     )
-    rate_limit_trust_proxy: bool = Field(
-        default=False,
+    rate_limit_trusted_proxies: list[IPvAnyNetwork] = Field(
+        default_factory=list,
         description=(
-            "Trust a proxy-provided client IP header for rate limiting. Enable "
-            "ONLY when the app is deployed behind a trusted proxy (e.g. "
-            "Cloudflare) that overwrites the header; otherwise clients can spoof "
-            "it to evade per-IP limits. When false, request.client.host is used."
+            "Networks (CIDR) of the reverse proxies in front of the app, as a "
+            "JSON array. The client IP header is believed only when the "
+            "connecting peer is in one of them, because anyone else could forge "
+            "it to evade per-IP limits. Empty means the peer address is used."
         ),
     )
     rate_limit_client_ip_header: str = Field(
         default="CF-Connecting-IP",
         description=(
-            "Header to read the real client IP from when rate_limit_trust_proxy "
-            "is true (e.g. CF-Connecting-IP for Cloudflare, X-Forwarded-For for "
-            "generic proxies)."
+            "Header that a proxy listed in rate_limit_trusted_proxies uses for "
+            "the real client IP (e.g. CF-Connecting-IP for Cloudflare, "
+            "X-Forwarded-For for generic proxies)."
         ),
     )
 

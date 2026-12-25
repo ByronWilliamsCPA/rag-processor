@@ -1,408 +1,259 @@
-"""Sentry error tracking and performance monitoring integration.
+"""Optional error tracking with Sentry.
 
-This module provides production-ready Sentry integration with:
-- Error tracking and reporting
-- Performance monitoring (APM)
-- User context and session tracking
-- Custom tags and context
-- Integration with FastAPI, Structlog, and SQLAlchemy
+Set ``SENTRY_DSN`` and install the ``monitoring`` extra to report unhandled
+exceptions and ERROR log entries. Without a DSN nothing is imported or sent.
 
-Setup:
-    1. Install Sentry SDK:
-       uv add sentry-sdk[fastapi]
+Uploaded documents are confidential and requests carry access tokens, so events
+never contain request bodies, query strings, local variables or any header
+outside a short allowlist.
 
-    2. Set environment variables:
-       SENTRY_DSN=https://...@....ingest.sentry.io/...
-       SENTRY_ENVIRONMENT=production
-       SENTRY_TRACES_SAMPLE_RATE=0.1  # 10% of transactions
-
-    3. Initialize in your application:
-       from rag_processor.core.sentry import init_sentry
-       init_sentry()
+Environment variables:
+    SENTRY_DSN: Project DSN; enables reporting.
+    SENTRY_ENVIRONMENT: Environment name. Defaults to RAG_PROCESSOR_ENVIRONMENT.
+    SENTRY_RELEASE: Release name. Defaults to the package version.
+    SENTRY_TRACES_SAMPLE_RATE: Share of requests to trace, 0.0 to 1.0.
+    SENTRY_PROFILES_SAMPLE_RATE: Share of traced requests to profile, 0.0 to 1.0.
 """
 
 from __future__ import annotations
 
 import logging
 import os
-import subprocess
-from typing import TYPE_CHECKING, Any
+import re
+from typing import TYPE_CHECKING
 
+from rag_processor import __version__
+from rag_processor.core.config import settings
+from rag_processor.middleware.correlation import get_correlation_id
+from rag_processor.middleware.security import (
+    CORRELATION_NOTE,
+    handle_unexpected_error,
+)
 from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from sentry_sdk.types import Event, Hint
+    from sentry_sdk.types import Breadcrumb, BreadcrumbHint, Event, Hint
 
 logger = get_logger(__name__)
 
+_DEFAULT_SAMPLE_RATE = 0.1
 
-def init_sentry(
-    *,
-    dsn: str | None = None,
-    environment: str | None = None,
-    release: str | None = None,
-    traces_sample_rate: float = 0.1,
-    profiles_sample_rate: float = 0.1,
-    enable_tracing: bool = True,
-    enable_profiling: bool = True,
-    debug: bool = False,
-) -> None:
-    """Initialize Sentry error tracking and performance monitoring.
+# Terminal color codes, which the console log format puts into every message.
+_ANSI_CODE = re.compile(r"\x1b\[[0-9;]*m")
 
-    Args:
-        dsn (str | None): Sentry DSN (Data Source Name). Defaults to SENTRY_DSN env var.
-        environment (str | None): Deployment environment (e.g., production, staging).
-            Defaults to SENTRY_ENVIRONMENT or ENVIRONMENT env var.
-        release (str | None): Application release version. Defaults to git SHA or version.
-        traces_sample_rate (float): Percentage of transactions to sample (0.0-1.0).
-            Default 0.1 = 10% of requests.
-        profiles_sample_rate (float): Percentage of profiling data to collect (0.0-1.0).
-            Default 0.1 = 10% of traces.
-        enable_tracing (bool): Enable performance monitoring (APM).
-        enable_profiling (bool): Enable profiling data collection.
-        debug (bool): Enable Sentry SDK debug logging.
+# Request headers that help to diagnose an error and identify nobody.
+_REPORTED_HEADERS = frozenset(
+    {
+        "accept",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent",
+        "x-correlation-id",
+        "x-request-id",
+    }
+)
 
-    Example:
-        >>> from rag_processor.core.sentry import init_sentry
-        >>> init_sentry(
-        ...     environment="production",
-        ...     traces_sample_rate=0.2,  # Sample 20% of requests
-        ... )
+
+def init_sentry() -> bool:
+    """Start error reporting if ``SENTRY_DSN`` is set.
+
+    Call this before the application or the worker is created: the integrations
+    hook into FastAPI and RQ when Sentry is initialized.
+
+    # #ASSUME: External Resources: sentry-sdk is an optional extra, and a
+    # configured DSN without it would silently report nothing.
+    # #VERIFY: log a warning when the DSN is set but the SDK is missing.
+
+    Returns:
+        bool: True if errors are being reported. False without a DSN, without
+        the SDK, or with a DSN that the SDK cannot read.
     """
+    dsn = os.getenv("SENTRY_DSN")
+    if not dsn:
+        return False
+
     try:
         import sentry_sdk
         from sentry_sdk.integrations.fastapi import FastApiIntegration
-        from sentry_sdk.integrations.logging import LoggingIntegration
-        from sentry_sdk.integrations.sqlalchemy import SqlalchemyIntegration
+        from sentry_sdk.integrations.logging import LoggingIntegration, ignore_logger
+        from sentry_sdk.integrations.rq import RqIntegration
         from sentry_sdk.integrations.starlette import StarletteIntegration
+        from sentry_sdk.utils import BadDsn
     except ImportError:
         logger.warning(
-            "Sentry SDK not installed. Install with: uv add sentry-sdk[fastapi]"
+            "SENTRY_DSN is set but sentry-sdk is not installed, so no errors are "
+            "reported. Install the 'monitoring' extra."
         )
-        return
+        return False
 
-    # Get configuration from environment or arguments
-    dsn = dsn or os.getenv("SENTRY_DSN")
-    if not dsn:
-        logger.info("SENTRY_DSN not set. Sentry integration disabled.")
-        return
+    environment = os.getenv("SENTRY_ENVIRONMENT") or settings.environment
+    release = os.getenv("SENTRY_RELEASE") or f"rag_processor@{__version__}"
+    traces_sample_rate = _sample_rate("SENTRY_TRACES_SAMPLE_RATE")
+    profiles_sample_rate = _sample_rate("SENTRY_PROFILES_SAMPLE_RATE")
 
-    environment = (
-        environment
-        or os.getenv("SENTRY_ENVIRONMENT")
-        or os.getenv("ENVIRONMENT", "development")
-    )
-    release = release or os.getenv("SENTRY_RELEASE") or _get_release_version()
+    try:
+        sentry_sdk.init(
+            dsn=dsn,
+            environment=environment,
+            release=release,
+            traces_sample_rate=traces_sample_rate,
+            profiles_sample_rate=profiles_sample_rate,
+            # Named explicitly: the automatic list would also load SQLAlchemy, which
+            # is installed but not used.
+            auto_enabling_integrations=False,
+            integrations=[
+                LoggingIntegration(level=logging.INFO, event_level=logging.ERROR),
+                StarletteIntegration(transaction_style="endpoint"),
+                FastApiIntegration(transaction_style="endpoint"),
+                RqIntegration(),
+            ],
+            send_default_pii=False,
+            max_request_body_size="never",
+            include_local_variables=False,
+            before_send=scrub_event,
+            before_send_transaction=scrub_event,
+            before_breadcrumb=drop_server_breadcrumbs,
+        )
+    except BadDsn as exc:
+        # Error reporting is optional, so a typing mistake in it must not stop
+        # the gateway. The value holds a key and is not logged.
+        logger.error(  # noqa: TRY400 - the traceback would add nothing
+            "SENTRY_DSN is not a valid DSN, so no errors are reported",
+            reason=exc.__class__.__name__,
+        )
+        return False
 
-    # Configure integrations
-    integrations: list[Any] = [
-        # Logging integration - capture log messages as breadcrumbs
-        LoggingIntegration(
-            level=logging.INFO,  # Capture INFO and above
-            event_level=logging.ERROR,  # Send ERROR and above as events
-        ),
-    ]
-
-    # FastAPI integration - automatic request tracking
-    integrations.extend(
-        [
-            StarletteIntegration(
-                transaction_style="endpoint",  # Use endpoint name as transaction
-                failed_request_status_codes=[range(500, 599)],  # Only 5xx errors
-            ),
-            FastApiIntegration(
-                transaction_style="endpoint",
-                failed_request_status_codes=[range(500, 599)],
-            ),
-        ]
-    )
-    # SQLAlchemy integration - track database queries
-    integrations.append(SqlalchemyIntegration())
-    # Initialize Sentry
-    sentry_sdk.init(
-        dsn=dsn,
-        environment=environment,
-        release=release,
-        integrations=integrations,
-        # Performance monitoring
-        traces_sample_rate=traces_sample_rate if enable_tracing else 0.0,
-        profiles_sample_rate=profiles_sample_rate if enable_profiling else 0.0,
-        # Error sampling
-        sample_rate=1.0,  # Send all errors
-        # Additional options
-        debug=debug,
-        attach_stacktrace=True,  # Include stack traces in messages
-        send_default_pii=False,  # Don't send PII by default (GDPR compliance)
-        # Custom options
-        before_send=before_send_hook,
-        before_breadcrumb=before_breadcrumb_hook,
-    )
-
+    # The handler for unhandled exceptions logs one line about an exception that
+    # the integrations report with its traceback.
+    ignore_logger(handle_unexpected_error.__module__)
     logger.info(
-        "sentry_initialized",
+        "Sentry enabled",
         environment=environment,
         release=release,
         traces_sample_rate=traces_sample_rate,
+        profiles_sample_rate=profiles_sample_rate,
     )
+    return True
 
 
-def _get_release_version() -> str:
-    """Get release version from git SHA or package version.
-
-    Returns:
-        str: Release version string (e.g., "myapp@1.0.0" or "myapp@abc123")
-    """
-    # Try to get git SHA
-    try:
-        sha = (
-            subprocess.check_output(  # nosec B607 - git is safe, intentional partial path
-                ["git", "rev-parse", "--short", "HEAD"],
-                stderr=subprocess.DEVNULL,
-            )
-            .decode()
-            .strip()
-        )
-        return f"rag_processor@{sha}"
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        pass
-
-    # Fallback to package version
-    try:
-        from importlib.metadata import version
-
-        pkg_version = version("rag-processor")
-        return f"rag_processor@{pkg_version}"
-    except Exception:  # nosec B110 - intentional fallback for version detection
-        pass
-
-    # Ultimate fallback
-    return "rag_processor@0.1.0"
-
-
-def before_send_hook(event: Event, hint: Hint) -> Event | None:
-    """Filter and modify events before sending to Sentry.
-
-    This hook allows you to:
-    - Filter out specific errors
-    - Scrub sensitive data
-    - Add custom context
-    - Modify error grouping
+def _sample_rate(variable: str) -> float:
+    """Read a sample rate from the environment.
 
     Args:
-        event (Event): Sentry event dictionary
-        hint (Hint): Additional information about the event
+        variable (str): Name of the environment variable.
 
     Returns:
-        Event | None: Modified event dictionary, or None to drop the event
+        float: The rate, or the default if the variable is unset or is not a
+        number between 0 and 1.
     """
-    # Filter out exceptions that represent normal process control rather than
-    # application errors. KeyboardInterrupt (Ctrl-C / SIGINT) and SystemExit
-    # (graceful shutdown, e.g. uvicorn reload or container stop) are expected
-    # lifecycle signals; reporting them to Sentry would create noisy,
-    # non-actionable alerts. They are dropped here intentionally.
-    if "exc_info" in hint:
-        exc_type, _exc_value, _tb = hint["exc_info"]
+    raw = os.getenv(variable)
+    if not raw:
+        return _DEFAULT_SAMPLE_RATE
+    try:
+        rate = float(raw)
+    except ValueError:
+        rate = -1.0
+    if 0.0 <= rate <= 1.0:
+        return rate
+    logger.warning(
+        "Ignoring invalid sample rate; expected a number from 0.0 to 1.0",
+        variable=variable,
+        value=raw,
+        using=_DEFAULT_SAMPLE_RATE,
+    )
+    return _DEFAULT_SAMPLE_RATE
 
-        if exc_type.__name__ in ("KeyboardInterrupt", "SystemExit"):
-            return None
 
-    # Example: Scrub sensitive data from request bodies
-    if "request" in event:
-        request = event["request"]
-        if "data" in request:
-            # Remove sensitive fields
-            sensitive_fields = {"password", "token", "api_key", "secret"}
-            if isinstance(request["data"], dict):
-                for field in sensitive_fields:
-                    if field in request["data"]:
-                        request["data"][field] = "[REDACTED]"
+def scrub_event(event: Event, hint: Hint) -> Event:
+    """Reduce the request data of an event and make it findable and readable.
 
+    # #CRITICAL: Security: requests carry the Access JWT in a header or cookie
+    # and, for WebSockets, in the query string. Sentry's own filter does not know
+    # the Cloudflare header.
+    # #VERIFY: copy known-safe fields instead of deleting known-bad ones, so a new
+    # credential header cannot leak.
+
+    Args:
+        event (Event): The error or transaction event about to be sent.
+        hint (Hint): Context from the SDK: the exception or the log record.
+
+    Returns:
+        Event: The event without bodies, query strings, cookies and credentials.
+    """
+    request = event.get("request")
+    if request is not None:
+        safe = {key: request[key] for key in ("method", "url") if key in request}
+        headers = request.get("headers")
+        if isinstance(headers, dict):
+            safe["headers"] = {
+                name: value
+                for name, value in headers.items()
+                if name.lower() in _REPORTED_HEADERS
+            }
+        event["request"] = safe
+
+    # The note names the request that raised. Unhandled errors are captured
+    # outside the correlation middleware, where any ID still set is someone else's.
+    correlation_id = _noted_correlation_id(hint) or get_correlation_id()
+    if correlation_id:
+        event.setdefault("tags", {})["correlation_id"] = correlation_id
+
+    # A log message is rendered with timestamps and IDs in it, so grouping by
+    # text would open a new issue for every occurrence. Group by call site.
+    record = hint.get("log_record")
+    if record is not None and "exception" not in event:
+        event["fingerprint"] = [record.name, record.funcName, str(record.lineno)]
+
+    # Sentry titles an issue with the message; color codes make it unreadable.
+    entry = event.get("logentry")
+    if entry is not None:
+        event["logentry"] = {
+            key: _ANSI_CODE.sub("", value) if isinstance(value, str) else value
+            for key, value in entry.items()
+        }
     return event
 
 
-def before_breadcrumb_hook(
-    crumb: dict[str, Any], hint: dict[str, Any]
-) -> dict[str, Any] | None:
-    """Filter and modify breadcrumbs before adding to events.
+def _noted_correlation_id(hint: Hint) -> str | None:
+    """Read the correlation ID that the error handler wrote on an exception.
 
-    Breadcrumbs are actions/events leading up to an error.
+    Unhandled exceptions are captured outside the correlation middleware, where
+    the ID of the request is no longer set.
 
     Args:
-        crumb (dict[str, Any]): Breadcrumb dictionary
-        hint (dict[str, Any]): Additional information about the breadcrumb
+        hint (Hint): Context from the SDK.
 
     Returns:
-        dict[str, Any] | None: Modified breadcrumb dictionary, or None to drop the breadcrumb
+        str | None: The ID, or None if the event carries no such note.
     """
-    # Example: Don't include query parameters in HTTP breadcrumbs
-    if crumb.get("category") == "httplib":
-        if "data" in crumb and "query" in crumb["data"]:
-            crumb["data"]["query"] = "[FILTERED]"
+    exc_info = hint.get("exc_info")
+    if exc_info is None:
+        return None
+    for note in getattr(exc_info[1], "__notes__", []):
+        if note.startswith(CORRELATION_NOTE):
+            return note.removeprefix(CORRELATION_NOTE)
+    return None
 
+
+def drop_server_breadcrumbs(
+    crumb: Breadcrumb, _hint: BreadcrumbHint
+) -> Breadcrumb | None:
+    """Keep the web server's own log lines out of the breadcrumbs.
+
+    Uvicorn logs the full request path, and the query string of a WebSocket
+    upgrade holds the access token.
+
+    Args:
+        crumb (Breadcrumb): The breadcrumb about to be recorded.
+        _hint (BreadcrumbHint): Context from the SDK (unused).
+
+    Returns:
+        Breadcrumb | None: The breadcrumb without color codes, or None to drop it.
+    """
+    if str(crumb.get("category", "")).startswith("uvicorn"):
+        return None
+    message = crumb.get("message")
+    if isinstance(message, str):
+        crumb["message"] = _ANSI_CODE.sub("", message)
     return crumb
-
-
-def capture_exception(
-    exception: Exception,
-    *,
-    level: str = "error",
-    tags: dict[str, str] | None = None,
-    extra: dict[str, Any] | None = None,
-) -> None:
-    """Manually capture an exception to Sentry with additional context.
-
-    Args:
-        exception (Exception): The exception to capture
-        level (str): Severity level (debug, info, warning, error, fatal)
-        tags (dict[str, str] | None): Custom tags for filtering (e.g., {"api": "v1", "user_type": "premium"})
-        extra (dict[str, Any] | None): Additional context data
-
-    Example:
-        >>> try:
-        ...     risky_operation()
-        ... except ValueError as e:
-        ...     capture_exception(
-        ...         e,
-        ...         tags={"operation": "data_import"},
-        ...         extra={"file_size": 1024, "row_count": 100},
-        ...     )
-    """
-    try:
-        import sentry_sdk
-    except ImportError:
-        logger.warning("Sentry SDK not installed")
-        return
-
-    with sentry_sdk.push_scope() as scope:
-        scope.level = level
-
-        if tags:
-            for key, value in tags.items():
-                scope.set_tag(key, value)
-
-        if extra:
-            for key, value in extra.items():
-                scope.set_extra(key, value)
-
-        sentry_sdk.capture_exception(exception)
-
-
-def capture_message(
-    message: str,
-    *,
-    level: str = "info",
-    tags: dict[str, str] | None = None,
-    extra: dict[str, Any] | None = None,
-) -> None:
-    """Capture a message (not an exception) to Sentry.
-
-    Use for non-error events that you want to track.
-
-    Args:
-        message (str): The message to capture
-        level (str): Severity level (debug, info, warning, error, fatal)
-        tags (dict[str, str] | None): Custom tags for filtering
-        extra (dict[str, Any] | None): Additional context data
-
-    Example:
-        >>> capture_message(
-        ...     "User completed onboarding",
-        ...     level="info",
-        ...     tags={"user_type": "trial"},
-        ...     extra={"steps_completed": 5},
-        ... )
-    """
-    try:
-        import sentry_sdk
-    except ImportError:
-        logger.warning("Sentry SDK not installed")
-        return
-
-    with sentry_sdk.push_scope() as scope:
-        scope.level = level
-
-        if tags:
-            for key, value in tags.items():
-                scope.set_tag(key, value)
-
-        if extra:
-            for key, value in extra.items():
-                scope.set_extra(key, value)
-
-        sentry_sdk.capture_message(message)
-
-
-def set_user_context(
-    user_id: str | None = None,
-    email: str | None = None,
-    username: str | None = None,
-    **kwargs: Any,
-) -> None:
-    """Set user context for error tracking.
-
-    This associates errors with specific users for better debugging.
-
-    Args:
-        user_id (str | None): Unique user identifier
-        email (str | None): User email (will be scrubbed if PII filtering is enabled)
-        username (str | None): User username
-        **kwargs (Any): Additional user attributes
-
-    Example:
-        >>> set_user_context(
-        ...     user_id="user_123",
-        ...     username="john_doe",
-        ...     subscription="premium",
-        ... )
-    """
-    try:
-        import sentry_sdk
-    except ImportError:
-        return
-
-    user_data = {}
-    if user_id:
-        user_data["id"] = user_id
-    if email:
-        user_data["email"] = email
-    if username:
-        user_data["username"] = username
-    user_data.update(kwargs)
-
-    sentry_sdk.set_user(user_data)
-
-
-def add_breadcrumb(
-    message: str,
-    category: str = "custom",
-    level: str = "info",
-    data: dict[str, Any] | None = None,
-) -> None:
-    """Add a breadcrumb (event leading up to an error).
-
-    Breadcrumbs help you understand the sequence of events before an error.
-
-    Args:
-        message (str): Breadcrumb message
-        category (str): Category (e.g., "auth", "query", "http")
-        level (str): Severity level
-        data (dict[str, Any] | None): Additional data
-
-    Example:
-        >>> add_breadcrumb(
-        ...     message="User clicked export button",
-        ...     category="ui",
-        ...     data={"format": "csv", "row_count": 1000},
-        ... )
-    """
-    try:
-        import sentry_sdk
-    except ImportError:
-        return
-
-    sentry_sdk.add_breadcrumb(
-        message=message,
-        category=category,
-        level=level,
-        data=data or {},
-    )

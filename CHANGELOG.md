@@ -84,6 +84,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`RAG_PROCESSOR_PDF_PROBE_MAX_PAGES`), in a child process with a time limit (`RAG_PROCESSOR_PDF_PROBE_TIMEOUT_SECONDS`,
   default 10) and a memory limit (`RAG_PROCESSOR_PDF_PROBE_MEMORY_MB`, default 384). A 2 KB PDF could block the event
   loop for 10 seconds, and a 300-page PDF used 2.4 GB.
+- **api**: CORS preflight requests no longer get 401, and error responses carry CORS, correlation and security
+  headers. `Content-Disposition` and the correlation headers are readable cross-origin.
+- **auth**: users whose identity provider sends non-string custom claims or group objects can sign in. Service
+  tokens get a clear 403.
+- **websocket**: live updates start once Redis becomes reachable instead of staying off until a restart. `GET
+  /health` answers 200 without a redirect.
+- **api**: `/docs` and `/redoc` no longer render blank under the Content-Security-Policy.
+- **observability**: a configured `SENTRY_DSN` now reports errors when the `monitoring` extra is installed (the
+  Docker image does not include it yet), without request bodies, query strings or credentials. An unreadable DSN is
+  logged and ignored.
 
 ### Security
 
@@ -102,6 +112,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removed four suppressions for advisories that no longer apply. The OSV-Scanner ignore expires on 2027-02-23; the
   pip-audit ignore has no expiry and must be removed by hand once a fixed release exists.
 - Dependencies: refreshed `uv.lock` to clear advisories reported by pip-audit and OSV-Scanner (urllib3 2.8.0, tornado 6.5.10, pyjwt 2.15.1, virtualenv 21.14.2, gitpython 3.2.0, jupyterlab 4.6.4, notebook 7.6.3).
+- **auth**: the API refuses to start when Cloudflare authentication is enabled without a valid team domain and
+  audience tag, or is disabled while `RAG_PROCESSOR_ENVIRONMENT` is `production`.
+- **api**: `POST`, `PUT`, `PATCH` and `DELETE` requests from a browser origin other than the API's own host or
+  `RAG_PROCESSOR_CORS_ALLOWED_ORIGINS` are refused with 403.
+- **auth**: signing-key refreshes are rate bounded, so unknown key IDs or a Cloudflare outage no longer cause a
+  fetch per request. Cached keys stay usable for `RAG_PROCESSOR_JWKS_STALE_SECONDS` (default 24 hours) during an
+  outage.
+- **security**: the client IP header is believed only from `RAG_PROCESSOR_RATE_LIMIT_TRUSTED_PROXIES`. WebSocket
+  upgrades are now rate limited; a refused upgrade is answered with 403.
+- **health**: public health responses no longer contain the Redis host, port, error text or the Python version.
+- **logging**: Cloudflare Access tokens in WebSocket query strings are redacted from the API server's log.
 
 ### Added
 
@@ -133,6 +154,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **ingest**: the response lists refused files in `rejected`, each with `filename` and `reason`. The list is empty when
   every file was accepted.
 - CI: Claude Tier 0 baseline PR review caller (`.github/workflows/claude-baseline-review.yml`), a thin caller of the org reusable in `ByronWilliamsCPA/.github`. Part of the org-wide tiered-pr-review rollout.
+- **config**: settings `RAG_PROCESSOR_ENVIRONMENT`, `RAG_PROCESSOR_DOCS_ENABLED` and
+  `RAG_PROCESSOR_JWKS_STALE_SECONDS`, and an `event_bridge` readiness check.
 
 ### Changed
 
@@ -149,6 +172,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was added to both security `packageRules` so frontend CVEs receive the same
   priority and labels as Python, and a "npm dependencies" grouping rule keeps
   frontend update PRs batched.
+- **config**: `RAG_PROCESSOR_RATE_LIMIT_TRUST_PROXY` is replaced by `RAG_PROCESSOR_RATE_LIMIT_TRUSTED_PROXIES`, a
+  list of networks. Health probes are no longer rate limited.
+- **docker**: `docker-compose.prod.yml` sets the production environment, turns the API documentation and schema off,
+  and configures proxy trust so that users behind the tunnel get separate rate limits.
 
 ### Removed
 

@@ -20,6 +20,8 @@ from rag_processor.middleware.correlation import (
     get_trace_id,
     set_correlation_id,
 )
+from rag_processor.middleware.log_redaction import redact_tokens_in_server_logs
+from rag_processor.middleware.origin import OriginCheckMiddleware, is_origin_allowed
 from rag_processor.middleware.security import (
     RateLimitMiddleware,
     SecurityConfig,
@@ -34,6 +36,7 @@ __all__ = [
     "SPAN_ID_HEADER",
     "TRACE_ID_HEADER",
     "CorrelationMiddleware",
+    "OriginCheckMiddleware",
     "RateLimitMiddleware",
     "SSRFPreventionMiddleware",
     "SecurityConfig",
@@ -45,5 +48,7 @@ __all__ = [
     "get_request_id",
     "get_span_id",
     "get_trace_id",
+    "is_origin_allowed",
+    "redact_tokens_in_server_logs",
     "set_correlation_id",
 ]

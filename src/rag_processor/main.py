@@ -4,10 +4,11 @@ This module exposes an application factory, :func:`create_app`, which builds and
 configures a fully wired FastAPI application with:
 
 - Health check endpoints for Kubernetes probes
+- Correlation ID middleware for distributed tracing
 - CORS middleware for frontend integration (single source of truth)
 - Security middleware (headers, rate limiting, SSRF prevention)
-- Correlation ID middleware for distributed tracing
 - Cloudflare Access authentication middleware
+- Optional error reporting to Sentry
 - A Redis pub/sub -> WebSocket bridge for real-time batch events
 - The centralized exception hierarchy mapped to HTTP responses
 
@@ -18,6 +19,8 @@ to build isolated instances with overridden dependencies.
 
 from __future__ import annotations
 
+import os
+import re
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
@@ -28,18 +31,30 @@ from fastapi.responses import JSONResponse
 from rag_processor import __version__
 from rag_processor.api import health_router
 from rag_processor.api.batch import router as batch_router
+from rag_processor.api.docs import DOCS_PATH, add_docs_routes
 from rag_processor.api.ingest import router as ingest_router
 from rag_processor.api.user import router as user_router
 from rag_processor.auth.cloudflare import CloudflareAuthMiddleware
 from rag_processor.core.config import settings
-from rag_processor.core.exceptions import ProjectBaseError, http_status_for
+from rag_processor.core.exceptions import (
+    ConfigurationError,
+    ProjectBaseError,
+    http_status_for,
+)
 from rag_processor.core.pipeline_config import get_pipeline_config
 from rag_processor.core.redis import close_redis_pools
+from rag_processor.core.sentry import init_sentry
 from rag_processor.middleware import (
+    CORRELATION_ID_HEADER,
+    REQUEST_ID_HEADER,
+    SPAN_ID_HEADER,
+    TRACE_ID_HEADER,
     CorrelationMiddleware,
+    OriginCheckMiddleware,
     SecurityConfig,
     add_security_middleware,
     get_correlation_id,
+    redact_tokens_in_server_logs,
 )
 from rag_processor.queue.sweeper import StaleJobSweeper
 from rag_processor.utils.logging import get_logger, setup_logging
@@ -66,15 +81,19 @@ _SERVER_ERROR_THRESHOLD = 500
 # Versioned API mount point shared by the user, ingest, and batch routers.
 _API_V1_PREFIX = "/api/v1"
 
+# A host name with at least two labels and nothing else.
+_HOST_NAME = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)+", re.IGNORECASE)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application lifespan handler for startup and shutdown events.
 
-    On startup it launches the Redis pub/sub -> WebSocket :class:`EventBridge`
-    so that events published by background workers are relayed to connected
-    clients, and the :class:`StaleJobSweeper` when jobs are queued. On shutdown
-    both are stopped and the shared Redis pools are released cleanly.
+    On startup it checks the authentication settings, then launches the Redis
+    pub/sub -> WebSocket :class:`EventBridge` so that events published by
+    background workers are relayed to connected clients, and the
+    :class:`StaleJobSweeper` when jobs are queued. On shutdown both are stopped
+    and the shared Redis pools are released cleanly.
 
     Args:
         app (FastAPI): The FastAPI application instance.
@@ -82,9 +101,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     Yields:
         None: After startup; cleanup runs after yield on shutdown.
     """
+    validate_auth_settings()
+    # Settings ignores unknown names, so a deployment that still sets this would
+    # quietly put all its users in one rate-limit bucket.
+    if "RAG_PROCESSOR_RATE_LIMIT_TRUST_PROXY" in os.environ:
+        logger.warning(
+            "RAG_PROCESSOR_RATE_LIMIT_TRUST_PROXY is no longer read; list the "
+            "proxy networks in RAG_PROCESSOR_RATE_LIMIT_TRUSTED_PROXIES"
+        )
     logger.info(
         "Starting RAG Processor Gateway",
         version=__version__,
+        environment=settings.environment,
         log_level=settings.log_level,
         cloudflare_enabled=settings.cloudflare_enabled,
     )
@@ -94,8 +122,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     if settings.enqueue_enabled:
         get_pipeline_config()
 
-    # Start the event bridge. It degrades gracefully if Redis is unavailable,
-    # so a missing broker never blocks application startup.
+    # Start the event bridge. It connects in the background and keeps trying, so
+    # a missing broker never blocks application startup.
     bridge = EventBridge()
     await bridge.start()
     app.state.event_bridge = bridge
@@ -112,6 +140,43 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await bridge.stop()
     logger.info("Shutting down RAG Processor Gateway")
     close_redis_pools()
+
+
+def validate_auth_settings() -> None:
+    """Refuse to start with authentication settings that cannot be right.
+
+    # #CRITICAL: Security: an unset variable must not produce a deployment that
+    # looks healthy but rejects every user, nor a production deployment that
+    # treats every caller as the development user.
+    # #VERIFY: called from the lifespan, so the server exits before it accepts a
+    # connection.
+
+    Raises:
+        ConfigurationError: If the settings are incomplete or unsafe. The message
+            lists every problem.
+    """
+    problems: list[str] = []
+    if settings.cloudflare_enabled:
+        if not _HOST_NAME.fullmatch(settings.cloudflare_team_domain):
+            problems.append(
+                "RAG_PROCESSOR_CLOUDFLARE_TEAM_DOMAIN must be a host name such as "
+                "myteam.cloudflareaccess.com, without https:// or a path"
+            )
+        if not settings.cloudflare_audience_tag.strip():
+            problems.append("RAG_PROCESSOR_CLOUDFLARE_AUDIENCE_TAG must be set")
+        if problems and settings.environment != "production":
+            problems.append(
+                "for local development without Cloudflare, set "
+                "RAG_PROCESSOR_CLOUDFLARE_ENABLED=false"
+            )
+    elif settings.environment == "production":
+        problems.append(
+            "RAG_PROCESSOR_CLOUDFLARE_ENABLED=false is not allowed when "
+            "RAG_PROCESSOR_ENVIRONMENT=production"
+        )
+    if problems:
+        msg = f"Invalid authentication settings: {'; '.join(problems)}"
+        raise ConfigurationError(msg)
 
 
 def _resolve_cors_origins() -> list[str]:
@@ -192,7 +257,7 @@ async def root() -> dict[str, str]:
     """API information.
 
     Returns metadata about the running gateway: service name, version,
-    and the URL of the interactive OpenAPI documentation.
+    and, if it is served, the URL of the interactive OpenAPI documentation.
 
     Authentication: Requires a valid Cloudflare Access JWT in the
     `Cf-Access-Jwt-Assertion` header when Cloudflare auth is enabled.
@@ -200,11 +265,79 @@ async def root() -> dict[str, str]:
     Returns:
         dict[str, str]: Dictionary with `name`, `version`, and `docs` URL.
     """
-    return {
-        "name": "RAG Processor Gateway",
-        "version": __version__,
-        "docs": "/docs",
-    }
+    info = {"name": "RAG Processor Gateway", "version": __version__}
+    if settings.docs_enabled:
+        info["docs"] = DOCS_PATH
+    return info
+
+
+def _add_middleware(app: FastAPI) -> None:
+    """Assemble the middleware stack.
+
+    From the outside in: correlation, CORS, security headers, rate limiting, SSRF
+    prevention, origin check, authentication. Starlette puts each added middleware
+    outside the ones added before it, so the calls below run in the opposite order.
+
+    # #CRITICAL: Security: a layer only affects responses created further in.
+    # CORS must be outside authentication, because preflight requests never carry
+    # a token and browsers hide a 401 or 429 without CORS headers from the UI.
+    # Correlation must be outside everything so rejected requests can be traced.
+    # #VERIFY: tests/unit/test_middleware_order.py checks the headers of 200, 401,
+    # 429 and 500 responses and of preflights.
+
+    Args:
+        app (FastAPI): The application to configure.
+    """
+    cors_origins = _resolve_cors_origins()
+
+    # Cloudflare Access authentication middleware.
+    app.add_middleware(CloudflareAuthMiddleware)
+
+    # The Access cookie travels with requests that other sites start, so writes
+    # are accepted only from the gateway's own origin and the CORS origins.
+    app.add_middleware(OriginCheckMiddleware, allowed_origins=cors_origins)
+
+    # Security middleware (headers, rate limiting, SSRF prevention). CORS is
+    # intentionally NOT delegated here to avoid a second, conflicting layer;
+    # see middleware.security.add_security_middleware.
+    add_security_middleware(
+        app,
+        SecurityConfig(
+            enable_rate_limiting=settings.rate_limiting_enabled,
+            rate_limit_rpm=settings.rate_limit_rpm,
+            trusted_proxies=tuple(settings.rate_limit_trusted_proxies),
+            client_ip_header=settings.rate_limit_client_ip_header,
+        ),
+    )
+
+    # CORS middleware (single source of truth). Origins come from settings so
+    # production deployments override via RAG_PROCESSOR_CORS_ALLOWED_ORIGINS.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-Correlation-ID",
+            "X-Request-ID",
+            "Cf-Access-Jwt-Assertion",
+            "Idempotency-Key",
+        ],
+        # Without this a UI on another origin cannot read a download's file name
+        # or the IDs to quote when something fails.
+        expose_headers=[
+            "Content-Disposition",
+            CORRELATION_ID_HEADER,
+            REQUEST_ID_HEADER,
+            TRACE_ID_HEADER,
+            SPAN_ID_HEADER,
+        ],
+    )
+
+    # Correlation ID middleware for distributed tracing.
+    app.add_middleware(CorrelationMiddleware)
 
 
 def create_app() -> FastAPI:
@@ -218,56 +351,25 @@ def create_app() -> FastAPI:
     Returns:
         FastAPI: A fully configured FastAPI application.
     """
+    # First, because the Sentry integrations hook into route registration.
+    init_sentry()
+    redact_tokens_in_server_logs()
+
     app = FastAPI(
         title="RAG Processor Gateway",
         description="API Gateway for RAG file ingestion pipeline",
         version=__version__,
-        docs_url="/docs",
-        redoc_url="/redoc",
-        openapi_url="/openapi.json",
+        # The built-in pages cannot run under the default Content-Security-Policy;
+        # add_docs_routes serves them with one that fits.
+        docs_url=None,
+        redoc_url=None,
+        openapi_url="/openapi.json" if settings.docs_enabled else None,
         lifespan=lifespan,
     )
+    if settings.docs_enabled:
+        add_docs_routes(app)
 
-    # CORS middleware (single source of truth, added before other middleware).
-    # Origins come from settings so production deployments override via
-    # RAG_PROCESSOR_CORS_ALLOWED_ORIGINS.
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=_resolve_cors_origins(),
-        allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=[
-            "Authorization",
-            "Content-Type",
-            "X-Correlation-ID",
-            "X-Request-ID",
-            "Cf-Access-Jwt-Assertion",
-            "Idempotency-Key",
-        ],
-        expose_headers=[
-            "X-Correlation-ID",
-            "X-Request-ID",
-            # The name of a downloaded result file.
-            "Content-Disposition",
-        ],
-    )
-
-    # Correlation ID middleware for distributed tracing.
-    app.add_middleware(CorrelationMiddleware)
-
-    # Cloudflare Access authentication middleware.
-    app.add_middleware(CloudflareAuthMiddleware)
-
-    # Security middleware (headers, rate limiting, SSRF prevention). CORS is
-    # intentionally NOT delegated here to avoid a second, conflicting layer;
-    # see middleware.security.add_security_middleware.
-    security_config = SecurityConfig(
-        enable_rate_limiting=settings.rate_limiting_enabled,
-        rate_limit_rpm=settings.rate_limit_rpm,
-        trust_proxy_headers=settings.rate_limit_trust_proxy,
-        client_ip_header=settings.rate_limit_client_ip_header,
-    )
-    add_security_middleware(app, security_config)
+    _add_middleware(app)
 
     # Routers
     app.include_router(health_router)
@@ -288,7 +390,8 @@ def create_app() -> FastAPI:
         summary="API information",
         description=(
             "Returns basic API metadata including the service name, version, "
-            "and the path to the interactive OpenAPI docs. Requires Cloudflare "
+            "and, if enabled, the path to the interactive OpenAPI docs. "
+            "Requires Cloudflare "
             "Access authentication when `CLOUDFLARE_ENABLED=true`."
         ),
     )

@@ -15,11 +15,13 @@ import httpx
 import jwt
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey  # noqa: TC002
 from jwt.algorithms import RSAAlgorithm
+from pydantic import ValidationError as ClaimsValidationError
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
 from rag_processor.auth.models import CloudflareUser, TokenClaims
 from rag_processor.core.config import settings
+from rag_processor.core.exceptions import AuthorizationError, ExternalServiceError
 from rag_processor.utils.logging import get_logger
 
 UTC = timezone.utc  # noqa: UP017
@@ -38,6 +40,19 @@ CF_ACCESS_JWT_HEADER = "Cf-Access-Jwt-Assertion"
 # Type alias for JWKS structure
 JWKSData = dict[str, Any]
 
+# While cached keys are usable, the minimum time between two JWKS fetches that a
+# request can provoke: a forced refresh for an unknown key ID, or a retry after a
+# failed fetch.
+_JWKS_COOLDOWN_SECONDS = 30.0
+
+# Without usable keys nobody can sign in, so try again much sooner, but not once
+# per request.
+_JWKS_RETRY_SECONDS = 5.0
+
+# Shown to clients when a token cannot be checked for lack of keys.
+_JWKS_UNAVAILABLE = "Authentication service unavailable"
+_JWKS_SERVICE = "cloudflare-access"
+
 
 class _JWKSCache:
     """Simple cache for JWKS keys."""
@@ -46,6 +61,8 @@ class _JWKSCache:
         self.data: JWKSData = {}
         self.timestamp: float = 0
         self.ttl: float = 3600  # 1 hour
+        self.cooldown_until: float = 0
+        self.retry_at: float = 0
 
     def is_valid(self) -> bool:
         """Check if cache is still valid.
@@ -54,6 +71,19 @@ class _JWKSCache:
             bool: True if cache has data and TTL hasn't expired.
         """
         return bool(self.data) and (time.time() - self.timestamp) < self.ttl
+
+    def is_usable(self) -> bool:
+        """Check if the keys may still verify tokens when no refresh is possible.
+
+        Returns:
+            bool: True until ``jwks_stale_seconds`` after the TTL has expired.
+        """
+        max_age = self.ttl + settings.jwks_stale_seconds
+        return bool(self.data) and (time.time() - self.timestamp) < max_age
+
+    def start_cooldown(self) -> None:
+        """Hold back further provoked fetches for the cooldown period."""
+        self.cooldown_until = time.time() + _JWKS_COOLDOWN_SECONDS
 
     def update(self, data: JWKSData) -> None:
         """Update cache with new data.
@@ -68,6 +98,8 @@ class _JWKSCache:
         """Clear the cache."""
         self.data = {}
         self.timestamp = 0
+        self.cooldown_until = 0
+        self.retry_at = 0
 
 
 _jwks_cache = _JWKSCache()
@@ -95,16 +127,34 @@ async def _load_jwks(*, force_refresh: bool = False) -> JWKSData:
     acquiring the lock; on a miss, the lock is taken and the cache re-checked so
     only one coroutine performs the upstream fetch.
 
+    # #CRITICAL: External Resources: anyone can send a token with a made-up key
+    # ID, and the certs endpoint can be down when the cache expires. Neither may
+    # turn into a stream of upstream fetches or lock out users whose keys are
+    # still cached.
+    # #VERIFY: start a cooldown after every forced or failed fetch, fall back to
+    # the cached keys for at most ``jwks_stale_seconds`` past their TTL, and
+    # without usable keys fetch at most once per retry interval.
+
     Args:
-        force_refresh (bool): If True, bypass the cached value and refetch.
+        force_refresh (bool): If True, refetch even if the cached value is valid,
+            unless the cooldown is running.
 
     Returns:
         JWKSData: The JWKS dictionary with public keys.
-    """
-    if not force_refresh and _jwks_cache.is_valid():
-        return _jwks_cache.data
 
-    # Snapshot before contending for the lock so we can detect a refresh that
+    Raises:
+        ExternalServiceError: If the keys cannot be fetched and no cached keys are
+            usable.
+    """
+    if not force_refresh:
+        if _jwks_cache.is_valid():
+            return _jwks_cache.data
+        # A refresh is running. Waiting for it could take until the fetch times
+        # out, so verify with the keys at hand.
+        if _jwks_lock.locked() and _jwks_cache.is_usable():
+            return _jwks_cache.data
+
+    # Snapshot before contending for the lock so we can detect a fetch that
     # another coroutine completed while we waited (covers the force_refresh
     # path too, where the is_valid() re-check alone would not short-circuit).
     cache_ts_before_lock = _jwks_cache.timestamp
@@ -117,16 +167,68 @@ async def _load_jwks(*, force_refresh: bool = False) -> JWKSData:
         if _jwks_cache.is_valid() and (not force_refresh or refreshed_during_wait):
             return _jwks_cache.data
 
-        jwks_url = f"https://{settings.cloudflare_team_domain}/cdn-cgi/access/certs"
-        async with httpx.AsyncClient() as client:  # nosec B113 - timeout below
-            response = await client.get(jwks_url, timeout=10.0)
-            response.raise_for_status()
-            raw_payload: object = response.json()
-            jwks, keys_count = _parse_jwks_payload(raw_payload)
+        if _jwks_cache.is_usable():
+            if time.time() < _jwks_cache.cooldown_until:
+                return _jwks_cache.data
+        elif time.time() < _jwks_cache.retry_at:
+            # Also ends the wait of requests that queued behind a failed fetch,
+            # which would otherwise each sit through their own timeout in turn.
+            raise ExternalServiceError(_JWKS_UNAVAILABLE, service_name=_JWKS_SERVICE)
 
-        _jwks_cache.update(jwks)
-        logger.debug("Refreshed JWKS cache", keys_count=keys_count)
-        return jwks
+        return await _refresh_jwks(forced=force_refresh)
+
+
+async def _refresh_jwks(*, forced: bool) -> JWKSData:
+    """Fetch the JWKS and update the cache, or fall back to usable cached keys.
+
+    Must be called with ``_jwks_lock`` held.
+
+    Args:
+        forced (bool): Whether the fetch was provoked by an unknown key ID.
+
+    Returns:
+        JWKSData: The fetched keys, or the cached ones if the fetch failed.
+
+    Raises:
+        ExternalServiceError: If the fetch failed and no cached keys are usable.
+    """
+    try:
+        jwks, keys_count = await _fetch_jwks()
+    except (httpx.HTTPError, ValueError, jwt.InvalidTokenError) as exc:
+        _jwks_cache.start_cooldown()
+        _jwks_cache.retry_at = time.time() + _JWKS_RETRY_SECONDS
+        serve_cached = _jwks_cache.is_usable()
+        logger.warning(
+            "Could not refresh JWKS",
+            error=str(exc),
+            error_type=exc.__class__.__name__,
+            serving_cached_keys=serve_cached,
+        )
+        if serve_cached:
+            return _jwks_cache.data
+        raise ExternalServiceError(
+            _JWKS_UNAVAILABLE, service_name=_JWKS_SERVICE
+        ) from exc
+
+    _jwks_cache.update(jwks)
+    if forced:
+        _jwks_cache.start_cooldown()
+    logger.debug("Refreshed JWKS cache", keys_count=keys_count)
+    return jwks
+
+
+async def _fetch_jwks() -> tuple[JWKSData, int]:
+    """Fetch and validate the JWKS from Cloudflare's certs endpoint.
+
+    Returns:
+        tuple[JWKSData, int]: The validated JWKS document and its key count.
+    """
+    jwks_url = f"https://{settings.cloudflare_team_domain}/cdn-cgi/access/certs"
+    async with httpx.AsyncClient() as client:  # nosec B113 - timeout below
+        response = await client.get(jwks_url, timeout=10.0)
+        response.raise_for_status()
+        raw_payload: object = response.json()
+    return _parse_jwks_payload(raw_payload)
 
 
 def _parse_jwks_payload(payload: object) -> tuple[JWKSData, int]:
@@ -169,7 +271,7 @@ async def _resolve_signing_key(jwks: JWKSData, token: str) -> RSAPublicKey:
     ``kid`` we force-refresh the JWKS and retry once so a valid token signed
     with a freshly rotated key is not rejected until the cache expires.
 
-    # #CRITICAL: Security: auth flow — a stale JWKS cache must not reject
+    # #CRITICAL: Security: auth flow: a stale JWKS cache must not reject
     # tokens signed by a freshly rotated Cloudflare key (user-facing outage).
     # #VERIFY: force-refresh and retry key resolution exactly once on a miss.
 
@@ -230,6 +332,43 @@ def _decode_cf_jwt(token: str, rsa_key: RSAPublicKey) -> dict[str, Any]:
         issuer=f"https://{settings.cloudflare_team_domain}",
         leeway=_JWT_LEEWAY_SECONDS,
     )
+
+
+async def _authenticate(jwks: JWKSData, token: str) -> CloudflareUser:
+    """Verify a token and return the user it identifies.
+
+    The one path from token to user, shared by the HTTP middleware and the
+    WebSocket endpoint so both accept exactly the same tokens.
+
+    Args:
+        jwks (JWKSData): The currently cached JWKS document.
+        token (str): The JWT string.
+
+    Returns:
+        CloudflareUser: The authenticated user.
+
+    Raises:
+        AuthorizationError: If the token belongs to a service token, not a user.
+        jwt.InvalidTokenError: If the token is invalid or lacks required claims.
+    """
+    rsa_key = await _resolve_signing_key(jwks, token)
+    payload = _decode_cf_jwt(token, rsa_key)
+
+    # Cloudflare identifies a service token by its client ID in common_name and
+    # sends no email and an empty sub. Batches are owned by a user, so there is
+    # nobody to attribute its uploads to.
+    if payload.get("common_name") and not payload.get("email"):
+        logger.warning("Rejected service token", common_name=payload["common_name"])
+        msg = "Service tokens are not supported; sign in as a user"
+        raise AuthorizationError(msg)
+
+    try:
+        return TokenClaims(**payload).to_user()
+    except ClaimsValidationError as exc:
+        # The error text quotes claim values, so keep only which claims failed.
+        fields = sorted({str(error["loc"][0]) for error in exc.errors()})
+        msg = f"Unexpected token claims: {', '.join(fields)}"
+        raise jwt.InvalidTokenError(msg) from None
 
 
 def _resolve_key_or_raise(jwks: JWKSData, token: str) -> RSAPublicKey:
@@ -293,7 +432,9 @@ class CloudflareAuthMiddleware(BaseHTTPMiddleware):
             call_next (Callable[[Request], Awaitable[Response]]): Next middleware or route handler.
 
         Returns:
-            Response: Response from downstream handler or 401 error.
+            Response: Response from downstream handler, or an error: 401 for a
+            missing or invalid token, 403 for a service token, 503 when the
+            signing keys are unavailable.
         """
         # Skip auth for public paths
         if self._is_public_path(request.url.path):
@@ -321,6 +462,10 @@ class CloudflareAuthMiddleware(BaseHTTPMiddleware):
         try:
             user = await self._validate_token(token)
             request.state.user = user
+        except AuthorizationError as e:
+            return self._error_response(403, e.message)
+        except ExternalServiceError as e:
+            return self._error_response(503, e.message)
         except jwt.ExpiredSignatureError:
             return self._unauthorized_response("Token has expired")
         except jwt.InvalidAudienceError:
@@ -370,16 +515,7 @@ class CloudflareAuthMiddleware(BaseHTTPMiddleware):
         Returns:
             CloudflareUser: CloudflareUser extracted from token claims.
         """
-        # Get JWKS for signature validation, resolve the signing key, then
-        # validate/decode via the shared helpers (same logic as the WebSocket
-        # path).
-        jwks = await self._get_jwks()
-        rsa_key = await _resolve_signing_key(jwks, token)
-        payload = _decode_cf_jwt(token, rsa_key)
-
-        # Parse claims and create user
-        claims = TokenClaims(**payload)
-        return claims.to_user()
+        return await _authenticate(await self._get_jwks(), token)
 
     async def _get_jwks(self) -> JWKSData:
         """Fetch JWKS from Cloudflare with caching.
@@ -413,10 +549,19 @@ class CloudflareAuthMiddleware(BaseHTTPMiddleware):
         Returns:
             JSONResponse: JSONResponse with 401 status.
         """
-        return JSONResponse(
-            status_code=401,
-            content={"detail": detail},
-        )
+        return self._error_response(401, detail)
+
+    def _error_response(self, status_code: int, detail: str) -> JSONResponse:
+        """Create an error response.
+
+        Args:
+            status_code (int): HTTP status code.
+            detail (str): Error detail message, shown to the client.
+
+        Returns:
+            JSONResponse: The response.
+        """
+        return JSONResponse(status_code=status_code, content={"detail": detail})
 
 
 def clear_jwks_cache() -> None:
@@ -440,16 +585,10 @@ async def verify_cloudflare_token(token: str) -> dict[str, Any]:
         dict[str, Any]: Dictionary with user info (email, user_id) and when the
         token expires (expires_at, seconds since the epoch, or None).
     """
-    # Reuse the exact same JWKS loading, key resolution, and decode logic as
-    # the HTTP middleware so HTTP and WebSocket auth accept identical tokens
-    # (including the shared clock-skew leeway).
-    jwks = await _load_jwks()
-    rsa_key = await _resolve_signing_key(jwks, token)
-    payload = _decode_cf_jwt(token, rsa_key)
-
-    # Extract user info
+    user = await _authenticate(await _load_jwks(), token)
     return {
-        "email": payload.get("email"),
-        "user_id": payload.get("sub"),
-        "expires_at": payload.get("exp"),
+        "email": user.email,
+        "user_id": user.user_id,
+        # Seconds since the epoch; the WebSocket closes itself when this passes.
+        "expires_at": user.expires_at.timestamp(),
     }

@@ -10,8 +10,9 @@ to the event channels and relays every message to the locally connected clients
 for the relevant batch. Without it, events would be published but never reach
 the browser.
 
-The bridge degrades gracefully: if Redis is unavailable at startup the bridge
-logs a warning and stays disabled rather than crashing the application.
+Redis may be down when the API starts and may go away later. In both cases the
+bridge keeps running and subscribes as soon as Redis answers, so the start order
+of the two services does not matter.
 """
 
 from __future__ import annotations
@@ -63,36 +64,36 @@ class EventBridge:
         self._pubsub: PubSub | None = None
         self._task: asyncio.Task[None] | None = None
         self._running = False
+        self._connected = False
         self._initial_backoff = initial_backoff
         self._max_backoff = max_backoff
 
     @property
     def running(self) -> bool:
-        """Whether the bridge is actively listening for events.
+        """Whether the listener task is active.
 
         Returns:
-            bool: True while the listener task is active, False otherwise.
+            bool: True from :meth:`start` until :meth:`stop`, also while Redis is
+            unreachable. See :attr:`connected` for whether events arrive.
         """
         return self._running
 
-    async def start(self) -> None:
-        """Subscribe to event channels and begin relaying messages.
+    @property
+    def connected(self) -> bool:
+        """Whether the bridge is subscribed to the event channels.
 
-        Safe to call when Redis is unavailable: failures are logged and the
-        bridge remains disabled instead of propagating the error. Once started,
-        transient Redis outages are handled by the listener, which reconnects
-        with bounded exponential backoff (see :meth:`_listen`).
+        Returns:
+            bool: True while events published to Redis reach this process.
         """
-        try:
-            await self._subscribe()
-        except (RedisError, OSError) as e:
-            logger.warning(
-                "Event bridge disabled: could not subscribe to Redis events",
-                error=str(e),
-            )
-            await self._cleanup()
-            return
+        return self._connected
 
+    async def start(self) -> None:
+        """Begin relaying messages in a background task.
+
+        Returns without waiting for Redis, so an unreachable broker neither
+        blocks nor fails application startup. The listener subscribes when it
+        can, with bounded exponential backoff (see :meth:`_listen`).
+        """
         self._running = True
         self._task = asyncio.create_task(self._listen())
         self._task.add_done_callback(self._on_listener_done)
@@ -103,8 +104,8 @@ class EventBridge:
 
         A normal :meth:`stop` cancels the task or lets it return after
         ``_running`` is cleared; both are expected. Any other exception means the
-        listener died unexpectedly, so record it and flip ``_running`` to False so
-        :attr:`running` stops reporting a false healthy state.
+        listener died unexpectedly, so record it and clear both flags so that
+        :attr:`running` and :attr:`connected` stop reporting a healthy state.
 
         Args:
             task (asyncio.Task[None]): The completed listener task.
@@ -114,6 +115,7 @@ class EventBridge:
         exc = task.exception()
         if exc is not None:
             self._running = False
+            self._connected = False
             logger.error(
                 "Event bridge listener exited unexpectedly",
                 error=repr(exc),
@@ -150,16 +152,17 @@ class EventBridge:
             )
         self._pubsub = self._redis.pubsub()
         await self._pubsub.psubscribe(EVENT_CHANNEL_PATTERN)
+        self._connected = True
+        logger.info("Event bridge subscribed", pattern=EVENT_CHANNEL_PATTERN)
         return self._pubsub
 
     async def _cleanup(self) -> None:
         """Close the pub/sub subscription and Redis connection."""
+        self._connected = False
         if self._pubsub is not None:
-            # Separate suppress blocks: if punsubscribe raises (the Redis-outage
-            # case this runs in), aclose must still run, otherwise the connection
-            # handle leaks on every reconnect cycle.
-            with contextlib.suppress(RedisError, OSError):
-                await self._pubsub.punsubscribe(EVENT_CHANNEL_PATTERN)
+            # Closing the connection ends the subscription. Sending PUNSUBSCRIBE
+            # first would make the client reconnect, with retries, to a Redis
+            # that is down, and hold up shutdown for that long.
             with contextlib.suppress(RedisError, OSError):
                 await self._pubsub.aclose()
             self._pubsub = None
@@ -170,12 +173,16 @@ class EventBridge:
             self._redis = None
 
     async def _listen(self) -> None:
-        """Consume pub/sub messages and broadcast them to WebSocket clients.
+        """Subscribe, consume messages and broadcast them to WebSocket clients.
 
-        Resilient to transient Redis outages: if the subscription drops, the
-        loop re-subscribes with bounded exponential backoff instead of exiting
-        permanently, so clients resume receiving events once Redis recovers.
+        Resilient to Redis outages: if subscribing fails or the subscription
+        drops, the loop tries again with bounded exponential backoff instead of
+        exiting permanently, so clients receive events once Redis is available.
         The loop ends only when :meth:`stop` is called (which cancels the task).
+
+        # #EDGE: External Resources: a deployment without Redis keeps this loop
+        # retrying for its whole lifetime.
+        # #VERIFY: warn once per outage and log the repeats at debug level.
 
         Raises:
             asyncio.CancelledError: Re-raised when :meth:`stop` cancels the
@@ -183,6 +190,7 @@ class EventBridge:
                 swallowed by the reconnect handler.
         """
         backoff = self._initial_backoff
+        outage_logged = False
         while self._running:
             try:
                 pubsub = (
@@ -190,6 +198,7 @@ class EventBridge:
                     if self._pubsub is not None
                     else await self._subscribe()
                 )
+                outage_logged = False
                 async for message in pubsub.listen():
                     if message.get("type") != "pmessage":
                         continue
@@ -214,11 +223,13 @@ class EventBridge:
             except (RedisError, OSError) as e:
                 if not self._running:
                     break
-                logger.warning(
-                    "Event bridge listener error; reconnecting",
+                log = logger.debug if outage_logged else logger.warning
+                log(
+                    "Event bridge cannot reach Redis; live updates are paused",
                     error=str(e),
                     retry_in_seconds=backoff,
                 )
+                outage_logged = True
                 # Drop the broken connection so the next iteration re-subscribes.
                 await self._cleanup()
                 await asyncio.sleep(backoff)
