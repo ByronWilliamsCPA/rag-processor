@@ -18,7 +18,7 @@ import pytest
 from rq import Queue, Worker
 
 from rag_processor.queue import roster
-from tests.e2e.conftest import Process, _clean_environment, wait_for
+from tests.e2e.conftest import Process, clean_environment, wait_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -42,7 +42,7 @@ def own_redis(redis_address: RedisAddress) -> Iterator[RedisAddress]:
 @pytest.fixture
 def start(own_redis: RedisAddress, tmp_path: Path) -> Iterator[Callable[..., Process]]:
     """Start workers, and kill whatever is left of them afterwards."""
-    env = _clean_environment() | {
+    env = clean_environment() | {
         "RAG_PROCESSOR_REDIS_HOST": own_redis.host,
         "RAG_PROCESSOR_REDIS_PORT": str(own_redis.port),
         "RAG_PROCESSOR_REDIS_PASSWORD": own_redis.password,
