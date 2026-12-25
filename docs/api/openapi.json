@@ -1264,6 +1264,17 @@
             "type": "array",
             "title": "Checks",
             "description": "Individual dependency checks"
+          },
+          "uploads_available": {
+            "type": "boolean",
+            "title": "Uploads Available",
+            "description": "Whether an upload can be accepted now. False while uploads are queued and Redis is unreachable, whatever `status` says.",
+            "default": true
+          },
+          "version": {
+            "type": "string",
+            "title": "Version",
+            "description": "Application version"
           }
         },
         "type": "object",

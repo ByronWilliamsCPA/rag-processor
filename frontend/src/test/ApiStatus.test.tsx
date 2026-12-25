@@ -3,7 +3,10 @@ import axios, { AxiosError, type AxiosResponse } from 'axios'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiStatus } from '@/components/ApiStatus'
 
-const HEALTHY = { data: { status: 'ok', version: '0.1.0', uptime_seconds: 1 } }
+const HEALTHY = {
+  data: { status: 'ready', version: '0.1.0', uploads_available: true, checks: [] },
+}
+const NO_UPLOADS = { ...HEALTHY.data, uploads_available: false }
 
 /** Let the pending request settle, then move the clock forward. */
 async function advance(milliseconds: number) {
@@ -22,13 +25,13 @@ describe('ApiStatus', () => {
     vi.useRealTimers()
   })
 
-  it('asks the backend liveness probe', async () => {
+  it('asks the backend readiness probe, which looks at its dependencies', async () => {
     get.mockResolvedValue(HEALTHY)
     render(<ApiStatus />)
     await advance(0)
 
     expect(get).toHaveBeenCalledTimes(1)
-    expect(get.mock.calls[0][0]).toBe('/health/live')
+    expect(get.mock.calls[0][0]).toBe('/health/ready')
   })
 
   it('shows connected with the version for a health report', async () => {
@@ -39,6 +42,41 @@ describe('ApiStatus', () => {
 
     expect(screen.getByText('API Connected')).toBeInTheDocument()
     expect(screen.getByText('Version: 0.1.0')).toBeInTheDocument()
+  })
+
+  it.each([
+    ['answers 200', () => get.mockResolvedValue({ data: NO_UPLOADS })],
+    [
+      'answers 503, as when Redis is required',
+      () => {
+        const error = new AxiosError('Request failed with status code 503')
+        const detail = { ...NO_UPLOADS, status: 'unavailable' }
+        error.response = { status: 503, data: { detail } } as AxiosResponse
+        get.mockRejectedValue(error)
+      },
+    ],
+  ])('says uploads are unavailable when the server %s', async (_name, answer) => {
+    answer()
+    render(<ApiStatus />)
+    await advance(0)
+
+    expect(screen.getByText('Uploads Unavailable')).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'The server cannot take uploads right now. Try again in a few minutes. ' +
+          'If it goes on, tell your operator.'
+      )
+    ).toBeInTheDocument()
+    expect(screen.queryByText('API Connected')).not.toBeInTheDocument()
+  })
+
+  it('goes back to connected once uploads work again', async () => {
+    get.mockResolvedValueOnce({ data: NO_UPLOADS }).mockResolvedValue(HEALTHY)
+    render(<ApiStatus />)
+    await advance(30_000)
+
+    expect(screen.getByText('API Connected')).toBeInTheDocument()
+    expect(screen.queryByText('Uploads Unavailable')).not.toBeInTheDocument()
   })
 
   it.each([

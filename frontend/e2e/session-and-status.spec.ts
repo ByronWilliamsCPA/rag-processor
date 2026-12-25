@@ -7,7 +7,7 @@
 import { expect, test, type Page } from '@playwright/test';
 
 const USER = { email: 'ada@example.com', user_id: 'user-1', groups: [] };
-const HEALTH = { status: 'ok', version: '0.1.0' };
+const HEALTH = { status: 'ready', version: '0.1.0', uploads_available: true, checks: [] };
 
 /** Answer a backend path with JSON, or with HTML when the body is a string. */
 async function mockApi(page: Page, path: string, body: unknown, status = 200) {
@@ -32,16 +32,24 @@ test('names the page in the browser tab', async ({ page }) => {
 
 test('shows the user and a connected API', async ({ page }) => {
   await mockApi(page, '/api/v1/user/me', USER);
-  await mockApi(page, '/health/live', HEALTH);
+  await mockApi(page, '/health/ready', HEALTH);
   await page.goto('/');
 
   await expect(page.locator('.user-email')).toHaveText('ada@example.com');
   await expect(page.locator('.api-status--connected')).toContainText('Version: 0.1.0');
 });
 
+test('does not claim to be connected while uploads would be refused', async ({ page }) => {
+  await mockApi(page, '/health/ready', { ...HEALTH, uploads_available: false });
+  await page.goto('/');
+
+  await expect(page.locator('.api-status--error')).toContainText('Uploads Unavailable');
+  await expect(page.locator('.api-status--connected')).toHaveCount(0);
+});
+
 test('is neither signed in nor connected when the server answers with HTML', async ({ page }) => {
   await mockApi(page, '/api/v1/user/me', '<!doctype html><title>RAG Processor</title>');
-  await mockApi(page, '/health/live', '<!doctype html><title>RAG Processor</title>');
+  await mockApi(page, '/health/ready', '<!doctype html><title>RAG Processor</title>');
   await page.goto('/');
 
   await expect(page.locator('.api-status--error')).toContainText('API Offline');
@@ -77,7 +85,7 @@ for (const width of [320, 375]) {
     const email = 'maximiliane.featherstonehaugh@very-long-department-name.example.co.uk';
     await page.setViewportSize({ width, height: 800 });
     await mockApi(page, '/api/v1/user/me', { ...USER, email });
-    await mockApi(page, '/health/live', HEALTH);
+    await mockApi(page, '/health/ready', HEALTH);
     await page.goto('/');
 
     await expect(page.locator('.user-email')).toHaveAttribute('title', email);
@@ -90,7 +98,7 @@ for (const width of [320, 375]) {
 }
 
 test('small text has enough contrast', async ({ page }) => {
-  await mockApi(page, '/health/live', HEALTH);
+  await mockApi(page, '/health/ready', HEALTH);
   await page.goto('/');
   await expect(page.locator('.api-status--connected')).toBeVisible();
 
