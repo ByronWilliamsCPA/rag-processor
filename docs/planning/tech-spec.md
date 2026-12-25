@@ -62,7 +62,7 @@ The models are `Batch` and `Job` in `src/rag_processor/models/`. One batch has m
 | --- | --- | --- |
 | `scanned_pdf`, `image` | `ocr` | Prepare-Doc |
 | `born_digital_pdf` | `doc_processing` | Prepare-Doc |
-| `document` | `doc_processing` | None yet, see decision 2 in the [project plan](./PROJECT-PLAN.md) |
+| `document` | `doc_processing` | None yet, see decision 3 in the [project plan](./PROJECT-PLAN.md) |
 | `audio`, `video` | `transcription` | Prepare-Audio |
 | `unknown` | `none` | None |
 
@@ -88,12 +88,12 @@ code. This table is an overview.
 | GET | `/api/v1/ingest/health` | Whether uploads can be stored | Yes | Built |
 | GET | `/api/v1/batch/{batch_id}` | One batch and its jobs | Yes, creator only | Built |
 | GET | `/api/v1/batch/job/{job_id}` | One job | Yes, creator only | Built |
-| GET | `/api/v1/batch` | The user's recent batches | Yes | Planned |
-| GET | `/api/v1/batch/job/{job_id}/result` | Download one result | Yes, creator only | Planned |
-| GET | `/api/v1/batch/{batch_id}/results` | Download a batch as a ZIP | Yes, creator only | Planned |
-| POST | `/api/v1/batch/job/{job_id}/retry` | Run a failed job again | Yes, creator only | Planned |
-| WS | `/ws/batch/{batch_id}` | Live events for one batch | Yes, creator only | Partial |
-| GET | `/metrics` | Figures for monitoring | No, internal network only | Planned |
+| GET | `/api/v1/batch` | The user's recent batches | Yes | Built |
+| GET | `/api/v1/batch/job/{job_id}/result` | Download one result | Yes, creator only | Built |
+| GET | `/api/v1/batch/{batch_id}/results` | Download a batch as a ZIP | Yes, creator only | Built |
+| POST | `/api/v1/batch/job/{job_id}/retry` | Run a failed job again | Yes, creator only | Built |
+| WS | `/ws/batch/{batch_id}` | Live events for one batch | Yes, creator only | Built |
+| GET | `/metrics` | Figures for monitoring | No, internal network only | Built |
 
 A batch or job that belongs to someone else is answered as not found, so that its existence is not revealed.
 
@@ -110,8 +110,8 @@ types are `job_queued`, `job_processing`, `job_completed`, `job_failed`, `batch_
 | Prepare-Audio | `POST /api/v1/process`, file upload, `X-API-Key` header | Status 202 with a job id, then poll `/api/v1/status/{job_id}` |
 | Prepare-Doc | `POST /process`, file upload, `X-API-Key` header | The result is in the response |
 
-Both rows describe the services as they are today. The written contracts describe a different design, see decision 1 in
-the [project plan](./PROJECT-PLAN.md).
+Both rows describe the services as they are today. The written contracts describe a different design, see decision 2 in
+the [project plan](./PROJECT-PLAN.md). Prepare-Doc's result holds no extracted text, see decision 1.
 
 ## 5. Security
 
@@ -129,7 +129,8 @@ Every signed-in user can upload, and can see only their own batches. Limits by A
 
 - **Type**: identified from the content. The file name is used only when the content gives no answer, and the type sent
   by the browser is never trusted. The allow-list is configurable and covers PDF, common image, audio and video formats, Office files, plain text, Markdown and CSV.
-- **Size**: 100 MB for each file by default, configurable from 1 to 500 MB. A limit for the whole request is planned.
+- **Size**: 100 MB for each file by default, configurable from 1 to 500 MB, and less where the processing service
+  takes less. One request holds at most 100 files and 500 MB by default.
 - **Rate**: a request limit for each client address.
 
 ### Data protection
@@ -154,11 +155,12 @@ a message that the user can act on.
 
 A processing failure is not an HTTP error. It is recorded on the job.
 
-Logs are structured, and each line has a correlation id that follows the request into the worker (planned).
+Logs are structured and carry a correlation id: one per request in the gateway, and the job's `trace_id` in the worker.
+The `trace_id` is also sent to the processing service as `X-Correlation-ID`.
 
 ## 7. Performance targets
 
-None of these has been measured yet. The load test is item P8 in the [project plan](./PROJECT-PLAN.md).
+None of these has been measured yet. The load test is item O9 in the [project plan](./PROJECT-PLAN.md).
 
 | Measure | Target |
 | --- | --- |
@@ -175,7 +177,7 @@ None of these has been measured yet. The load test is item P8 in the [project pl
 - **Integration tests** run the application with its real middleware.
 - **Container smoke test** builds the image and checks that the API and the worker start.
 - **Browser tests** run in Playwright.
-- **Whole-flow test**: upload, queue, worker, status and result with real Redis and stand-in services (planned).
+- **Whole-flow test**: upload, queue, worker, status and result with real Redis and stand-in services (`tests/e2e`).
 
 ## 9. Deployment
 

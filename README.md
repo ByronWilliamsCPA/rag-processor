@@ -43,7 +43,8 @@ This project provides:
 
 - Authenticated multi-file upload, file-type detection, and routing (FastAPI, Cloudflare Access)
 - Redis and RQ job queue with batch status over REST and WebSocket
-- Production-ready code with comprehensive testing
+- Unit, whole-flow and browser tests; the downstream handoffs have only been run against stand-in services
+  (see the [project plan](docs/planning/PROJECT-PLAN.md))
 - Well-documented API and architecture
 - Security-first development practices
 
