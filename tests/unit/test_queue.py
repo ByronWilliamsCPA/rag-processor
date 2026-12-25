@@ -19,6 +19,7 @@ from rag_processor.models.job import (
     Pipeline,
     Priority,
 )
+from rag_processor.pipelines.outcome import PipelineResult
 from rag_processor.queue.client import (
     PRIORITY_QUEUE_MAP,
     QUEUE_DEFAULT,
@@ -772,7 +773,10 @@ class TestJobFunctions:
 
         with (
             patch("rag_processor.queue.jobs.get_redis_store", return_value=self.store),
-            patch("rag_processor.queue.jobs.run_pipeline", return_value="t/results"),
+            patch(
+                "rag_processor.queue.jobs.run_pipeline",
+                return_value=PipelineResult("t/results"),
+            ),
         ):
             from rag_processor.queue.jobs import process_job_task
 

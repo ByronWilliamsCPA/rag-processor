@@ -14,6 +14,7 @@ from rag_processor.models.job_errors import JobErrorCode
 from rag_processor.pipelines import prepare_audio, prepare_doc
 from rag_processor.pipelines.client import ServiceClient
 from rag_processor.pipelines.errors import PipelineError
+from rag_processor.pipelines.outcome import PipelineResult
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping
@@ -21,8 +22,9 @@ if TYPE_CHECKING:
     import httpx
 
     from rag_processor.models.job import Job
+    from rag_processor.pipelines.outcome import AdapterResult
 
-    Adapter = Callable[[Job, ServiceClient, Mapping[str, str]], dict[str, bytes]]
+    Adapter = Callable[[Job, ServiceClient, Mapping[str, str]], AdapterResult]
 
 # Adapter, result folder and accepted MIME types (None for any) for each
 # pipeline. The folder names are the pipeline's storage layout, see
@@ -35,7 +37,9 @@ _ADAPTERS: dict[Pipeline, tuple[Adapter, str, Collection[str] | None]] = {
 }
 
 
-def run_pipeline(job: Job, *, transport: httpx.BaseTransport | None = None) -> str:
+def run_pipeline(
+    job: Job, *, transport: httpx.BaseTransport | None = None
+) -> PipelineResult:
     """Process a job's file and store the results.
 
     Args:
@@ -43,7 +47,7 @@ def run_pipeline(job: Job, *, transport: httpx.BaseTransport | None = None) -> s
         transport (httpx.BaseTransport | None): Replaces the network in tests.
 
     Returns:
-        str: Folder that holds the results, relative to `settings.result_dir`.
+        PipelineResult: Where the results are, and what they are missing.
 
     Raises:
         PipelineError: If the file could not be processed.
@@ -65,8 +69,9 @@ def run_pipeline(job: Job, *, transport: httpx.BaseTransport | None = None) -> s
         raise PipelineError(JobErrorCode.FILE_MISSING, job.file_path)
 
     with ServiceClient(config, str(job.trace_id), transport=transport) as client:
-        files = adapter(job, client, config.options)
-    return _store(f"{job.trace_id}/{folder}", files)
+        received = adapter(job, client, config.options)
+    path = _store(f"{job.trace_id}/{folder}", received.files)
+    return PipelineResult(path, received.warnings)
 
 
 def _store(relative_dir: str, files: dict[str, bytes]) -> str:

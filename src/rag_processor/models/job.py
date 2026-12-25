@@ -11,6 +11,11 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
 
+from rag_processor.models.job_warnings import (
+    JobWarning,
+    dump_warnings,
+    load_warnings,
+)
 from rag_processor.utils.time_utils import parse_iso_datetime as _parse_iso_datetime
 
 UTC = timezone.utc  # noqa: UP017
@@ -110,6 +115,7 @@ class Job(BaseModel):
         error_message (str | None): Error message if failed.
         result_path (str | None): Folder with the results, relative to
             `settings.result_dir`. Set once the job is completed.
+        warnings (list[JobWarning]): What a completed job's result is missing.
         retry_count (int): Number of retry attempts.
         max_retries (int): Maximum retry attempts allowed.
         created_at (datetime): When the job was created.
@@ -141,6 +147,9 @@ class Job(BaseModel):
     )
     result_path: str | None = Field(
         default=None, description="Result folder, relative to the result directory"
+    )
+    warnings: list[JobWarning] = Field(
+        default_factory=list, description="What the result is missing"
     )
     retry_count: int = Field(default=0, ge=0, description="Current retry count")
     max_retries: int = Field(default=3, ge=0, description="Maximum retries")
@@ -219,6 +228,7 @@ class Job(BaseModel):
             "error_code": self.error_code or "",
             "error_message": self.error_message or "",
             "result_path": self.result_path or "",
+            "warnings": dump_warnings(self.warnings),
             "retry_count": str(self.retry_count),
             "max_retries": str(self.max_retries),
             "created_at": self.created_at.isoformat(),
@@ -254,6 +264,7 @@ class Job(BaseModel):
             error_code=data.get("error_code") or None,
             error_message=data["error_message"] or None,
             result_path=data.get("result_path") or None,
+            warnings=load_warnings(data.get("warnings")),
             retry_count=int(data["retry_count"]),
             max_retries=int(data["max_retries"]),
             created_at=_parse_iso_datetime(data["created_at"]),

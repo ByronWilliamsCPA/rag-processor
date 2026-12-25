@@ -20,6 +20,7 @@ from rag_processor.core.config import settings
 from rag_processor.main import app, create_app
 from rag_processor.models.batch import Batch, BatchStatus
 from rag_processor.models.job import Job, JobStatus, Pipeline
+from rag_processor.pipelines.outcome import PipelineResult
 from rag_processor.queue import jobs as jobs_module
 from rag_processor.queue.redis_store import RedisStore
 
@@ -320,7 +321,9 @@ class TestRetry:
         batch, (job,) = _save(store, JobStatus.FAILED)
         client.post(f"/api/v1/batch/job/{job.job_id}/retry")
 
-        with patch.object(jobs_module, "run_pipeline", return_value="t/results"):
+        with patch.object(
+            jobs_module, "run_pipeline", return_value=PipelineResult("t/results")
+        ):
             jobs_module.process_job_task(str(job.job_id))
 
         updated = store.get_batch(batch.batch_id)

@@ -39,6 +39,7 @@ from rag_processor.models.job import (
     Pipeline,
 )
 from rag_processor.models.job_errors import suggested_action_for
+from rag_processor.models.job_warnings import JobWarning
 from rag_processor.queue.jobs import (
     get_batch_status_async,
     get_job_status_async,
@@ -69,6 +70,8 @@ class JobDetailResponse(BaseModel):
         error_message (str | None): Error message if failed.
         suggested_action (str | None): What the user can do about the failure.
         has_result (bool): Whether there is a result to download.
+        warnings (list[JobWarning]): What the result is missing. A completed job
+            with warnings is not complete.
         retry_count (int): Number of retry attempts.
         created_at (str): When the job was created.
         started_at (str | None): When processing started.
@@ -88,6 +91,7 @@ class JobDetailResponse(BaseModel):
     error_message: str | None = None
     suggested_action: str | None = None
     has_result: bool = False
+    warnings: list[JobWarning] = Field(default_factory=list)
     retry_count: int = 0
     created_at: str
     started_at: str | None = None
@@ -117,6 +121,7 @@ class JobDetailResponse(BaseModel):
             error_message=job.error_message,
             suggested_action=suggested_action_for(job.error_code),
             has_result=has_result(job),
+            warnings=job.warnings,
             retry_count=job.retry_count,
             created_at=job.created_at.isoformat(),
             started_at=job.started_at.isoformat() if job.started_at else None,
@@ -134,6 +139,7 @@ class BatchDetailResponse(BaseModel):
         total_files (int): Total number of files in the batch.
         completed_files (int): Number of completed files.
         failed_files (int): Number of failed files.
+        warning_files (int): Completed files whose result is missing something.
         created_at (str): When the batch was created.
         jobs (list[JobDetailResponse]): List of jobs in the batch.
     """
@@ -144,6 +150,7 @@ class BatchDetailResponse(BaseModel):
     total_files: int
     completed_files: int = 0
     failed_files: int = 0
+    warning_files: int = 0
     created_at: str
     jobs: list[JobDetailResponse] = Field(default_factory=list)
 
@@ -157,6 +164,7 @@ class BatchSummaryResponse(BaseModel):
         total_files (int): Total number of files in the batch.
         completed_files (int): Number of completed files.
         failed_files (int): Number of failed files.
+        warning_files (int): Completed files whose result is missing something.
         created_at (str): When the batch was created.
         updated_at (str): When the batch last changed.
     """
@@ -166,6 +174,7 @@ class BatchSummaryResponse(BaseModel):
     total_files: int
     completed_files: int
     failed_files: int
+    warning_files: int = 0
     created_at: str
     updated_at: str
 
@@ -232,6 +241,7 @@ async def list_batches(
                 total_files=batch.total_files,
                 completed_files=batch.completed_files,
                 failed_files=batch.failed_files,
+                warning_files=batch.warning_files,
                 created_at=batch.created_at.isoformat(),
                 updated_at=batch.updated_at.isoformat(),
             )
@@ -490,6 +500,7 @@ async def get_batch(
         total_files=batch.total_files,
         completed_files=batch.completed_files,
         failed_files=batch.failed_files,
+        warning_files=batch.warning_files,
         created_at=batch.created_at.isoformat(),
         jobs=[JobDetailResponse.from_job(job) for job in jobs],
     )

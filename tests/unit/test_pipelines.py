@@ -118,7 +118,7 @@ def _audio_job(tmp_path: Path) -> Job:
 
 
 def _run(job: Job, handler: Handler) -> str:
-    return run_pipeline(job, transport=httpx.MockTransport(handler))
+    return run_pipeline(job, transport=httpx.MockTransport(handler)).result_path
 
 
 def _failure(job: Job, handler: Handler) -> PipelineError:

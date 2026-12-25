@@ -22,6 +22,7 @@ from rag_processor.middleware.correlation import set_correlation_id
 from rag_processor.models.batch import Batch, BatchStatus
 from rag_processor.models.job import Job, JobStatus
 from rag_processor.models.job_errors import JobErrorCode, describe_job_error
+from rag_processor.models.job_warnings import dump_warnings
 from rag_processor.pipelines import PipelineError, run_pipeline
 from rag_processor.queue.client import get_queue_client
 from rag_processor.queue.redis_store import get_redis_store
@@ -422,7 +423,7 @@ def process_job_task(job_id: str) -> dict[str, str]:
     update_batch_progress(job.batch_id)
 
     try:
-        result_path = run_pipeline(job)
+        outcome = run_pipeline(job)
     except Exception as exc:
         # Worker boundary: any pipeline failure must be recorded against the
         # job and reflected in the batch rather than crashing the worker and
@@ -464,14 +465,17 @@ def process_job_task(job_id: str) -> dict[str, str]:
     completed = store.update_job_status(
         job_id,
         status=JobStatus.COMPLETED.value,
-        result_path=result_path,
+        result_path=outcome.result_path,
+        warnings=dump_warnings(list(outcome.warnings)),
         completed_at=datetime.now(tz=UTC).isoformat(),
         expected_status=(JobStatus.PROCESSING,),
     )
     store.clear_active(job_id)
     if not completed:
         # Nothing refers to these results, so nothing would ever remove them.
-        shutil.rmtree(Path(settings.result_dir) / result_path, ignore_errors=True)
+        shutil.rmtree(
+            Path(settings.result_dir) / outcome.result_path, ignore_errors=True
+        )
         logger.warning(
             "Job finished after it was deleted or marked failed; result ignored",
             job_id=job_id,
@@ -485,8 +489,13 @@ def process_job_task(job_id: str) -> dict[str, str]:
             job.batch_id,
             job.job_id,
             JobStatus.COMPLETED.value,
-            f"{job.filename} is done",
+            (
+                f"{job.filename} is done, but the result is not complete"
+                if outcome.warnings
+                else f"{job.filename} is done"
+            ),
             filename=job.filename,
+            warnings=[warning.code for warning in outcome.warnings],
         )
     )
     update_batch_progress(job.batch_id)

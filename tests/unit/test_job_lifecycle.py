@@ -27,6 +27,7 @@ from rag_processor.models.job_errors import (
     describe_job_error,
     suggested_action_for,
 )
+from rag_processor.pipelines.outcome import PipelineResult
 from rag_processor.queue import jobs as jobs_module
 from rag_processor.queue.redis_store import (
     ACTIVE_JOBS_KEY,
@@ -48,7 +49,9 @@ def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[RedisStor
     fake_store = RedisStore(redis_client=fakeredis.FakeRedis(decode_responses=True))
     with (
         patch.object(jobs_module, "get_redis_store", return_value=fake_store),
-        patch.object(jobs_module, "run_pipeline", return_value="trace/results"),
+        patch.object(
+            jobs_module, "run_pipeline", return_value=PipelineResult("trace/results")
+        ),
     ):
         yield fake_store
 
@@ -296,10 +299,10 @@ class TestClaim:
 
         results = tmp_path / "trace" / "results"
 
-        def swept_while_running(_job: Job) -> str:
+        def swept_while_running(_job: Job) -> PipelineResult:
             results.mkdir(parents=True)
             store.update_job_status(job.job_id, status="failed")
-            return "trace/results"
+            return PipelineResult("trace/results")
 
         with patch.object(jobs_module, "run_pipeline", swept_while_running):
             result = jobs_module.process_job_task(str(job.job_id))
@@ -389,9 +392,11 @@ class TestStaleJobs:
         assert stored is not None
         assert stored.status is JobStatus.FAILED
 
-    @pytest.mark.parametrize("outcome", [["trace/results"], OSError("disk")])
+    @pytest.mark.parametrize(
+        "outcome", [[PipelineResult("trace/results")], OSError("disk")]
+    )
     def test_finished_job_is_no_longer_active(
-        self, store: RedisStore, outcome: Exception | list[str]
+        self, store: RedisStore, outcome: Exception | list[PipelineResult]
     ) -> None:
         _, (job,) = _save_batch(store, JobStatus.QUEUED)
 

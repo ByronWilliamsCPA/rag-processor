@@ -16,6 +16,7 @@ from rag_processor.models.job import (
     JobStatus,
     Pipeline,
 )
+from rag_processor.pipelines.outcome import PipelineResult
 from rag_processor.queue.redis_store import RedisStore
 
 
@@ -185,7 +186,7 @@ class TestProcessJobTaskFailure:
             ),
             patch(
                 "rag_processor.queue.jobs.run_pipeline",
-                return_value="trace/01-preprocessed",
+                return_value=PipelineResult("trace/01-preprocessed"),
             ),
         ):
             from rag_processor.queue.jobs import process_job_task

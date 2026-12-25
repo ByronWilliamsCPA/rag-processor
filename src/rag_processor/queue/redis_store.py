@@ -396,11 +396,12 @@ class RedisStore:
                 pipe.multi()
                 return None
 
-            statuses = [
-                pipe.hget(f"{JOB_KEY_PREFIX}{job_id}", "status")
-                for job_id in pipe.smembers(jobs_key)
+            job_keys = [
+                f"{JOB_KEY_PREFIX}{job_id}" for job_id in pipe.smembers(jobs_key)
             ]
+            statuses = [pipe.hget(key, "status") for key in job_keys]
             known = [s for s in statuses if s is not None]
+            with_warnings = sum(bool(pipe.hget(key, "warnings")) for key in job_keys)
             completed = known.count(JobStatus.COMPLETED.value)
             failed = known.count(JobStatus.FAILED.value)
             status = _batch_status_from_counts(
@@ -417,6 +418,7 @@ class RedisStore:
                     "status": status.value,
                     "completed_files": str(completed),
                     "failed_files": str(failed),
+                    "warning_files": str(with_warnings),
                     "updated_at": datetime.now(tz=UTC).isoformat(),
                 },
             )
@@ -493,6 +495,7 @@ class RedisStore:
         error_code: str | None = None,
         error_message: str | None = None,
         result_path: str | None = None,
+        warnings: str | None = None,
         retry_count: int | None = None,
         started_at: str | None = None,
         completed_at: str | None = None,
@@ -509,6 +512,8 @@ class RedisStore:
             error_code (str | None): Machine-readable failure reason.
             error_message (str | None): Error message if failed.
             result_path (str | None): Folder that holds the results.
+            warnings (str | None): What the result is missing, as written by
+                `dump_warnings`.
             retry_count (int | None): Updated retry count.
             started_at (str | None): Processing start time (ISO format).
             completed_at (str | None): Processing completion time (ISO format).
@@ -524,6 +529,7 @@ class RedisStore:
             "error_code": error_code,
             "error_message": error_message,
             "result_path": result_path,
+            "warnings": warnings,
             "retry_count": retry_count,
             "started_at": started_at,
             "completed_at": completed_at,
@@ -740,6 +746,7 @@ class RedisStore:
                     "error_code": "",
                     "error_message": "",
                     "result_path": "",
+                    "warnings": "",
                     "started_at": "",
                     "completed_at": "",
                     "updated_at": datetime.now(tz=UTC).isoformat(),

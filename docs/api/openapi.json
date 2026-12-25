@@ -604,6 +604,11 @@
             "title": "Failed Files",
             "default": 0
           },
+          "warning_files": {
+            "type": "integer",
+            "title": "Warning Files",
+            "default": 0
+          },
           "created_at": {
             "type": "string",
             "title": "Created At"
@@ -625,7 +630,7 @@
           "created_at"
         ],
         "title": "BatchDetailResponse",
-        "description": "Response model for batch details.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    created_by_email (str): Email of the user who created the batch.\n    status (BatchStatus): Current batch status.\n    total_files (int): Total number of files in the batch.\n    completed_files (int): Number of completed files.\n    failed_files (int): Number of failed files.\n    created_at (str): When the batch was created.\n    jobs (list[JobDetailResponse]): List of jobs in the batch."
+        "description": "Response model for batch details.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    created_by_email (str): Email of the user who created the batch.\n    status (BatchStatus): Current batch status.\n    total_files (int): Total number of files in the batch.\n    completed_files (int): Number of completed files.\n    failed_files (int): Number of failed files.\n    warning_files (int): Completed files whose result is missing something.\n    created_at (str): When the batch was created.\n    jobs (list[JobDetailResponse]): List of jobs in the batch."
       },
       "BatchListResponse": {
         "properties": {
@@ -693,6 +698,11 @@
             "type": "integer",
             "title": "Failed Files"
           },
+          "warning_files": {
+            "type": "integer",
+            "title": "Warning Files",
+            "default": 0
+          },
           "created_at": {
             "type": "string",
             "title": "Created At"
@@ -713,7 +723,7 @@
           "updated_at"
         ],
         "title": "BatchSummaryResponse",
-        "description": "One batch in the list.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    status (BatchStatus): Current batch status.\n    total_files (int): Total number of files in the batch.\n    completed_files (int): Number of completed files.\n    failed_files (int): Number of failed files.\n    created_at (str): When the batch was created.\n    updated_at (str): When the batch last changed."
+        "description": "One batch in the list.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    status (BatchStatus): Current batch status.\n    total_files (int): Total number of files in the batch.\n    completed_files (int): Number of completed files.\n    failed_files (int): Number of failed files.\n    warning_files (int): Completed files whose result is missing something.\n    created_at (str): When the batch was created.\n    updated_at (str): When the batch last changed."
       },
       "Body_ingest_files_api_v1_ingest_post": {
         "properties": {
@@ -921,6 +931,13 @@
             "title": "Has Result",
             "default": false
           },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/JobWarning"
+            },
+            "type": "array",
+            "title": "Warnings"
+          },
           "retry_count": {
             "type": "integer",
             "title": "Retry Count",
@@ -967,7 +984,7 @@
           "created_at"
         ],
         "title": "JobDetailResponse",
-        "description": "Response model for job details.\n\nAttributes:\n    job_id (UUID): Unique job identifier.\n    batch_id (UUID): Parent batch identifier.\n    trace_id (UUID): Identifies the processing run in the logs of every service.\n    filename (str): Original filename.\n    file_type (str): MIME type of the file.\n    file_size_bytes (int): Size in bytes.\n    classification (FileClassification): File classification.\n    pipeline (Pipeline): Target processing pipeline.\n    status (JobStatus): Current job status.\n    error_code (str | None): Machine-readable failure reason.\n    error_message (str | None): Error message if failed.\n    suggested_action (str | None): What the user can do about the failure.\n    has_result (bool): Whether there is a result to download.\n    retry_count (int): Number of retry attempts.\n    created_at (str): When the job was created.\n    started_at (str | None): When processing started.\n    completed_at (str | None): When processing completed."
+        "description": "Response model for job details.\n\nAttributes:\n    job_id (UUID): Unique job identifier.\n    batch_id (UUID): Parent batch identifier.\n    trace_id (UUID): Identifies the processing run in the logs of every service.\n    filename (str): Original filename.\n    file_type (str): MIME type of the file.\n    file_size_bytes (int): Size in bytes.\n    classification (FileClassification): File classification.\n    pipeline (Pipeline): Target processing pipeline.\n    status (JobStatus): Current job status.\n    error_code (str | None): Machine-readable failure reason.\n    error_message (str | None): Error message if failed.\n    suggested_action (str | None): What the user can do about the failure.\n    has_result (bool): Whether there is a result to download.\n    warnings (list[JobWarning]): What the result is missing. A completed job\n        with warnings is not complete.\n    retry_count (int): Number of retry attempts.\n    created_at (str): When the job was created.\n    started_at (str | None): When processing started.\n    completed_at (str | None): When processing completed."
       },
       "JobResponse": {
         "properties": {
@@ -1021,6 +1038,57 @@
         ],
         "title": "JobStatus",
         "description": "Status of an individual job.\n\nAttributes:\n    QUEUED: Job is queued for processing.\n    PROCESSING: Job is currently being processed.\n    COMPLETED: Job completed successfully.\n    FAILED: Job failed after all retries."
+      },
+      "JobWarning": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code",
+            "description": "Machine-readable reason"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "description": "What is missing from the result"
+          },
+          "suggested_action": {
+            "type": "string",
+            "title": "Suggested Action",
+            "description": "What the user can do about it"
+          },
+          "pages_processed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pages Processed",
+            "description": "Pages that are in the result"
+          },
+          "pages_missing": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pages Missing",
+            "description": "Pages that are not in the result"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "suggested_action"
+        ],
+        "title": "JobWarning",
+        "description": "One thing a result is missing.\n\nAttributes:\n    code (str): Machine-readable reason (see `JobWarningCode`).\n    message (str): What is missing, in words a user understands.\n    suggested_action (str): What the user can do about it.\n    pages_processed (int | None): Pages that are in the result, if known.\n    pages_missing (int | None): Pages that are not in the result, if known."
       },
       "Pipeline": {
         "type": "string",
