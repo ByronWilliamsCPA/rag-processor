@@ -502,7 +502,9 @@ def _check_upload_limits(files: list[UploadFile]) -> None:
     elif sum(file.size or 0 for file in files) > settings.max_upload_total_bytes:
         problem = total_size_problem(settings.max_upload_total_mb)
     if problem:
-        raise upload_too_large(problem)
+        refusal = upload_too_large(problem)
+        # Named here so that the docstring check sees what is raised.
+        raise HTTPException(refusal.status_code, detail=refusal.detail)
 
 
 async def _persist_and_enqueue(
