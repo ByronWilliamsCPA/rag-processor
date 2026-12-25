@@ -4,7 +4,7 @@
 # =============================================================================
 # Stage 1: Builder - Install dependencies
 # =============================================================================
-FROM python:3.12-slim@sha256:090ba77e2958f6af52a5341f788b50b032dd4ca28377d2893dcf1ecbdfdfe203 AS builder
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
 
 # Set working directory
 WORKDIR /app
@@ -22,32 +22,38 @@ COPY --from=ghcr.io/astral-sh/uv:0.11.16@sha256:440fd6477af86a2f1b38080c539f1672
 COPY pyproject.toml uv.lock ./
 
 # Install dependencies to a virtual environment
-# This creates .venv/ which we'll copy to the final stage
-RUN uv sync --frozen --no-dev --no-install-project
+# This creates .venv/ which we'll copy to the final stage.
+# The `api` extra carries FastAPI, uvicorn and python-multipart. Without it the
+# image builds but cannot start, so keep both `uv sync` calls in step.
+RUN uv sync --frozen --no-dev --extra api --no-install-project
 
 # Copy application code
 COPY . .
 
-# Install the project itself
-RUN uv sync --frozen --no-dev
+# Install the project itself (non-editable, so the runtime stage needs only .venv)
+RUN uv sync --frozen --no-dev --extra api --no-editable
 
 # =============================================================================
 # Stage 2: Runtime - Minimal production image
 # =============================================================================
-FROM python:3.12-slim@sha256:090ba77e2958f6af52a5341f788b50b032dd4ca28377d2893dcf1ecbdfdfe203
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
 # Metadata labels (OCI standard)
 LABEL org.opencontainers.image.title="RAG Processor"
-LABEL org.opencontainers.image.description="React-based frontend for RAG pipeline with FastAPI backend integration"
+LABEL org.opencontainers.image.description="Ingest gateway and router for the Foundry RAG pipeline"
 LABEL org.opencontainers.image.version="0.1.0"
 LABEL org.opencontainers.image.authors="Byron Williams <byron@williamscpa.dev>"
 LABEL org.opencontainers.image.url="https://github.com/ByronWilliamsCPA/rag-processor"
 LABEL org.opencontainers.image.source="https://github.com/ByronWilliamsCPA/rag-processor"
 LABEL org.opencontainers.image.licenses="MIT"
 
-# Install runtime dependencies only
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Install runtime dependencies only, plus Debian security updates published since
+# the base image was built. libmagic1 is the C library python-magic loads when the
+# app is imported; it is not part of the slim base image.
+RUN apt-get update && apt-get upgrade -y --no-install-recommends && \
+    apt-get install -y --no-install-recommends \
     ca-certificates \
+    libmagic1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Security: Create non-root user
@@ -63,10 +69,11 @@ WORKDIR /app
 # Copy virtual environment from builder
 COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
 
-# Copy application code
-COPY --chown=appuser:appuser . .
+# Copy runtime configuration. The application itself is installed in .venv.
+COPY --chown=appuser:appuser config ./config
 
-# Set environment variables
+# Set environment variables. PYTHONPATH lets docker-compose mount ./src over the
+# installed package for local development; the directory is absent otherwise.
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PATH="/app/.venv/bin:$PATH" \
@@ -77,7 +84,6 @@ USER appuser
 
 # Expose port (default for FastAPI/web apps)
 EXPOSE 8000
-# Health check - adjust endpoint based on your app
 HEALTHCHECK --interval=30s --timeout=3s --start-period=40s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live')" || exit 1
 

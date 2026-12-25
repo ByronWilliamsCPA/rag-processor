@@ -423,7 +423,7 @@ pre-commit run --all-files
 uv run mkdocs serve                        # Local preview
 uv run mkdocs build                        # Build static site
 # Docker
-docker-compose up -d                       # Start dev environment
+docker compose up -d                       # Start dev environment
 docker build -t rag_processor .  # Build production image
 ```
 
