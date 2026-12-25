@@ -1,0 +1,191 @@
+/**
+ * How often the status panels of one page ask, and how soon they show a change.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, fireEvent, render, screen } from '@testing-library/react'
+import { BatchStatusPanel } from '@/components/BatchStatusPanel'
+import { batch, job } from './batchFixtures'
+import { batchEvent, FakeWebSocket } from './fakeWebSocket'
+import { mockApi, restoreApi, type MockReply } from './mockApi'
+
+const SECOND = 1000
+const MINUTE = 60 * SECOND
+/** Most requests a page may send in a minute, of the server's 60 */
+const BUDGET = 45
+const GET_BATCH = 'GET /api/v1/batch/batch-1'
+
+async function advance(ms: number) {
+  await act(() => vi.advanceTimersByTimeAsync(ms))
+}
+
+/** The most of these times that fall within any stretch of this length. */
+function busiest(times: number[], length: number): number {
+  const sorted = [...times].sort((a, b) => a - b)
+  return Math.max(
+    ...sorted.map((start, index) => {
+      return sorted.slice(index).filter((time) => time - start < length).length
+    })
+  )
+}
+
+/**
+ * Open a page with many panels. Returns when each status request went out, by
+ * batch.
+ */
+function openPanels(count: number): Map<string, number[]> {
+  const asked = new Map<string, number[]>()
+  const routes = Array.from({ length: count }, (_, index) => {
+    const id = `batch-${index + 1}`
+    asked.set(id, [])
+    const answer = () => {
+      asked.get(id)!.push(performance.now())
+      return { body: batch([job()], { batch_id: id }) }
+    }
+    return [`GET /api/v1/batch/${id}`, answer] as const
+  })
+  mockApi(Object.fromEntries(routes))
+  render(
+    <>
+      {[...asked.keys()].map((id) => (
+        <BatchStatusPanel key={id} batchId={id} />
+      ))}
+    </>
+  )
+  return asked
+}
+
+// Minutes of fake time with many updates take some seconds of real time
+describe('the pace of the status panels', { timeout: 30_000 }, () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    FakeWebSocket.install()
+    vi.spyOn(Math, 'random').mockReturnValue(0) // no jitter
+  })
+
+  afterEach(() => {
+    restoreApi()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it('shows several panels that open at once within a few seconds', async () => {
+    openPanels(12)
+    await advance(SECOND / 2)
+    expect(screen.getAllByText('0 of 1 finished')).toHaveLength(5)
+
+    await advance(2 * SECOND)
+    expect(screen.getAllByText('0 of 1 finished')).toHaveLength(12)
+  })
+
+  it.each([
+    ['the sockets work and events never pause', 'work'],
+    ['every socket fails to connect', 'fail'],
+    ['the server refuses every socket', 'refused'],
+  ])('stays within the budget with 20 panels when %s', async (_, sockets) => {
+    const asked = openPanels(20)
+    let handled = 0
+
+    for (let time = 0; time < 2 * MINUTE; time += SECOND / 2) {
+      act(() => {
+        for (const socket of FakeWebSocket.instances.slice(handled)) {
+          if (sockets === 'work') socket.accept()
+          else socket.drop(sockets === 'fail' ? 1006 : 4401)
+        }
+        handled = FakeWebSocket.instances.length
+        for (const socket of FakeWebSocket.live) {
+          if (socket.readyState === FakeWebSocket.OPEN) socket.receive(batchEvent())
+        }
+      })
+      await advance(SECOND / 2)
+    }
+
+    const requests = [...asked.values()].flat()
+    // A new socket is a request to the server, too
+    const all = [...requests, ...FakeWebSocket.instances.map((socket) => socket.createdAt)]
+    expect(busiest(all, MINUTE)).toBeLessThanOrEqual(BUDGET)
+    expect(busiest(all, SECOND)).toBeLessThanOrEqual(5)
+    // Nearly all of the budget is used, and every panel gets its turn
+    expect(all.length).toBeGreaterThanOrEqual(80)
+    const third = performance.now() - MINUTE
+    for (const times of asked.values()) {
+      expect(times.filter((time) => time > third).length).toBeGreaterThanOrEqual(1)
+    }
+  })
+
+  it('shows each change within 2 seconds when events never pause', async () => {
+    const LATENCY = 400
+    let finished = 0
+    const jobs = () =>
+      Array.from({ length: 60 }, (_, index) =>
+        job({ job_id: `job-${index}`, status: index < finished ? 'completed' : 'processing' })
+      )
+    mockApi({
+      [GET_BATCH]: () => {
+        // As the batch was when the request arrived, the slowest case
+        const answer: MockReply = { body: batch(jobs()) }
+        return new Promise((resolve) => setTimeout(() => resolve(answer), LATENCY))
+      },
+    })
+    render(<BatchStatusPanel batchId="batch-1" />)
+    await advance(LATENCY)
+    act(() => FakeWebSocket.latest.accept())
+
+    const status = screen.getByRole('status')
+    const changedAt: number[] = []
+    const delays: number[] = []
+    // Past the first minute, which is where the budget is fullest
+    for (let time = 0; time < 1.5 * MINUTE; time += 50) {
+      // A change now and then, at every offset from the requests
+      if (time % 1650 === 0) {
+        finished += 1
+        changedAt.push(performance.now())
+      }
+      if (time % 100 === 0) act(() => FakeWebSocket.latest.receive(batchEvent()))
+      await advance(50)
+      const shown = Number(status.textContent!.split(' ')[0])
+      while (delays.length < shown) delays.push(performance.now() - changedAt[delays.length])
+    }
+
+    expect(delays.length).toBeGreaterThan(50)
+    expect(Math.max(...delays)).toBeLessThan(2 * SECOND)
+  })
+
+  it('waits as long as a 429 says before asking again', async () => {
+    let reply: MockReply = { body: batch([job()]) }
+    const requests = mockApi({ [GET_BATCH]: () => reply })
+    render(<BatchStatusPanel batchId="batch-1" />)
+    await advance(0)
+
+    reply = { status: 429, headers: { 'retry-after': '30' } }
+    await advance(5 * SECOND)
+    expect(requests).toHaveLength(2)
+    expect(screen.getByRole('alert')).toHaveTextContent('Too many requests')
+    expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument()
+
+    reply = { body: batch([job()]) }
+    await advance(29 * SECOND)
+    expect(requests).toHaveLength(2)
+    expect(FakeWebSocket.instances).toHaveLength(1)
+    await advance(SECOND)
+    expect(requests).toHaveLength(3)
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('slows the panels down when a download is refused', async () => {
+    const requests = mockApi({
+      [GET_BATCH]: { body: batch([job({ status: 'completed', has_result: true }), job()]) },
+      'GET /api/v1/batch/batch-1/results': { status: 429, headers: { 'retry-after': '20' } },
+    })
+    render(<BatchStatusPanel batchId="batch-1" />)
+    await advance(0)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Download all (ZIP)' }))
+    await advance(19 * SECOND)
+    expect(requests.filter((request) => request.path.endsWith('batch-1'))).toHaveLength(1)
+
+    await advance(2 * SECOND)
+    expect(requests.filter((request) => request.path.endsWith('batch-1'))).toHaveLength(2)
+  })
+})

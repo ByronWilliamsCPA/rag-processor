@@ -326,6 +326,55 @@ describe('useWebSocket', () => {
     })
   })
 
+  describe('when the caller paces the connections', () => {
+    /** Keeps each attempt until the test lets it go ahead. */
+    function pacer() {
+      const waiting = new Set<() => void>()
+      const schedule = (open: () => void) => {
+        waiting.add(open)
+        return () => {
+          waiting.delete(open)
+        }
+      }
+      const letThrough = () =>
+        act(() => {
+          for (const open of waiting) {
+            waiting.delete(open)
+            open()
+          }
+        })
+      return { schedule, waiting, letThrough }
+    }
+
+    it('opens each socket, the first and every new one, only when told to', () => {
+      const { schedule, waiting, letThrough } = pacer()
+      const { result } = render({ schedule })
+      expect(FakeWebSocket.instances).toHaveLength(0)
+      expect(result.current.connectionState).toBe('connecting')
+
+      letThrough()
+      expect(FakeWebSocket.instances).toHaveLength(1)
+
+      act(() => FakeWebSocket.latest.drop())
+      advance(SECOND)
+      expect(FakeWebSocket.instances).toHaveLength(1)
+      expect(waiting.size).toBe(1)
+      letThrough()
+      expect(FakeWebSocket.instances).toHaveLength(2)
+    })
+
+    it.each(['disabled', 'unmounted'])('gives up the waiting attempt when %s', (how) => {
+      const { schedule, waiting } = pacer()
+      const { rerender, unmount } = render({ schedule })
+      expect(waiting.size).toBe(1)
+
+      if (how === 'disabled') rerender({ batchId: 'batch-1', schedule, enabled: false })
+      else unmount()
+
+      expect(waiting.size).toBe(0)
+    })
+  })
+
   describe('keepalive', () => {
     it('answers a server ping with a pong', () => {
       render()

@@ -183,7 +183,7 @@ describe('BatchStatusPanel', () => {
       const requests = mockApi({ [GET_BATCH]: () => reply })
       await renderPanel()
       expect(requests).toHaveLength(1)
-      expect(screen.getByText('Checking for updates every 5 seconds.')).toBeInTheDocument()
+      expect(screen.getByText('Checking for updates regularly.')).toBeInTheDocument()
 
       await advance(5 * SECOND)
       expect(requests).toHaveLength(2)
@@ -208,7 +208,7 @@ describe('BatchStatusPanel', () => {
       act(() => FakeWebSocket.latest.drop())
       await advance(SECOND)
       act(() => FakeWebSocket.latest.accept())
-      await advance(0)
+      await advance(SECOND / 2) // the new socket took the turn that was free
       expect(requests).toHaveLength(3)
     })
 
@@ -273,23 +273,20 @@ describe('BatchStatusPanel', () => {
       expect(requests).toHaveLength(before + 1)
     })
 
-    it('keeps its distance from a request made after an event arrived', async () => {
+    it('asks once for an event and a reconnect that wait for the same turn', async () => {
       const requests = mockApi({ [GET_BATCH]: () => reply })
+      vi.spyOn(Math, 'random').mockReturnValue(0)
       await renderPanel()
       act(() => FakeWebSocket.latest.accept())
       await advance(0)
-      act(() => FakeWebSocket.latest.receive(batchEvent())) // due at 3 seconds
-
       act(() => FakeWebSocket.latest.drop())
-      await advance(0)
-      expect(FakeWebSocket.instances).toHaveLength(1)
-      await advance(1.5 * SECOND)
-      act(() => FakeWebSocket.latest.accept()) // asks again on reconnecting
-      await advance(0)
+      await advance(SECOND)
       const before = requests.length
-      await advance(2.5 * SECOND) // past the time the event was due
-      expect(requests).toHaveLength(before)
-      await advance(0.5 * SECOND)
+
+      // Both want the next turn, half a second from now
+      act(() => FakeWebSocket.latest.accept())
+      act(() => FakeWebSocket.latest.receive(batchEvent()))
+      await advance(3 * SECOND)
       expect(requests).toHaveLength(before + 1)
     })
 
@@ -312,11 +309,11 @@ describe('BatchStatusPanel', () => {
       expect(requests).toHaveLength(before + 1)
     })
 
-    it('stays within the request limit when events never pause', async () => {
+    it('asks no more than once in 1.5 seconds when events never pause', async () => {
       const requests = mockApi({ [GET_BATCH]: () => reply })
       await renderPanel()
       act(() => FakeWebSocket.latest.accept())
-      await advance(0)
+      await advance(10 * SECOND)
       const before = requests.length
 
       for (let i = 0; i < 300; i += 1) {
@@ -324,9 +321,9 @@ describe('BatchStatusPanel', () => {
         await advance(100)
       }
 
-      // 30 seconds: often enough to follow along, far below 60 a minute
-      expect(requests.length - before).toBeGreaterThanOrEqual(8)
-      expect(requests.length - before).toBeLessThanOrEqual(10)
+      // 30 seconds: one every 1.5 seconds, and a few at once at the start
+      expect(requests.length - before).toBeGreaterThanOrEqual(20)
+      expect(requests.length - before).toBeLessThanOrEqual(24)
     })
 
     it('asks again when something changed during a request', async () => {
@@ -359,7 +356,7 @@ describe('BatchStatusPanel', () => {
       reply = { status: 500 }
       act(() => FakeWebSocket.latest.receive(batchEvent()))
       await advance(3 * SECOND)
-      expect(screen.getByRole('alert')).toHaveTextContent('Trying again every 5 seconds')
+      expect(screen.getByRole('alert')).toHaveTextContent('Trying again shortly')
       expect(row('report.pdf')).toBeInTheDocument() // the last known state stays
 
       reply = { body: batch([job({ status: 'completed' })], { status: 'completed' }) }
@@ -377,6 +374,25 @@ describe('BatchStatusPanel', () => {
       await advance(5 * SECOND)
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
       expect(row('report.pdf')).toBeInTheDocument()
+    })
+
+    it('drops what was to be asked when the answer says the batch is finished', async () => {
+      const answers: Array<(answer: MockReply) => void> = []
+      const requests = mockApi({
+        [GET_BATCH]: () => new Promise<MockReply>((resolve) => answers.push(resolve)),
+      })
+      await renderPanel()
+      answers[0](reply)
+      await advance(0)
+      act(() => FakeWebSocket.latest.accept()) // asks, no answer yet
+      act(() => FakeWebSocket.latest.receive(batchEvent()))
+      await advance(SECOND) // the event asks for one more run after this one
+
+      answers[1]({ body: batch([job({ status: 'completed' })], { status: 'completed' }) })
+      await advance(0)
+      await advance(60 * SECOND)
+
+      expect(requests).toHaveLength(2)
     })
 
     it.each(['completed', 'partial', 'failed'] as const)(

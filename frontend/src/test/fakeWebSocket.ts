@@ -41,6 +41,8 @@ export class FakeWebSocket {
   onerror: (() => void) | null = null
   onclose: ((event: { code: number }) => void) | null = null
   readonly url: string
+  /** When the page opened it, on the clock of performance.now() */
+  readonly createdAt = performance.now()
 
   constructor(url: string | URL) {
     this.url = String(url)

@@ -5,12 +5,15 @@
  * changed, which triggers a new request. The status is also polled: often while
  * there is no WebSocket connection, and now and then while there is one. All of
  * this stops once the batch is finished.
+ *
+ * Requests and new sockets of all panels take turns, see lib/pacing.ts. With
+ * many panels open they therefore come less often than the intervals here.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useWebSocket } from '@/hooks/useWebSocket'
 import { getBatch, httpStatus } from '@/lib/batchApi'
-import { singleFlight } from '@/lib/singleFlight'
+import { pacedTask, waitForTurn } from '@/lib/pacing'
 import { isBatchFinished, type BatchDetail, type BatchJob } from '@/types/batch'
 
 const POLL_INTERVAL_MS = 5000
@@ -24,17 +27,12 @@ const LIVE_POLL_INTERVAL_MS = 30_000
 /** Events often arrive in bursts. Those within this time share one request. */
 const EVENT_DELAY_MS = 300
 
-/**
- * Shortest time from one request to the next one caused by an event. The server
- * allows each address 60 requests a minute, and the events of a large batch
- * hardly pause.
- */
-const EVENT_MIN_GAP_MS = 3000
-
 export interface BatchStatusError {
   message: string
   /** True when asking again cannot help, so updates have stopped */
   isFinal: boolean
+  /** True while the server asks to wait, so there is nothing to click */
+  isRateLimited?: boolean
 }
 
 export interface UseBatchStatusReturn {
@@ -50,7 +48,15 @@ export interface UseBatchStatusReturn {
 }
 
 function describeError(err: unknown): BatchStatusError {
-  switch (httpStatus(err)) {
+  const status = httpStatus(err)
+  if (status === 429) {
+    return {
+      message: 'Too many requests. Waiting before trying again.',
+      isFinal: false,
+      isRateLimited: true,
+    }
+  }
+  switch (status) {
     case 401:
     case 403:
       return {
@@ -66,7 +72,7 @@ function describeError(err: unknown): BatchStatusError {
       }
     default:
       return {
-        message: 'Could not get the latest status. Trying again every 5 seconds.',
+        message: 'Could not get the latest status. Trying again shortly.',
         isFinal: false,
       }
   }
@@ -76,19 +82,26 @@ function describeError(err: unknown): BatchStatusError {
 export function useBatchStatus(batchId: string): UseBatchStatusReturn {
   const [batch, setBatch] = useState<BatchDetail | null>(null)
   const [error, setError] = useState<BatchStatusError | null>(null)
-  const refetchRef = useRef<() => void>(() => {})
+  const requestRef = useRef<ReturnType<typeof pacedTask> | null>(null)
   const eventTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const requestedAtRef = useRef(0)
   // Counts retries, to tell apart answers that were asked for before the last one
   const revisionRef = useRef(0)
 
   useEffect(() => {
     const controller = new AbortController()
+    const dropEventTimer = () => {
+      if (eventTimerRef.current) clearTimeout(eventTimerRef.current)
+      eventTimerRef.current = null
+    }
 
-    refetchRef.current = singleFlight(async () => {
+    const request = pacedTask(async () => {
       if (controller.signal.aborted) return
-      requestedAtRef.current = Date.now()
       const revision = revisionRef.current
+      // There is nothing more to ask for, whatever events have asked meanwhile
+      const stop = () => {
+        dropEventTimer()
+        request.cancel()
+      }
       try {
         const latest = await getBatch(batchId, controller.signal)
         // #EDGE: Timing: an answer asked for before a retry would undo it, and a
@@ -97,20 +110,25 @@ export function useBatchStatus(batchId: string): UseBatchStatusReturn {
         if (controller.signal.aborted || revision !== revisionRef.current) return
         setBatch(latest)
         setError(null)
+        if (isBatchFinished(latest.status)) stop()
       } catch (err) {
-        if (!controller.signal.aborted) setError(describeError(err))
+        if (controller.signal.aborted) return
+        const failure = describeError(err)
+        setError(failure)
+        if (failure.isFinal && revision === revisionRef.current) stop()
       }
     })
-    refetchRef.current()
+    requestRef.current = request
+    request.ask('now')
 
     return () => {
       controller.abort()
-      if (eventTimerRef.current) clearTimeout(eventTimerRef.current)
-      eventTimerRef.current = null
+      request.cancel()
+      dropEventTimer()
     }
   }, [batchId])
 
-  const refetch = useCallback(() => refetchRef.current(), [])
+  const refetch = useCallback(() => requestRef.current?.ask('now'), [])
 
   const isStopped = error?.isFinal === true || (batch !== null && isBatchFinished(batch.status))
 
@@ -118,27 +136,21 @@ export function useBatchStatus(batchId: string): UseBatchStatusReturn {
     batchId,
     // Wait for the first answer: there may be no such batch, or nothing to follow
     enabled: batch !== null && !isStopped,
+    // The server counts each connection as a request
+    schedule: waitForTurn,
     onEvent: () => {
       // Do not restart a running timer, or a steady stream would delay it forever
       if (eventTimerRef.current) return
-      const gapLeft = () => requestedAtRef.current + EVENT_MIN_GAP_MS - Date.now()
-      const ask = () => {
-        // Something else, such as a reconnect, may have asked in the meantime
-        const wait = gapLeft()
-        if (wait > 0) {
-          eventTimerRef.current = setTimeout(ask, wait)
-          return
-        }
+      eventTimerRef.current = setTimeout(() => {
         eventTimerRef.current = null
-        refetchRef.current()
-      }
-      eventTimerRef.current = setTimeout(ask, Math.max(EVENT_DELAY_MS, gapLeft()))
+        requestRef.current?.ask('paced')
+      }, EVENT_DELAY_MS)
     },
     onStateChange: (state) => {
       // #ASSUME: Timing: the server only sends events that happen after the
       // connection opens, so anything between the last request and now is missed.
       // #VERIFY: ask for the status again on every (re)connect.
-      if (state === 'connected') refetchRef.current()
+      if (state === 'connected') requestRef.current?.ask('paced')
     },
   })
   const isLive = connectionState === 'connected'
@@ -148,7 +160,7 @@ export function useBatchStatus(batchId: string): UseBatchStatusReturn {
   const pollInterval = !isLive || error !== null ? POLL_INTERVAL_MS : LIVE_POLL_INTERVAL_MS
   useEffect(() => {
     if (isStopped) return
-    const timer = setInterval(() => refetchRef.current(), pollInterval)
+    const timer = setInterval(() => requestRef.current?.poll(), pollInterval)
     return () => clearInterval(timer)
   }, [isStopped, pollInterval])
 
@@ -165,7 +177,7 @@ export function useBatchStatus(batchId: string): UseBatchStatusReturn {
           jobs: current.jobs.map((other) => (other.job_id === job.job_id ? job : other)),
         }
     )
-    refetchRef.current()
+    requestRef.current?.ask('now')
   }, [])
 
   return { batch, error, isLive, refetch, applyRetriedJob }
