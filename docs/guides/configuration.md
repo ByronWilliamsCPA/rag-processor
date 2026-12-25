@@ -137,6 +137,9 @@ Prepare-Doc processes only the first 100 pages of a PDF, unless its own setting
 `IMGPREP_API_MAX_PDF_PAGES_PER_REQUEST` says otherwise. The limit cannot be raised per request. A job for a longer
 document is `completed` with a `pages_truncated` warning that says how many pages are missing.
 
+Of a TIFF with several pages, Prepare-Doc processes only the first and does not say so. The worker counts the pages
+itself and adds the same warning.
+
 ## Error reporting
 
 Set `SENTRY_DSN` and install the `monitoring` extra to report unhandled errors and error log entries to Sentry.

@@ -46,27 +46,42 @@ class JobWarning(BaseModel):
 _WARNINGS = TypeAdapter(list[JobWarning])
 
 
-def pages_truncated(processed: int | None, missing: int) -> JobWarning:
+def pages_truncated(
+    processed: int | None, missing: int | None, *, suggested_action: str = ""
+) -> JobWarning:
     """Say that pages at the end of a document were not processed.
 
     Args:
         processed (int | None): Pages that were processed, if the service said.
-        missing (int): Pages that were left out.
+        missing (int | None): Pages that were left out, if known.
+        suggested_action (str): What the user can do, if the advice for a
+            document over the page limit does not fit.
 
     Returns:
         JobWarning: The warning.
     """
-    if processed is None:
+    if missing is None:
+        message = (
+            "The processing service left out pages of the document, but did not "
+            "say how many."
+        )
+    elif processed is None:
         message = f"{missing} page(s) at the end of the document were not processed."
     else:
+        read = (
+            f"first of {processed + missing} pages was"
+            if processed == 1
+            else f"first {processed} of {processed + missing} pages were"
+        )
         message = (
-            f"Only the first {processed} of {processed + missing} pages were "
-            f"processed. The other {missing} page(s) are not in the result."
+            f"Only the {read} processed. The other {missing} page(s) are not in "
+            "the result."
         )
     return JobWarning(
         code=JobWarningCode.PAGES_TRUNCATED.value,
         message=message,
-        suggested_action=(
+        suggested_action=suggested_action
+        or (
             "Split the document into smaller files and upload them again, or ask "
             "your administrator to raise the page limit of the processing service."
         ),

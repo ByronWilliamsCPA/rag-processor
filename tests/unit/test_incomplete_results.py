@@ -8,6 +8,7 @@ must be told in the API, and the stored result must say it too.
 from __future__ import annotations
 
 import json
+import struct
 from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
@@ -24,6 +25,7 @@ from rag_processor.models.batch import Batch
 from rag_processor.models.job import Job, JobStatus, Pipeline
 from rag_processor.models.job_warnings import load_warnings
 from rag_processor.pipelines import run_pipeline
+from rag_processor.pipelines.tiff import count_pages
 from rag_processor.queue import jobs as jobs_module
 from rag_processor.queue.redis_store import RedisStore
 
@@ -63,17 +65,23 @@ def store() -> Iterator[RedisStore]:
         yield fake
 
 
-def _queued_job(store: RedisStore, tmp_path: Path) -> tuple[Batch, Job]:
+def _queued_job(
+    store: RedisStore,
+    tmp_path: Path,
+    *,
+    content: bytes = b"%PDF-1.7",
+    file_type: str = "application/pdf",
+) -> tuple[Batch, Job]:
     source = tmp_path / "stored-upload"
-    source.write_bytes(b"%PDF-1.7")
+    source.write_bytes(content)
     batch = Batch(created_by_email=OWNER, total_files=1)
     store.save_batch(batch)
     job = Job(
         batch_id=batch.batch_id,
         filename="long report.pdf",
         file_path=str(source),
-        file_type="application/pdf",
-        file_size_bytes=8,
+        file_type=file_type,
+        file_size_bytes=len(content),
         routed_to=Pipeline.DOC_PROCESSING,
     )
     store.save_job(job)
@@ -179,6 +187,132 @@ def test_missing_pages_are_reported_without_a_page_count(
     assert stored.warnings[0].message == (
         "5 page(s) at the end of the document were not processed."
     )
+
+
+def _tiff(*subfile_types: int, order: str = "<", big: bool = False) -> bytes:
+    """Build the directory chain of a TIFF, one directory for each argument.
+
+    Each directory holds only its NewSubfileType, which is what tells a page
+    from a thumbnail or a mask.
+    """
+    mark = b"II" if order == "<" else b"MM"
+    count, offset, value = ("Q", "Q", "I4x") if big else ("H", "I", "I")
+    header = mark + (
+        struct.pack(f"{order}HHHQ", 43, 8, 0, 16)
+        if big
+        else struct.pack(f"{order}HI", 42, 8)
+    )
+    content = bytearray(header)
+    for number, subfile_type in enumerate(subfile_types, start=1):
+        entry = struct.pack(f"{order}HH{offset}{value}", 254, 4, 1, subfile_type)
+        directory = struct.pack(f"{order}{count}", 1) + entry
+        end = len(content) + len(directory) + struct.calcsize(f"={offset}")
+        following = 0 if number == len(subfile_types) else end
+        content += directory + struct.pack(f"{order}{offset}", following)
+    return bytes(content)
+
+
+def _process_tiff(
+    store: RedisStore, tmp_path: Path, content: bytes, **result: Any
+) -> Job:
+    _, job = _queued_job(store, tmp_path, content=content, file_type="image/tiff")
+    _process(job, _doc_response(**result))
+    stored = store.get_job(job.job_id)
+    assert stored is not None
+    return stored
+
+
+def test_the_pages_of_a_tiff_that_the_service_did_not_read_are_reported(
+    store: RedisStore, tmp_path: Path
+) -> None:
+    # What the real service answers for a five-page scan
+    job = _process_tiff(
+        store, tmp_path, _tiff(0, 0, 0, 0, 0), num_pages=1, pages_truncated=0
+    )
+
+    (warning,) = job.warnings
+    assert warning.message == (
+        "Only the first of 5 pages was processed. "
+        "The other 4 page(s) are not in the result."
+    )
+    assert (warning.pages_processed, warning.pages_missing) == (1, 4)
+    # There is no page limit to raise: the service never reads further
+    assert "page limit" not in warning.suggested_action
+    assert "Convert the file to PDF" in warning.suggested_action
+    (stored,) = (tmp_path / "results").rglob("result.json")
+    document = json.loads(stored.read_text(encoding="utf-8"))
+    assert document["gateway_warnings"][0]["pages_missing"] == 4
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        _tiff(0),
+        _tiff(0, 1),  # a page and its thumbnail
+        _tiff(0, 4),  # a page and its transparency mask
+        b"not a TIFF at all",
+    ],
+    ids=["one-page", "thumbnail", "mask", "unreadable"],
+)
+def test_a_tiff_of_one_page_has_no_warning(
+    store: RedisStore, tmp_path: Path, content: bytes
+) -> None:
+    job = _process_tiff(store, tmp_path, content, num_pages=1, pages_truncated=0)
+
+    assert job.warnings == []
+
+
+def test_a_service_that_reads_every_page_of_a_tiff_is_believed(
+    store: RedisStore, tmp_path: Path
+) -> None:
+    job = _process_tiff(store, tmp_path, _tiff(0, 0, 0), num_pages=3)
+
+    assert job.warnings == []
+
+
+@pytest.mark.parametrize(
+    ("content", "pages"),
+    [
+        (_tiff(0, 0, 0), 3),
+        (_tiff(0, 0, 0, order=">"), 3),
+        (_tiff(0, 1, 0, big=True), 2),
+        # The second directory is also the next one of itself
+        (_tiff(0, 0)[:-4] + struct.pack("<I", 26), 2),
+        # Cut off in the middle of the second directory
+        (_tiff(0, 0)[:30], 1),
+        # Points past the end of the file
+        (b"II*\x00" + struct.pack("<I", 4000), 0),
+        (b"%PDF-1.7", None),
+        (b"", None),
+    ],
+    ids=["little", "big-endian", "bigtiff", "loop", "cut-off", "past", "pdf", "empty"],
+)
+def test_counting_the_pages_of_a_tiff(
+    tmp_path: Path, content: bytes, pages: int | None
+) -> None:
+    path = tmp_path / "scan.tiff"
+    path.write_bytes(content)
+
+    assert count_pages(path) == pages
+
+
+@pytest.mark.parametrize(
+    ("reported", "missing"),
+    [("30", 30), (30.0, 30), (True, None), ("many", None), (-1, None)],
+)
+def test_an_odd_page_count_still_warns(
+    store: RedisStore, tmp_path: Path, reported: object, missing: int | None
+) -> None:
+    _, job = _queued_job(store, tmp_path)
+
+    _process(job, _doc_response(num_pages=100, pages_truncated=reported))
+
+    stored = store.get_job(job.job_id)
+    assert stored is not None
+    (warning,) = stored.warnings
+    assert warning.pages_missing == missing
+    assert "True" not in warning.message
+    assert (str(missing) if missing else "did not say how many") in warning.message
 
 
 def test_records_written_before_warnings_existed_still_load(

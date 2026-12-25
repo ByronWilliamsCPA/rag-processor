@@ -15,6 +15,7 @@ from rag_processor.models.job_warnings import pages_truncated
 from rag_processor.pipelines.client import json_object
 from rag_processor.pipelines.errors import PipelineError
 from rag_processor.pipelines.outcome import AdapterResult
+from rag_processor.pipelines.tiff import count_pages
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -35,6 +36,12 @@ EXTENSION_BY_MIME_TYPE = {
     "image/bmp": ".bmp",
     "image/x-ms-bmp": ".bmp",
 }
+
+# Prepare-Doc has no setting that would make it read further into a TIFF.
+_TIFF_ADVICE = (
+    "Convert the file to PDF, or save each page as a separate image, and upload "
+    "it again."
+)
 
 
 def run(job: Job, client: ServiceClient, options: Mapping[str, str]) -> AdapterResult:
@@ -67,7 +74,7 @@ def run(job: Job, client: ServiceClient, options: Mapping[str, str]) -> AdapterR
             JobErrorCode.PROCESSING_FAILED,
             f"status={body.get('status')} error={body.get('error')}",
         )
-    warnings = _missing_pages(result)
+    warnings = _missing_pages(job, result)
     if warnings:
         # Whoever reads the stored result later must be able to tell.
         result["gateway_warnings"] = [
@@ -77,25 +84,53 @@ def run(job: Job, client: ServiceClient, options: Mapping[str, str]) -> AdapterR
     return AdapterResult({"result.json": content}, warnings)
 
 
-def _missing_pages(result: Mapping[str, Any]) -> tuple[JobWarning, ...]:
+def _missing_pages(job: Job, result: Mapping[str, Any]) -> tuple[JobWarning, ...]:
     """Check whether the service left pages out.
 
     Prepare-Doc processes only the first pages of a long PDF
     (`IMGPREP_API_MAX_PDF_PAGES_PER_REQUEST`, 100 by default, not settable per
     request) and still answers `completed`. `pages_truncated` counts the rest.
+    Of a TIFF it reads the first page only and does not count the others, so
+    they are counted here.
 
     Args:
+        job (Job): The job, for the file that was sent.
         result (Mapping[str, Any]): The `result` object of the response.
 
     Returns:
         tuple[JobWarning, ...]: The warning, or nothing if no page is missing.
     """
     # #CRITICAL: Data integrity: without this check a partial result looks complete.
-    # #VERIFY: the field name is Prepare-Doc's; see test_incomplete_results.py.
-    missing = result.get("pages_truncated")
-    if not isinstance(missing, int) or missing <= 0:
-        return ()
-    processed = result.get("num_pages")
-    return (
-        pages_truncated(processed if isinstance(processed, int) else None, missing),
-    )
+    # #VERIFY: the field names are Prepare-Doc's; see test_incomplete_results.py.
+    reported = result.get("pages_truncated")
+    missing = _page_count(reported)
+    processed = _page_count(result.get("num_pages"))
+    # #EDGE: Data integrity: something that is not a number still says that
+    # pages are missing. #VERIFY: warn without a count rather than not at all.
+    if missing or (missing is None and reported):
+        return (pages_truncated(processed, missing),)
+    if job.file_type == "image/tiff":
+        read = processed or 1
+        pages = count_pages(Path(job.file_path))
+        if pages and pages > read:
+            return (pages_truncated(read, pages - read, suggested_action=_TIFF_ADVICE),)
+    return ()
+
+
+def _page_count(value: object) -> int | None:
+    """Read a number of pages from the service's answer.
+
+    Args:
+        value (object): Whatever the answer held.
+
+    Returns:
+        int | None: The number, or None if it is not one.
+    """
+    # A bool is an int to Python, and would be reported as "True page(s)"
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        return None
+    try:
+        count = int(value)
+    except (ValueError, OverflowError):
+        return None
+    return count if count >= 0 else None
