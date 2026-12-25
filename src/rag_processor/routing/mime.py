@@ -134,9 +134,9 @@ def _canonical_type(answer: str, stream: BinaryIO, filename: str | None) -> str:
     if mime_type == _UNKNOWN and _starts_like_zip(stream):
         mime_type = _ZIP
 
-    # libmagic wants the header at the start, or after one line feed. PDF readers
-    # also open a file with other white space in front, as some web applications
-    # write it.
+    # For a PDF with binary content, libmagic wants the header at the start, or
+    # after one line feed. PDF readers also open one with other white space in
+    # front, as some web applications write it.
     if mime_type == _UNKNOWN and _starts_like_pdf(stream):
         mime_type = _PDF
 
