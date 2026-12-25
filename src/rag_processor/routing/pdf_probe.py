@@ -337,7 +337,7 @@ def _read_page(page: Page) -> _PageContent | None:
     try:
         chars = len(page.extract_text() or "")
         pictures = tuple(
-            (image["stream"].objid, _share_of_page(image, page.bbox))
+            (image["stream"].objid, _share_of_page(image, _visible_box(page)))
             for image in page.images
         )
         return _PageContent(chars, pictures, len(page.curves))
@@ -350,6 +350,30 @@ def _read_page(page: Page) -> _PageContent | None:
         # pdfplumber keeps the parsed layout of every visited page until told
         # otherwise: about 8 MB for a page of plain text.
         page.close()
+
+
+def _visible_box(page: Page) -> tuple[float, float, float, float]:
+    """Return the part of a page that is shown and printed.
+
+    Cropping a page, for example to cut the margins off a scan, sets its CropBox
+    and leaves the MediaBox as large as it was.
+
+    Args:
+        page (Page): Page to read.
+
+    Returns:
+        tuple[float, float, float, float]: Left, top, right, bottom of the CropBox
+        within the MediaBox, or the MediaBox if the two do not overlap.
+    """
+    left, top, right, bottom = page.bbox
+    crop_left, crop_top, crop_right, crop_bottom = page.cropbox
+    box = (
+        max(left, crop_left),
+        max(top, crop_top),
+        min(right, crop_right),
+        min(bottom, crop_bottom),
+    )
+    return box if box[0] < box[2] and box[1] < box[3] else page.bbox
 
 
 def _share_of_page(

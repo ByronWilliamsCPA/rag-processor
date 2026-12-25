@@ -27,7 +27,7 @@ from rag_processor.routing.router import (
 
 def _cover_with_picture(page: MagicMock) -> None:
     """Give a mocked page the picture that fills a scanned page."""
-    page.bbox = (0, 0, 612, 792)
+    page.bbox = page.cropbox = (0, 0, 612, 792)
     page.images = [
         {"x0": 0, "x1": 612, "top": 0, "bottom": 792, "stream": MagicMock(objid=7)}
     ]

@@ -226,6 +226,55 @@ class TestGeometry:
         assert pdf_probe._share_of_page(image, (0, 0, 0, 0)) == 0.0
 
 
+def _cropped_scan_after_text(crop: str, *, rotate: int = 0, origin: int = 0) -> bytes:
+    """A text page, then a scan on a sheet twice its size, cropped to the scan."""
+    pdf = measure._Pdf()
+    pdf.page(measure._text(72, 720, measure._prose(_rng(), 40)))
+    scan = pdf.image(measure._scan(_rng()))
+    left, bottom = origin + 306, origin + 396
+    content = measure._draw("Im0", left, bottom, 612, 792)
+    boxes = f"/MediaBox [{origin} {origin} {origin + 1224} {origin + 1584}] {crop}"
+    pdf._pages.append(
+        pdf.add(
+            (
+                f"<< /Type /Page /Parent {pdf._tree} 0 R {boxes} /Rotate {rotate} "
+                f"/Contents {pdf.stream(content)} 0 R "
+                f"/Resources {pdf.resources({'Im0': scan})} 0 R >>"
+            ).encode()
+        )
+    )
+    return pdf.build()
+
+
+class TestCroppedPage:
+    """What counts is the part of a page that is shown, its CropBox."""
+
+    @pytest.mark.parametrize("rotate", [0, 90, 180, 270])
+    @pytest.mark.parametrize("origin", [0, 100])
+    def test_scan_that_fills_the_crop_box(self, rotate: int, origin: int) -> None:
+        low, left, bottom = origin, origin + 306, origin + 396
+        crop = f"/CropBox [{left} {bottom} {left + 612} {bottom + 792}]"
+        content = _cropped_scan_after_text(crop, rotate=rotate, origin=low)
+
+        result = _classify(content)
+
+        assert result.classification == SCANNED
+        assert result.details["pages_needing_ocr"] == 1
+
+    @pytest.mark.parametrize(
+        "crop",
+        ["", "/CropBox [2000 2000 2100 2100]"],
+        ids=["no-crop-box", "crop-box-off-the-page"],
+    )
+    def test_without_a_usable_crop_box_the_media_box_counts(self, crop: str) -> None:
+        """The picture covers a quarter of the whole sheet: not a scan of it."""
+        content = _cropped_scan_after_text(crop)
+
+        result = _classify(content)
+
+        assert result.classification == BORN_DIGITAL
+
+
 class TestBrokenPages:
     """The extra checks never cost a readable document."""
 
