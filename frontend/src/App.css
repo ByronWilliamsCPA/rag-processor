@@ -20,6 +20,18 @@
   width: 100%;
 }
 
+/* Focused by script after a page change, so there is nothing to point out */
+.app-main:focus {
+  outline: none;
+}
+
+.app a:focus-visible,
+.app select:focus-visible,
+.btn:focus-visible {
+  outline: 2px solid #1d4ed8;
+  outline-offset: 2px;
+}
+
 .hero-section {
   text-align: center;
   padding: 3rem 2rem;
@@ -54,6 +66,30 @@
   color: #333;
   font-weight: 600;
   margin-bottom: 1rem;
+}
+
+.page-section {
+  margin-bottom: 2rem;
+  padding: 1.5rem;
+  background: white;
+  border-radius: 12px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+
+.page-section h2 {
+  margin: 0 0 1rem;
+  font-size: 1.5rem;
+  font-weight: 600;
+  color: #333;
+}
+
+.page-section__back {
+  margin: 1.5rem 0 0;
+}
+
+.page-section__back a {
+  color: #1d4ed8;
+  text-decoration: underline;
 }
 
 .api-section {
@@ -115,4 +151,16 @@
 
 .app-footer a:hover {
   text-decoration: underline;
+}
+
+@media (max-width: 600px) {
+  .app-main {
+    padding: 1rem;
+  }
+
+  .page-section,
+  .upload-section,
+  .api-section {
+    padding: 1rem;
+  }
 }

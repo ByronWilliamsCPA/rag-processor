@@ -102,6 +102,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **frontend**: logout ends the Cloudflare Access session by default, and signed-out users get a Sign in button.
 - **frontend**: the page title and description no longer show template placeholders, and the header fits narrow
   screens.
+- **frontend**: the confirmation after a successful upload now appears. It was cleared in the same step that stored it.
+- **frontend**: files with the same name are handled separately. Removing one used to remove all of them.
+- **frontend**: the drop zone accepts the MIME types browsers really report for WAV, M4A, MP3, FLAC and Markdown files,
+  and falls back to the file extension. The server still decides what is accepted.
+- **frontend**: image previews that were never shown, and whose memory was never released, are no longer created.
+- **frontend**: `useWebSocket` resets its retry delay after a good connection, no longer retries a refused subscription
+  (close codes 1008, 4401 and 4404), reconnects when the server goes away (1001), replaces a connection that stopped
+  answering, and ignores sockets of a previous batch or an unmounted component. It no longer sends a `token` parameter.
+- **frontend**: a refused upload shows the reason given by the server for every status, not only for 400.
+- **frontend**: one file that cannot be uploaded no longer discards the other files chosen with it.
+- **frontend**: batch events that arrive twice or out of order are ignored.
 
 ### Security
 
@@ -165,6 +176,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   batch therefore cannot be looked up.
 - **ingest**: the response lists refused files in `rejected`, each with `filename` and `reason`. The list is empty when
   every file was accepted.
+- **frontend**: live batch status after an upload, with progress, the pipeline and status of each file, and the reason
+  and suggested action for failures. Updates arrive over the WebSocket, or every 5 seconds without one.
+- **frontend**: "Recent batches" page with a status filter and paging. Pages and batches have their own links
+  (`#/history`, `#/batch/{id}`).
+- **frontend**: download one result, download all results as a ZIP, and retry a failed file.
+- **frontend**: the upload result lists files the server did not accept, and says when stored files will not be
+  processed.
+- **frontend**: a selection over 90 MB is sent in several requests, because Cloudflare refuses a request over 100 MB.
+  Each request makes its own batch. When one fails, the others are kept and only its files are sent again.
+- **frontend**: uploads carry an `Idempotency-Key` header, which stays the same when the same files are sent again after
+  a failure, so the server can recognize them.
 - CI: Claude Tier 0 baseline PR review caller (`.github/workflows/claude-baseline-review.yml`), a thin caller of the org reusable in `ByronWilliamsCPA/.github`. Part of the org-wide tiered-pr-review rollout.
 - **config**: settings `RAG_PROCESSOR_ENVIRONMENT`, `RAG_PROCESSOR_DOCS_ENABLED` and
   `RAG_PROCESSOR_JWKS_STALE_SECONDS`, and an `event_bridge` readiness check.
@@ -175,6 +197,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **fuzzing**: the fuzz targets report unexpected exceptions. They caught every exception, so a parser crash could never
   be found.
+- **frontend**: files over 90 MB are refused when they are chosen. The limit was 100 MB.
 - **docs**: rewrote the project plan from a full repository review. It now states what works, what does not, a
   prioritised backlog with an acceptance test for each item, and the decisions that need the owner. The roadmap,
   technical spec and Level 1 page match the code, and the December 2025 phase plans are marked historical.

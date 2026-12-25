@@ -1,0 +1,33 @@
+/* MainNav Component Styles */
+
+.main-nav {
+  display: flex;
+  gap: 1.5rem;
+  width: 100%;
+  max-width: 1000px;
+  margin: 0 auto;
+  padding: 0 2rem;
+}
+
+.main-nav a {
+  padding: 0.75rem 0.25rem;
+  border-bottom: 3px solid transparent;
+  color: #475569;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.main-nav a:hover {
+  color: #1e293b;
+}
+
+.main-nav a[aria-current] {
+  color: #1d4ed8;
+  border-bottom-color: #3b82f6;
+}
+
+@media (max-width: 600px) {
+  .main-nav {
+    padding: 0 1rem;
+  }
+}

@@ -2,28 +2,33 @@
  * Zustand store for file upload state management.
  */
 
-import { create } from 'zustand';
-import type { FileWithPreview, IngestResponse, Priority } from '@/types/upload';
+import { create } from 'zustand'
+import type { UploadRequest } from '@/lib/uploadRequests'
+import type { IngestResponse, Priority, SelectedFile } from '@/types/upload'
 
 interface UploadStore {
   // State
-  files: FileWithPreview[];
-  isUploading: boolean;
-  uploadProgress: number;
-  error: string | null;
-  response: IngestResponse | null;
-  priority: Priority;
+  files: SelectedFile[]
+  isUploading: boolean
+  uploadProgress: number
+  error: string | null
+  /** One for each request of the last upload that succeeded */
+  responses: IngestResponse[]
+  /** Requests of the last upload that failed, to repeat them as they were */
+  failedRequests: UploadRequest[]
+  priority: Priority
 
   // Actions
-  addFiles: (files: FileWithPreview[]) => void;
-  removeFile: (filename: string) => void;
-  clearFiles: () => void;
-  setUploading: (uploading: boolean) => void;
-  setProgress: (progress: number) => void;
-  setError: (error: string | null) => void;
-  setResponse: (response: IngestResponse | null) => void;
-  setPriority: (priority: Priority) => void;
-  reset: () => void;
+  addFiles: (files: File[]) => void
+  removeFile: (id: string) => void
+  clearFiles: () => void
+  startUpload: () => void
+  setProgress: (progress: number) => void
+  setError: (error: string | null) => void
+  addResponse: (response: IngestResponse, sentFiles: SelectedFile[]) => void
+  finishUpload: (failedRequests: UploadRequest[], error: string | null) => void
+  setPriority: (priority: Priority) => void
+  reset: () => void
 }
 
 const initialState = {
@@ -31,33 +36,52 @@ const initialState = {
   isUploading: false,
   uploadProgress: 0,
   error: null,
-  response: null,
+  responses: [],
+  failedRequests: [],
   priority: 'normal' as const,
-};
+}
+
+let nextFileId = 0
+
+function withId(file: File): SelectedFile {
+  nextFileId += 1
+  return Object.assign(file, { id: `file-${nextFileId}` })
+}
 
 export const useUploadStore = create<UploadStore>((set) => ({
   ...initialState,
 
   addFiles: (newFiles) =>
     set((state) => ({
-      files: [...state.files, ...newFiles],
+      files: [...state.files, ...newFiles.map(withId)],
       error: null,
     })),
 
-  removeFile: (filename) =>
+  removeFile: (id) =>
     set((state) => ({
-      files: state.files.filter((f) => f.name !== filename),
+      files: state.files.filter((f) => f.id !== id),
     })),
 
+  // Leaves the responses alone: they belong to files that were already uploaded
   clearFiles: () =>
     set({
       files: [],
       error: null,
-      response: null,
     }),
 
-  setUploading: (uploading) =>
-    set(uploading ? { isUploading: true, error: null } : { isUploading: false }),
+  startUpload: () =>
+    set((state) => ({
+      isUploading: true,
+      uploadProgress: 0,
+      error: null,
+      // Files left over from a failed request continue the same upload, so keep
+      // showing the part that succeeded
+      responses: state.failedRequests.some(({ files }) =>
+        files.some((file) => state.files.includes(file))
+      )
+        ? state.responses
+        : [],
+    })),
 
   setProgress: (progress) =>
     set({
@@ -70,11 +94,17 @@ export const useUploadStore = create<UploadStore>((set) => ({
       isUploading: false,
     }),
 
-  setResponse: (response) =>
+  addResponse: (response, sentFiles) =>
+    set((state) => ({
+      responses: [...state.responses, response],
+      files: state.files.filter((file) => !sentFiles.includes(file)),
+    })),
+
+  finishUpload: (failedRequests, error) =>
     set({
-      response,
+      failedRequests,
+      error,
       isUploading: false,
-      uploadProgress: 100,
     }),
 
   setPriority: (priority) =>
@@ -83,4 +113,4 @@ export const useUploadStore = create<UploadStore>((set) => ({
     }),
 
   reset: () => set(initialState),
-}));
+}))
