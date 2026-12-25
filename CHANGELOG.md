@@ -159,6 +159,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   been heard.
 - **ingest**: a `.txt`, `.md` or `.csv` note that mentions `%PDF-` near its start is no longer refused as a damaged
   PDF.
+- **jobs**: a file no longer stays "Queued" for good when a worker stops just as it takes the job. It is marked
+  failed (`not_started`) after a few minutes and can be retried.
+- **jobs**: a gateway that stops during an upload or a retry no longer leaves jobs marked queued that were never put
+  on a queue, and a failed save no longer leaves a stray batch record.
+- **jobs**: a brief loss of the Redis connection can no longer delete a finished file's results, leave a file or
+  batch stuck in Processing, or report a queued retry as refused.
+- **jobs**: an earlier, given-up run of a file can no longer overwrite or fail its retry.
+- **jobs**: a running file is no longer marked failed because the clocks of the gateway and worker machines differ.
 
 ### Security
 
@@ -332,6 +340,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of being killed after the grace period.
 - **ci**: the SonarCloud scanner waits for the quality gate and fails on a red one, and the REUSE workflow fails if
   `LICENSES/MIT.txt` is missing.
+- **jobs**: uploads with many files are queued much faster, and batch progress no longer slows down badly when many
+  workers finish files of one batch at once (1,000 files on a local Redis: queueing from about 3.6 s to 0.4 s).
+- **deploy**: Redis must be 6.0.6 or newer and allow `EVAL` and `TIME`. Keep the clocks of worker machines in step.
+- **monitoring**: the `RagProcessorJobLostWorker` alert also covers `not_started` failures.
 
 ### Removed
 
