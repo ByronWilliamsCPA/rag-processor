@@ -120,8 +120,22 @@
 }
 
 .batch-job__problem,
+.batch-job__warning,
 .batch-job__action-error {
   grid-column: 1 / -1;
+}
+
+.batch-job__warning {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  background-color: #fffbeb;
+  border-left: 3px solid #d97706;
+  border-radius: 4px;
+  font-size: 0.875rem;
+  color: #1e293b;
+  overflow-wrap: anywhere;
 }
 
 .batch-job__problem {

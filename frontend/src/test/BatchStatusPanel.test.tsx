@@ -105,6 +105,47 @@ describe('BatchStatusPanel', () => {
     })
   })
 
+  describe('incomplete results', () => {
+    const warning = {
+      code: 'pages_truncated',
+      message:
+        'Only the first 100 of 130 pages were processed. The other 30 page(s) are not in the result.',
+      suggested_action: 'Split the document into smaller files and upload them again.',
+    }
+
+    it('says what a completed file is missing and keeps the download', async () => {
+      reply = {
+        body: batch([job({ status: 'completed', has_result: true, warnings: [warning] })], {
+          status: 'completed',
+          warning_files: 1,
+        }),
+      }
+      mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+
+      expect(screen.getByRole('status')).toHaveTextContent('1 of 1 finished, 1 incomplete')
+      expect(row('report.pdf')).toHaveTextContent(`Incomplete result: ${warning.message}`)
+      expect(row('report.pdf')).toHaveTextContent(warning.suggested_action)
+      expect(
+        screen.getByRole('button', { name: 'Download result for report.pdf' })
+      ).toBeInTheDocument()
+    })
+
+    it('says nothing about a complete result', async () => {
+      reply = {
+        body: batch([job({ status: 'completed', has_result: true })], {
+          status: 'completed',
+          warning_files: 0,
+        }),
+      }
+      mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+
+      expect(row('report.pdf')).not.toHaveTextContent('Incomplete result')
+      expect(screen.getByRole('status')).not.toHaveTextContent('incomplete')
+    })
+  })
+
   describe('updates', () => {
     it('polls every 5 seconds until the socket is connected', async () => {
       const requests = mockApi({ [GET_BATCH]: () => reply })

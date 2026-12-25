@@ -18,6 +18,7 @@ export function job(overrides: Partial<BatchJob> = {}): BatchJob {
     error_message: null,
     suggested_action: null,
     has_result: false,
+    warnings: [],
     retry_count: 0,
     created_at: '2026-12-25T10:00:00+00:00',
     started_at: null,

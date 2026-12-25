@@ -123,6 +123,10 @@ settings, so without Docker the application does not read them from `.env`: expo
 
 A job for a service without a URL fails with the error code `pipeline_not_configured`.
 
+Prepare-Doc processes only the first 100 pages of a PDF, unless its own setting
+`IMGPREP_API_MAX_PDF_PAGES_PER_REQUEST` says otherwise. The limit cannot be raised per request. A job for a longer
+document is `completed` with a `pages_truncated` warning that says how many pages are missing.
+
 ## Error reporting
 
 Set `SENTRY_DSN` and install the `monitoring` extra to report unhandled errors and error log entries to Sentry.

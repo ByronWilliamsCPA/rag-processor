@@ -170,6 +170,19 @@ function JobRow({ job, onRetried, onOutdated }: JobRowProps) {
 
       <StatusBadge status={job.status} />
 
+      {job.warnings && job.warnings.length > 0 && (
+        <div className="batch-job__warning">
+          {job.warnings.map((warning) => (
+            <div key={warning.code}>
+              <p>
+                <strong>Incomplete result:</strong> {warning.message}
+              </p>
+              <p>What to do: {warning.suggested_action}</p>
+            </div>
+          ))}
+        </div>
+      )}
+
       {isFailed && (
         <div className="batch-job__problem">
           <p>{job.error_message ?? 'This file could not be processed.'}</p>
