@@ -188,11 +188,54 @@ jobs:
       - name: Check headers and proxying in the running image
         run: scripts/smoke-test-image.sh rag_processor-frontend:smoke
 
+  pipeline-e2e:
+    name: Pipeline End-to-End Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      UV_PYTHON: "3.12"
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        with:
+          egress-policy: audit
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          enable-cache: true
+          prune-cache: true
+      - name: Install dependencies
+        run: uv sync --frozen --all-extras
+      # Real gateway, worker and Redis; stand-ins for Prepare-Doc, Prepare-Audio
+      # and Cloudflare Access. The Full Test Suite job measures coverage.
+      - name: Upload, queue, worker, status and result
+        env:
+          E2E_REDIS_URL: redis://127.0.0.1:6379/0
+          # A missing Redis fails the job instead of skipping the tests.
+          E2E_REQUIRE_REDIS: "1"
+        run: uv run --no-sync pytest tests/e2e --no-cov
+
   ci-gate:
     name: CI Gate
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [ci, full-tests, playwright-e2e, container-smoke, frontend-checks]
+    needs: [ci, full-tests, playwright-e2e, container-smoke, frontend-checks, pipeline-e2e]
     if: always()
     steps:
       - name: Harden runner
@@ -208,6 +251,7 @@ jobs:
           E2E_RESULT: ${{ needs.playwright-e2e.result }}
           SMOKE_RESULT: ${{ needs.container-smoke.result }}
           FRONTEND_RESULT: ${{ needs.frontend-checks.result }}
+          PIPELINE_RESULT: ${{ needs.pipeline-e2e.result }}
         run: |
           if [ "$CI_RESULT" != "success" ]; then
             echo "::error::CI Gate failed: CI result is $CI_RESULT"
@@ -227,6 +271,10 @@ jobs:
           fi
           if [ "$FRONTEND_RESULT" != "success" ]; then
             echo "::error::CI Gate failed: frontend checks result is $FRONTEND_RESULT"
+            exit 1
+          fi
+          if [ "$PIPELINE_RESULT" != "success" ]; then
+            echo "::error::CI Gate failed: pipeline end-to-end test result is $PIPELINE_RESULT"
             exit 1
           fi
           echo "CI Gate passed"

@@ -538,6 +538,10 @@ uv run pytest --cov-fail-under=80
 
 # Run tests in parallel
 uv run pytest -n auto
+
+# End-to-end flow: real gateway, worker and Redis, stand-in services.
+# Skipped without redis-server on PATH or E2E_REDIS_URL.
+uv run pytest tests/e2e --no-cov
 ```
 
 ### Quality Checks

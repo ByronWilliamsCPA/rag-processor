@@ -127,6 +127,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **api**: the OpenAPI document marks `/` as needing a Cloudflare Access token, matching the middleware.
 - **docs**: README, contributing, security, configuration, release verification instructions and `.env.example` now
   describe what the code and workflows do.
+- **pipelines**: an audio or video job that Prepare-Audio has lost is reported as "service not available, try again"
+  instead of "service not set up".
 
 ### Security
 
@@ -215,6 +217,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **ci**: a "Full Test Suite" job runs every test with the 80% coverage floor on each change, and `CI Gate` requires
   it.
 - **config**: `RAG_PROCESSOR_ENV_FILE` names the file that settings are read from; an empty value reads none.
+- **tests**: an end-to-end test of upload, queue, worker, status and result, with the real gateway, worker and Redis
+  and local stand-ins for Prepare-Doc, Prepare-Audio and Cloudflare Access (`tests/e2e`). The new `pipeline-e2e` CI
+  job runs it and `CI Gate` requires it.
 
 ### Changed
 

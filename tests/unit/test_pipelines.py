@@ -430,6 +430,23 @@ class TestPrepareAudio:
         assert error.code is JobErrorCode.PROCESSING_FAILED
         assert error.detail == "no speech"
 
+    @pytest.mark.parametrize("step", ["status", "results"])
+    def test_job_the_service_has_lost(self, tmp_path: Path, step: str) -> None:
+        # The submit just worked, so the service is set up: a 404 for the job it
+        # accepted means that the job is gone (expired, or lost in a restart).
+        handler, _ = self._service({"status": "completed"})
+
+        def forgotten(request: httpx.Request) -> httpx.Response:
+            if request.url.path.startswith(f"/api/v1/{step}/"):
+                return httpx.Response(404, json={"detail": "Job not found: x"})
+            return handler(request)
+
+        error = _failure(_audio_job(tmp_path), forgotten)
+
+        assert error.code is JobErrorCode.SERVICE_UNAVAILABLE
+        assert "Job not found" in error.detail
+        assert not (tmp_path / "results").exists()
+
     def test_never_finishing_transcription(self, tmp_path: Path, clock: Clock) -> None:
         handler, _ = self._service(*[{"status": "queued"}] * 100)
 

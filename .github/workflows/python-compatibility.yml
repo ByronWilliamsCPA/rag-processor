@@ -59,7 +59,8 @@ jobs:
       # `--ignore` flags already exclude the only directories where those
       # markers are used, so the filter is redundant. Re-add only if a future
       # `tests/unit/` test acquires `@pytest.mark.slow`.
-      test-command: 'pytest tests/ -v --tb=short -x --ignore=tests/integration --ignore=tests/load'
+      # `tests/e2e` needs a real Redis and has its own job in ci.yml.
+      test-command: 'pytest tests/ -v --tb=short -x --ignore=tests/integration --ignore=tests/load --ignore=tests/e2e'
       coverage-report: false
       fail-fast: false
       timeout-minutes: 30
