@@ -5,7 +5,13 @@
 import { useCallback } from 'react'
 import { apiUrl } from '@/lib/api'
 import axios, { type AxiosProgressEvent } from 'axios'
-import { describeFailures, planRequests, totalSize, type UploadFailure } from '@/lib/uploadRequests'
+import {
+  describeFailures,
+  planRequests,
+  splitReason,
+  totalSize,
+  type UploadFailure,
+} from '@/lib/uploadRequests'
 import { useUploadStore } from '@/store/uploadStore'
 import type { IngestResponse, Priority } from '@/types/upload'
 
@@ -105,7 +111,7 @@ export function useUpload(): UseUploadReturn {
         if (uploadSize > 0) setProgress(Math.round((size * 100) / uploadSize))
       }
 
-      startUpload()
+      startUpload(splitReason(files, limits))
 
       // One after the other: together they would only compete for the connection
       for (const [index, request] of requests.entries()) {

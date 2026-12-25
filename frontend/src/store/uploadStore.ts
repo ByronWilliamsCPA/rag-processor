@@ -4,7 +4,7 @@
 
 import { create } from 'zustand'
 import type { UploadLimits } from '@/lib/uploadLimits'
-import type { UploadRequest } from '@/lib/uploadRequests'
+import type { SplitReason, UploadRequest } from '@/lib/uploadRequests'
 import type { IngestResponse, Priority, SelectedFile } from '@/types/upload'
 
 interface UploadStore {
@@ -17,6 +17,8 @@ interface UploadStore {
   responses: IngestResponse[]
   /** Requests of the last upload that failed, to repeat them as they were */
   failedRequests: UploadRequest[]
+  /** Why the last upload needed more than one request */
+  splitReason: SplitReason
   priority: Priority
   /** The server's limits, or null while they are not known */
   limits: UploadLimits | null
@@ -25,7 +27,7 @@ interface UploadStore {
   addFiles: (files: File[]) => void
   removeFile: (id: string) => void
   clearFiles: () => void
-  startUpload: () => void
+  startUpload: (reason: SplitReason) => void
   setProgress: (progress: number) => void
   setError: (error: string | null) => void
   addResponse: (response: IngestResponse, sentFiles: SelectedFile[]) => void
@@ -42,6 +44,7 @@ const initialState = {
   error: null,
   responses: [],
   failedRequests: [],
+  splitReason: { number: false, size: false },
   priority: 'normal' as const,
   limits: null,
 }
@@ -74,19 +77,28 @@ export const useUploadStore = create<UploadStore>((set) => ({
       error: null,
     }),
 
-  startUpload: () =>
-    set((state) => ({
-      isUploading: true,
-      uploadProgress: 0,
-      error: null,
+  startUpload: (reason) =>
+    set((state) => {
       // Files left over from a failed request continue the same upload, so keep
       // showing the part that succeeded
-      responses: state.failedRequests.some(({ files }) =>
+      const responses = state.failedRequests.some(({ files }) =>
         files.some((file) => state.files.includes(file))
       )
         ? state.responses
-        : [],
-    })),
+        : []
+      // While earlier parts are shown, what divided them still counts
+      const earlier = responses.length > 0 ? state.splitReason : initialState.splitReason
+      return {
+        isUploading: true,
+        uploadProgress: 0,
+        error: null,
+        responses,
+        splitReason: {
+          number: earlier.number || reason.number,
+          size: earlier.size || reason.size,
+        },
+      }
+    }),
 
   setProgress: (progress) =>
     set({

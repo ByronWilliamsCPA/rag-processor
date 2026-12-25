@@ -18,11 +18,28 @@ export interface UploadFailure {
   message: string
 }
 
+/** Which limits on a single request an upload is over. */
+export interface SplitReason {
+  number: boolean
+  size: boolean
+}
+
 /** Longest list of file names in a message. */
 const MAX_NAMES = 3
 
 export function totalSize(files: File[]): number {
   return files.reduce((total, file) => total + file.size, 0)
+}
+
+/**
+ * Why these files cannot all go in one request. Neither is true when they could,
+ * even if `planRequests` keeps some apart to repeat a failed request.
+ */
+export function splitReason(files: SelectedFile[], limits: UploadLimits | null): SplitReason {
+  return {
+    number: files.length > maxFilesPerRequest(limits),
+    size: totalSize(files) > maxRequestSizeMb(limits) * MIB,
+  }
 }
 
 /**
@@ -52,8 +69,7 @@ export function planRequests(
   const groups: SelectedFile[][] = []
   for (const file of files.filter((file) => !repeatedIds.has(file.id))) {
     const group = groups.find(
-      (group) =>
-        group.length < maxFiles && totalSize(group) + file.size <= maxBytes
+      (group) => group.length < maxFiles && totalSize(group) + file.size <= maxBytes
     )
     if (group) group.push(file)
     else groups.push([file])
