@@ -30,6 +30,11 @@ permissions:
 jobs:
   sonarcloud:
     name: SonarCloud Analysis
+    # The SonarCloud plan cannot report a quality gate for a merge queue branch
+    # ("not allowed to access data from non main branches"), so the waiting
+    # scanner can only fail there. The pull request run and the run on main
+    # after the merge both check the gate.
+    if: github.event_name != 'merge_group'
     uses: ByronWilliamsCPA/.github/.github/workflows/python-sonarcloud.yml@74cfc8e9d1ea1f6babc40bea102b3071af620942 # main
     with:
       python-version: '3.12'

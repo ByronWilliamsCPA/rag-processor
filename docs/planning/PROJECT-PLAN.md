@@ -182,7 +182,8 @@ Before the first real run (from reading the services' code, not from running the
 | O20 | P3 | Scorecard workflow (red) | The workflow is green | Needs owner: see below |
 
 O5: Qlty runs no linters in its cloud check. Some checks only report (LLM tags, SBOM licences, medium security
-findings, Qlty smells). The SonarCloud scanner now waits for the quality gate, which has not yet been seen red.
+findings, Qlty smells). The SonarCloud scanner now waits for the quality gate, which has not yet been seen red. It
+does not run in the merge queue, where the SonarCloud plan cannot report a gate.
 
 O16, O17: there is no Alertmanager, so an alert shows in Prometheus and nobody is sent it. A lost worker is also
 reported to Sentry when a key is set.
