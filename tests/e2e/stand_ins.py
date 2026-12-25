@@ -406,11 +406,15 @@ class AudioStandIn(StandIn):
     def __init__(self, api_key: str) -> None:
         super().__init__(api_key)
         self.jobs: dict[str, str] = {}  # job ID to filename
+        self.statuses: dict[str, str] = {}  # job ID to the status it is in
         self.status_polls: list[str] = []  # statuses reported, in order
         self._steps: dict[str, deque[str]] = {}
 
     def report_steps(self, filename: str, *statuses: str) -> None:
         """Report these statuses, one per poll, before `completed`.
+
+        A job stays unfinished, and has no results, until `completed` has been
+        reported.
 
         Args:
             filename (str): Name the service will see.
@@ -429,6 +433,7 @@ class AudioStandIn(StandIn):
         """
         steps = self._steps.get(self.jobs[job_id])
         status = steps.popleft() if steps else "completed"
+        self.statuses[job_id] = status
         self.status_polls.append(status)
         return status
 
@@ -503,6 +508,7 @@ def _add_submit_route(router: APIRouter, stand_in: AudioStandIn) -> None:
 
         job_id = str(uuid.uuid4())
         stand_in.jobs[job_id] = filename
+        stand_in.statuses[job_id] = "queued"
         upload.status = 202
         # AUDIO core/models.py:341 ProcessAudioResponse
         return JSONResponse(
@@ -525,10 +531,20 @@ def _add_job_routes(router: APIRouter, stand_in: AudioStandIn) -> None:
     """
 
     def accepted_file(job_id: str) -> str:
-        # AUDIO api/routes.py:481-491 and :580-590
+        # AUDIO api/routes.py:415-419, :480-484, :579-583
         if job_id not in stand_in.jobs:
             raise HTTPException(404, detail=f"Job not found: {job_id}")
         return stand_in.jobs[job_id]
+
+    def finished_file(job_id: str) -> str:
+        # AUDIO api/routes.py:486-490 and :585-589: results and artifacts are
+        # refused until the job is completed.
+        filename = accepted_file(job_id)
+        status = stand_in.statuses[job_id]
+        if status != "completed":
+            detail = f"Job not completed. Current status: {status}"
+            raise HTTPException(400, detail=detail)
+        return filename
 
     # AUDIO api/routes.py:391-454, core/models.py:357 JobStatusResponse
     @router.get("/status/{job_id}")
@@ -552,7 +568,7 @@ def _add_job_routes(router: APIRouter, stand_in: AudioStandIn) -> None:
     # AUDIO api/routes.py:456-533
     @router.get("/results/{job_id}")
     async def results(request: Request, job_id: str) -> dict[str, Any]:
-        filename = accepted_file(job_id)
+        filename = finished_file(job_id)
         base = f"{request.base_url}api/v1/artifacts/{job_id}"
         # AUDIO jobs/audio_tasks.py:262-299: what the worker stores as `result`.
         result = {
@@ -593,7 +609,7 @@ def _add_job_routes(router: APIRouter, stand_in: AudioStandIn) -> None:
     # AUDIO api/routes.py:546-628
     @router.get("/artifacts/{job_id}/{artifact_name}")
     async def artifact(job_id: str, artifact_name: str) -> Response:
-        filename = accepted_file(job_id)
+        filename = finished_file(job_id)
         if artifact_name not in _ARTIFACT_TYPES:
             raise HTTPException(400, detail=f"Unknown artifact: {artifact_name}")
         return Response(
