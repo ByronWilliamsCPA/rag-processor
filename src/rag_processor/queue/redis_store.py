@@ -5,6 +5,7 @@ Provides Redis-based storage for batch and job metadata.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -88,6 +89,80 @@ class RecordedFolders:
     referenced: frozenset[str]
     finished: frozenset[str]
     unfinished: frozenset[str]
+
+
+class _FolderTally:
+    """Adds up what batch and job records say about their folders."""
+
+    def __init__(self) -> None:
+        self._finished: set[str] = set()
+        self._unfinished: set[str] = set()
+        self._referenced: set[str] = set()
+        self._file_counts: dict[str, int] = {}  # Of batches that say they are done
+        # By ID: a scan may list the same record twice
+        self._ended_jobs: defaultdict[str, set[str]] = defaultdict(set)
+
+    def add_batch(self, batch_id: str, status: str | None, total: str | None) -> None:
+        """Take one batch record into account.
+
+        Args:
+            batch_id (str): Batch identifier, and name of its upload folder.
+            status (str | None): Stored batch status.
+            total (str | None): Stored number of files.
+        """
+        self._referenced.add(batch_id)
+        if status in TERMINAL_BATCH_STATUSES:
+            self._file_counts[batch_id] = int(total or 0)
+        else:
+            self._unfinished.add(batch_id)
+
+    def add_job(
+        self,
+        job_id: str,
+        status: str | None,
+        batch_id: str | None,
+        trace_id: str | None,
+        result_path: str | None,
+    ) -> None:
+        """Take one job record into account.
+
+        Args:
+            job_id (str): Job identifier.
+            status (str | None): Stored job status.
+            batch_id (str | None): Batch of the job.
+            trace_id (str | None): Identifier of its run, which names the results.
+            result_path (str | None): Folder that holds the results.
+        """
+        results = {trace_id or job_id}
+        if result_path:
+            results.add(result_path.split("/", 1)[0])
+        uploads = {batch_id} if batch_id else set[str]()
+        self._referenced |= results | uploads
+        if status in TERMINAL_JOB_STATUSES:
+            self._finished |= results
+            if batch_id:
+                self._ended_jobs[batch_id].add(job_id)
+        else:
+            self._unfinished |= results | uploads
+
+    def result(self) -> RecordedFolders:
+        """Draw the conclusion, after every record has been added.
+
+        Returns:
+            RecordedFolders: Which folders are referred to, and in what state.
+        """
+        # #CRITICAL: Data integrity: a finished mark lets the uploads be deleted.
+        # #VERIFY: give it only when no job of the batch is unaccounted for.
+        complete = {
+            batch_id
+            for batch_id, total in self._file_counts.items()
+            if total and len(self._ended_jobs.get(batch_id, ())) >= total
+        }
+        return RecordedFolders(
+            referenced=frozenset(self._referenced),
+            finished=frozenset((self._finished | complete) - self._unfinished),
+            unfinished=frozenset(self._unfinished),
+        )
 
 
 @dataclass(frozen=True)
@@ -519,36 +594,21 @@ class RedisStore:
         """Collect the file folders that batch and job records refer to.
 
         A batch names the folder of its uploads. A job names that folder too, and
-        the folders of its results.
+        the folders of its results. The uploads count as finished only when a
+        finished record is seen for every file: records expire one by one, so the
+        jobs that are left can look done while another one still waits.
 
         Returns:
             RecordedFolders: Which folders are referred to, and in what state.
         """
-        finished: set[str] = set()
-        unfinished: set[str] = set()
-        for batch_id, (status,) in self._scan_records(BATCH_KEY_PREFIX, ["status"]):
-            done = status in TERMINAL_BATCH_STATUSES
-            (finished if done else unfinished).add(batch_id)
-        referenced = finished | unfinished
-
+        tally = _FolderTally()
+        fields = ["status", "total_files"]
+        for batch_id, values in self._scan_records(BATCH_KEY_PREFIX, fields):
+            tally.add_batch(batch_id, *values)
         fields = ["status", "batch_id", "trace_id", "result_path"]
         for job_id, values in self._scan_records(JOB_KEY_PREFIX, fields):
-            status, batch_id, trace_id, result_path = values
-            results = {trace_id or job_id}
-            if result_path:
-                results.add(result_path.split("/", 1)[0])
-            referenced |= results | ({batch_id} if batch_id else set())
-            if status in TERMINAL_JOB_STATUSES:
-                # The batch decides about the uploads: it knows about all jobs.
-                finished |= results
-            else:
-                unfinished |= results | ({batch_id} if batch_id else set())
-
-        return RecordedFolders(
-            referenced=frozenset(referenced),
-            finished=frozenset(finished - unfinished),
-            unfinished=frozenset(unfinished),
-        )
+            tally.add_job(job_id, *values)
+        return tally.result()
 
     def _scan_records(
         self, prefix: str, fields: list[str]
@@ -654,7 +714,12 @@ class RedisStore:
                 pipe.multi()
                 return False
             retries = int(pipe.hget(key, "retry_count") or 0)
+            batch_id = _hget_optional(pipe, key, "batch_id")
             pipe.multi()
+            # The uploads are needed again. Not left to the next cleanup run,
+            # which may come only after the records have expired.
+            if batch_id:
+                pipe.srem(FINISHED_FOLDERS_KEY, batch_id)
             pipe.hset(
                 key,
                 mapping={

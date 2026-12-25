@@ -33,6 +33,28 @@ def _named_by_us(folder: Path) -> bool:
         return False
 
 
+def _may_delete(folder: Path, expired: set[str], cutoff: float) -> bool:
+    """Tell whether a folder can go.
+
+    Args:
+        folder (Path): Entry of the upload or result directory.
+        expired (set[str]): Finished folders that no record refers to any more.
+        cutoff (float): Folders changed after this time are kept.
+
+    Returns:
+        bool: True if nothing speaks for keeping it.
+    """
+    # #CRITICAL: Data integrity: this deletes users' files for good.
+    # #VERIFY: only a folder that was seen finished, that no record refers to
+    # now, that this service named, and unchanged for the whole retention
+    # period. A missing record alone never counts.
+    return (
+        folder.name in expired
+        and _named_by_us(folder)
+        and folder.stat().st_mtime <= cutoff
+    )
+
+
 def remove_expired_files() -> int:
     """Delete the folders of finished work whose records have expired.
 
@@ -60,13 +82,7 @@ def remove_expired_files() -> int:
         if not root.is_dir():
             continue
         for folder in root.iterdir():
-            # #CRITICAL: Data integrity: this deletes users' files for good.
-            # #VERIFY: only a folder this service named, that was seen finished,
-            # that no record refers to now, and unchanged for the whole retention
-            # period. A missing record alone never counts.
-            if folder.name not in expired or not _named_by_us(folder):
-                continue
-            if folder.stat().st_mtime > cutoff:
+            if not _may_delete(folder, expired, cutoff):
                 continue
             try:
                 shutil.rmtree(folder)

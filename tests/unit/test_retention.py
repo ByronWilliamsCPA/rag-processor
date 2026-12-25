@@ -53,10 +53,15 @@ def _folder(root: Path, name: str | None = None, age_days: float = 40) -> Path:
     return folder
 
 
-def _batch(store: RedisStore, status: BatchStatus = BatchStatus.COMPLETED) -> Batch:
+def _batch(
+    store: RedisStore, status: BatchStatus = BatchStatus.COMPLETED, files: int = 1
+) -> Batch:
     """Save a batch record."""
     batch = Batch(
-        created_by_email="user@example.com", created_by_user_id="u1", status=status
+        created_by_email="user@example.com",
+        created_by_user_id="u1",
+        status=status,
+        total_files=files,
     )
     store.save_batch(batch)
     return batch
@@ -166,7 +171,7 @@ class TestRemoveExpiredFiles:
     ) -> None:
         uploads, _ = roots
         # The batch record claims to be done; a job says otherwise
-        batch = _batch(store)
+        batch = _batch(store, files=2)
         _job(store, batch)
         _job(store, batch, JobStatus.QUEUED)
         upload = _folder(uploads, str(batch.batch_id))
@@ -192,6 +197,69 @@ class TestRemoveExpiredFiles:
 
         assert retention.remove_expired_files() == 0
         assert upload.is_dir()
+
+    def test_a_retry_protects_the_uploads_before_any_further_cleanup(
+        self, roots: tuple[Path, Path], store: RedisStore
+    ) -> None:
+        uploads, _ = roots
+        batch = _batch(store, BatchStatus.FAILED)
+        job = _job(store, batch, JobStatus.FAILED)
+        upload = _folder(uploads, str(batch.batch_id))
+        retention.remove_expired_files()
+
+        # No cleanup runs again until the records are gone
+        assert store.requeue_failed_job(job.job_id, uuid4())
+        _expire_records(store)
+
+        assert retention.remove_expired_files() == 0
+        assert upload.is_dir()
+
+    def test_an_expired_job_record_does_not_make_its_batch_finished(
+        self, roots: tuple[Path, Path], store: RedisStore
+    ) -> None:
+        uploads, _ = roots
+        # Two files; the record of the one that still waited is already gone
+        batch = _batch(store, files=2)
+        _job(store, batch)
+        upload = _folder(uploads, str(batch.batch_id))
+
+        assert retention.remove_expired_files() == 0
+        _expire_records(store)
+        assert retention.remove_expired_files() == 0
+        assert upload.is_dir()
+
+    def test_a_record_listed_twice_is_counted_once(
+        self, roots: tuple[Path, Path], store: RedisStore
+    ) -> None:
+        batch = _batch(store, files=2)
+        _job(store, batch)
+        scan = store._redis.scan_iter
+
+        def twice(match: str, count: int) -> Iterator[str]:
+            for key in scan(match=match, count=count):
+                yield key
+                yield key
+
+        with patch.object(store._redis, "scan_iter", twice):
+            folders = store.recorded_folders()
+
+        assert str(batch.batch_id) not in folders.finished
+
+    def test_a_finished_batch_stays_finished_as_its_job_records_expire(
+        self, roots: tuple[Path, Path], store: RedisStore
+    ) -> None:
+        uploads, _ = roots
+        batch = _batch(store, files=2)
+        first, _second = _job(store, batch), _job(store, batch)
+        upload = _folder(uploads, str(batch.batch_id))
+        retention.remove_expired_files()
+
+        store._redis.delete(f"job:{first.job_id}")
+        assert retention.remove_expired_files() == 0
+        _expire_records(store)
+
+        assert retention.remove_expired_files() == 1
+        assert not upload.exists()
 
     def test_a_record_that_expires_while_being_read_changes_nothing(
         self, roots: tuple[Path, Path], store: RedisStore
