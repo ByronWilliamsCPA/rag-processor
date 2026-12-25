@@ -3,7 +3,9 @@
 # UV uses standard PEP 621 pyproject.toml format with uv.lock for reproducible builds.
 [project]
 name = "rag-processor"
-version = "0.1.0"
+# A placeholder, not a release number. Releases are tagged without a commit; the
+# release build writes the tag's version here before it builds the package.
+version = "0.0.0.dev0"
 description = "Ingest gateway and router for the Foundry RAG pipeline: FastAPI backend with a React upload and status UI"
 authors = [
     {name = "Byron Williams", email = "byron@williamscpa.dev"}

@@ -20,6 +20,7 @@ import time
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
+from rag_processor import __version__
 from rag_processor.core.config import settings
 from rag_processor.utils.logging import get_logger
 from rag_processor.websocket.bridge import EventBridge
@@ -38,7 +39,9 @@ class HealthStatus(BaseModel):
     status: str = Field(..., description="Overall status: ok, degraded, or error")
     timestamp: float = Field(default_factory=time.time, description="Unix timestamp")
     uptime_seconds: float = Field(..., description="Application uptime in seconds")
-    version: str = Field(default="0.1.0", description="Application version")
+    version: str = Field(
+        default_factory=lambda: __version__, description="Application version"
+    )
 
 
 class ReadinessCheck(BaseModel):
