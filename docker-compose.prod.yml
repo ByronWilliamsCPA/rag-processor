@@ -61,6 +61,8 @@ services:
       - result-data:/data/results
     environment:
       ENVIRONMENT: production
+      # Without it the workers' error reports are filed as "development".
+      RAG_PROCESSOR_ENVIRONMENT: production
       RAG_PROCESSOR_JSON_LOGS: "true"
       RAG_PROCESSOR_LOG_LEVEL: ${LOG_LEVEL:-WARNING}
     deploy:
