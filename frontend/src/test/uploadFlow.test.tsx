@@ -468,7 +468,7 @@ describe('uploading files', () => {
       })
 
       it.each([
-        ['a network error', 'no answer', 'No answer from the server'],
+        ['a network error', 'no answer', 'changing the priority first can upload them twice'],
         [
           'a 409',
           {

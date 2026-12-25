@@ -28,7 +28,12 @@ function getServerMessage(detail: string | ErrorDetail | undefined): string | nu
 function describeError(err: unknown): string {
   if (!axios.isAxiosError<{ detail?: string | ErrorDetail }>(err)) return 'Upload failed'
   if (!err.response) {
-    return 'No answer from the server. Check your connection, then try again.'
+    // The request may have arrived. Only an unchanged repeat is recognized.
+    return (
+      'No answer from the server, so it may already have these files. ' +
+      'Check your connection and try again. Removing a file or changing the ' +
+      'priority first can upload them twice.'
+    )
   }
 
   const { status, data } = err.response
