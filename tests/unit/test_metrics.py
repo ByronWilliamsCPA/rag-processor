@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+import shutil
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 from uuid import uuid4
@@ -172,6 +174,73 @@ class TestJobOutcomes:
         text = fakeredis.FakeRedis(server=redis_server, decode_responses=True)
         assert text.ttl(JOB_OUTCOMES_KEY) == -1
         assert outcome_counts(text.hgetall(JOB_OUTCOMES_KEY))["completed", ""] == 1
+
+
+class TestDiskSpace:
+    SIZE = "rag_processor_disk_size_bytes"
+    FREE = "rag_processor_disk_free_bytes"
+
+    @pytest.fixture
+    def directories(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> dict[str, Path]:
+        paths = {name: tmp_path / name for name in ("uploads", "results")}
+        for path in paths.values():
+            path.mkdir()
+        monkeypatch.setattr(settings, "upload_dir", str(paths["uploads"]))
+        monkeypatch.setattr(settings, "result_dir", str(paths["results"]))
+        return paths
+
+    def test_size_and_free_space_of_each_data_directory(
+        self, directories: dict[str, Path], client: TestClient
+    ) -> None:
+        disks = {
+            str(directories["uploads"]): SimpleNamespace(total=1000, free=30),
+            str(directories["results"]): SimpleNamespace(total=5000, free=4900),
+        }
+
+        with patch.object(metrics.shutil, "disk_usage", side_effect=disks.__getitem__):
+            samples = _scrape(client)
+
+        assert _value(samples, self.SIZE, directory="uploads") == 1000
+        assert _value(samples, self.FREE, directory="uploads") == 30
+        assert _value(samples, self.SIZE, directory="results") == 5000
+        assert _value(samples, self.FREE, directory="results") == 4900
+
+    def test_the_figures_are_those_of_the_disk(
+        self, directories: dict[str, Path], client: TestClient
+    ) -> None:
+        samples = _scrape(client)
+
+        size = shutil.disk_usage(directories["uploads"]).total
+        assert _value(samples, self.SIZE, directory="uploads") == size
+        assert 0 < _value(samples, self.FREE, directory="uploads") <= size
+
+    @pytest.mark.parametrize("enqueue", [True, False])
+    def test_reported_when_redis_cannot_be_read_and_without_a_queue(
+        self, directories: dict[str, Path], client: TestClient, enqueue: bool
+    ) -> None:
+        """A full disk can stop Redis, so these figures must not depend on it."""
+        with (
+            patch.object(settings, "enqueue_enabled", new=enqueue),
+            patch.object(
+                metrics, "_redis_client", side_effect=RedisConnectionError("down")
+            ),
+        ):
+            samples = _scrape(client)
+
+        assert _value(samples, self.FREE, directory="uploads") > 0
+        assert _value(samples, self.FREE, directory="results") > 0
+
+    def test_a_directory_that_cannot_be_read_is_left_out(
+        self, directories: dict[str, Path], client: TestClient
+    ) -> None:
+        directories["results"].rmdir()
+
+        samples = _scrape(client)
+
+        assert _value(samples, self.FREE, directory="uploads") > 0
+        assert (self.FREE, (("directory", "results"),)) not in samples
 
 
 class TestQueuesAndWorkers:

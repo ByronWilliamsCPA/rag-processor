@@ -126,14 +126,20 @@ gateway's port to a network, and do not point the tunnel at the gateway itself. 
 | `rag_processor_workers` | `state` | Workers heard from in the last 90 seconds |
 | `rag_processor_queue_workers` | `queue` | Of those, the ones serving each queue |
 | `rag_processor_redis_up` | | 1 if the gateway could read Redis |
+| `rag_processor_disk_size_bytes` | `directory` | Size of the disk that holds `uploads` or `results` |
+| `rag_processor_disk_free_bytes` | `directory` | Space the service can still write on that disk |
 | `rag_processor_build_info` | `version` | The running release |
 
 Labels are route templates and fixed words: no IDs, file names or addresses. A scrape reads a fixed number of Redis
 keys plus a few per worker and scans nothing.
 
-HTTP figures belong to one gateway replica, so add them across replicas (`sum`). All other figures come from Redis and
-are the same on every replica, so use `max`. The queue and worker figures are absent when
-`RAG_PROCESSOR_ENQUEUE_ENABLED` is off.
+HTTP figures belong to one gateway replica, so add them across replicas (`sum`). Queue, job and worker figures come
+from Redis and are the same on every replica, so use `max`. They are absent when `RAG_PROCESSOR_ENQUEUE_ENABLED` is
+off.
+
+The disk figures are measured by the gateway at each scrape and do not need Redis. With the Compose volumes, both
+directories are usually on the same disk as Redis's data and Docker's images, so both report the same numbers. A
+directory the gateway cannot read is left out, and a warning in its log names it. Inodes are not measured.
 
 ### Prometheus and Grafana
 
@@ -166,6 +172,7 @@ The example rules only raise alerts inside Prometheus. To be told about them, ad
 | Alert | Means | Check |
 |-------|-------|-------|
 | `RagProcessorGatewayDown` | No gateway has answered a scrape for 2 minutes | `docker compose ps`, `docker compose logs app` |
+| `RagProcessorDiskNearlyFull` | Under 10% of the disk for uploads or results has been free for 5 minutes | See [Disk space](#disk-space) |
 | `RagProcessorRedisUnreadable` | The gateway has not been able to read Redis for 2 minutes. Uploads fail | `docker compose logs redis`; disk space; Redis memory (it rejects writes when full) |
 | `RagProcessorQueueHasNoWorker` | No running worker has served a queue for 5 minutes | `docker compose ps`, `docker compose logs worker worker-priority` |
 | `RagProcessorQueueBacklog` | A job has waited more than 15 minutes | Long recordings in progress; raise `WORKER_REPLICAS` |
@@ -173,6 +180,26 @@ The example rules only raise alerts inside Prometheus. To be told about them, ad
 | `RagProcessorJobLostWorker` | A job failed with `worker_lost` | Worker restarts and memory: `docker compose ps`, `docker inspect` for `OOMKilled` |
 | `RagProcessorPipelineNotConfigured` | A job needed a service that is not set up | `PREPARE_DOC_URL`, `PREPARE_AUDIO_URL` and the keys; see [Downstream services](configuration.md#downstream-services) |
 | `RagProcessorHttpErrors` | Over 5% of requests got a server error for 10 minutes | `docker compose logs app`, and the error reports |
+
+### Disk space
+
+When the disk is full, uploads and jobs fail, and Redis can stop accepting writes. See what takes the space:
+
+```bash
+docker compose exec app df -h /data/uploads /data/results
+docker compose exec app du -sh /data/uploads /data/results
+docker system df
+```
+
+Uploads and results are kept forever unless `RAG_PROCESSOR_FILE_RETENTION_DAYS` is set
+([Queue and Redis](configuration.md#queue-and-redis)). Old images and build cache go with `docker image prune` and
+`docker builder prune`. Do not use `docker volume prune` or `docker system prune --volumes`: the data is in volumes.
+
+The threshold is in `monitoring/alerts.yml`. To test a change to the rules:
+
+```bash
+docker run --rm --entrypoint promtool -v "$PWD/monitoring:/m:ro" -w /m prom/prometheus test rules alerts.test.yml
+```
 
 ## Error reports
 

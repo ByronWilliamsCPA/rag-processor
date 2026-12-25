@@ -1,12 +1,14 @@
 """Prometheus metrics: `GET /metrics` on the gateway.
 
-Two kinds of figures:
+Three kinds of figures:
 
 * HTTP requests, counted in this process. With several gateway replicas, scrape
   each one and add them up.
 * Queues, jobs and workers, read from Redis at each scrape, because workers run
   every job in a process of its own. Every replica reports the same values, so
   combine them with `max`, not `sum`.
+* Size and free space of the disks that hold uploads and results, read at each
+  scrape. Replicas that share a disk report the same values.
 
 Labels hold route templates and fixed words only: no IDs, file names or e-mail
 addresses, and a fixed number of values.
@@ -17,6 +19,7 @@ request that came through a proxy or a tunnel is refused.
 
 from __future__ import annotations
 
+import shutil
 import time
 from typing import TYPE_CHECKING, cast
 
@@ -182,6 +185,44 @@ def _redis_client() -> redis.Redis:
     )
 
 
+def _disk_families() -> Iterator[Metric]:
+    """Measure the disks that hold the uploads and the results.
+
+    A directory that cannot be read is left out, and the other figures are
+    still served.
+
+    Yields:
+        Metric: Size by directory, then free space by directory.
+    """
+    size = GaugeMetricFamily(
+        "rag_processor_disk_size_bytes",
+        "Size of the disk that holds a data directory.",
+        labels=["directory"],
+    )
+    free = GaugeMetricFamily(
+        "rag_processor_disk_free_bytes",
+        "Space the service can still write on the disk of a data directory.",
+        labels=["directory"],
+    )
+    for name, path in (
+        ("uploads", settings.upload_dir),
+        ("results", settings.result_dir),
+    ):
+        try:
+            usage = shutil.disk_usage(path)
+        except OSError as exc:
+            logger.warning(
+                "Metrics could not measure a disk",
+                directory=name,
+                error=type(exc).__name__,
+            )
+            continue
+        size.add_metric([name], usage.total)
+        free.add_metric([name], usage.free)
+    yield size
+    yield free
+
+
 class QueueCollector(Collector):
     """Queue, job and worker figures, read from Redis at each scrape.
 
@@ -211,6 +252,8 @@ class QueueCollector(Collector):
         )
         info.add_metric([__version__], 1)
         yield info
+        # Before anything that needs Redis: a full disk can stop Redis.
+        yield from _disk_families()
         if not settings.enqueue_enabled:
             return
         up = GaugeMetricFamily(

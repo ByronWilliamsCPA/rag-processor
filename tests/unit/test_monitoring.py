@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -51,11 +53,14 @@ def _metric_names(query: str) -> set[str]:
 
 
 @pytest.fixture(scope="module")
-def served() -> set[str]:
+def served(tmp_path_factory: pytest.TempPathFactory) -> set[str]:
     """Every sample name a gateway with a queue and some traffic serves."""
     text = fakeredis.FakeRedis(decode_responses=True)
+    data = str(tmp_path_factory.mktemp("data"))
     with (
         patch.object(settings, "enqueue_enabled", new=True),
+        patch.object(settings, "upload_dir", new=data),
+        patch.object(settings, "result_dir", new=data),
         patch.object(metrics, "_redis_client", return_value=text),
     ):
         for collector in list(metrics.REGISTRY._collector_to_names):
@@ -104,6 +109,32 @@ def test_the_dashboard_shows_queue_depth_and_failure_rate() -> None:
 
     assert "rag_processor_queue_depth" in queries
     assert 'rag_processor_jobs_finished_total{outcome="failed"}' in queries
+
+
+def test_an_alert_watches_the_free_disk_space() -> None:
+    groups = yaml.safe_load(ALERTS.read_text(encoding="utf-8"))["groups"]
+    rules = {rule["alert"]: rule for group in groups for rule in group["rules"]}
+
+    assert _metric_names(rules["RagProcessorDiskNearlyFull"]["expr"]) == {
+        "rag_processor_disk_free_bytes",
+        "rag_processor_disk_size_bytes",
+    }
+
+
+@pytest.mark.skipif(shutil.which("promtool") is None, reason="promtool not installed")
+def test_the_alert_rules_behave_as_described() -> None:
+    """`monitoring/alerts.test.yml` run by Prometheus itself."""
+    promtool = shutil.which("promtool")
+    assert promtool
+    result = subprocess.run(  # noqa: S603 - fixed command, no user input
+        [promtool, "test", "rules", "alerts.test.yml"],
+        cwd=MONITORING,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_every_alert_is_explained_in_the_operations_guide() -> None:
