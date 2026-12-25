@@ -156,9 +156,50 @@ class TestPublicEndpoints:
         # Accept either 200 or 503 (db not available)
         assert response.status_code in (200, 503)
 
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("/health", 200),
+            ("/health/live", 200),
+            ("/healthz", 401),
+            ("/health-admin", 401),
+            ("/healthcheck/secrets", 401),
+        ],
+    )
+    def test_only_the_health_folder_is_public(
+        self, app: FastAPI, client: TestClient, path: str, expected: int
+    ):
+        """A route is not public because its name starts with "health"."""
+
+        async def reached() -> dict[str, str]:
+            return {}
+
+        app.add_api_route(path, reached)
+
+        assert client.get(path).status_code == expected
+
 
 class TestAuthenticatedEndpoints:
     """Tests for endpoints requiring authentication."""
+
+    def test_unexpected_error_does_not_reach_the_client(self, client: TestClient):
+        """Internal details of a failure are logged, not returned."""
+        with (
+            patch.object(
+                CloudflareAuthMiddleware,
+                "_get_jwks",
+                side_effect=OSError("10.0.0.5 internal-host refused"),
+            ),
+            patch("rag_processor.auth.cloudflare.logger") as logger,
+        ):
+            response = client.get(
+                "/api/v1/user/me",
+                headers={CF_ACCESS_JWT_HEADER: create_test_token()},
+            )
+
+        assert response.status_code == 401
+        assert response.json() == {"detail": "Authentication failed"}
+        logger.exception.assert_called_once()
 
     def test_missing_token_returns_401(self, client: TestClient):
         """Request without token should return 401."""

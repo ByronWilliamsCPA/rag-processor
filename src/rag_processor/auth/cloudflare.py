@@ -473,9 +473,9 @@ class CloudflareAuthMiddleware(BaseHTTPMiddleware):
         except jwt.InvalidTokenError as e:
             logger.warning("Invalid JWT token", error=str(e))
             return self._unauthorized_response("Invalid authentication token")
-        except Exception as e:
+        except Exception:
             logger.exception("Unexpected error during token validation")
-            return self._unauthorized_response(f"Authentication error: {e}")
+            return self._unauthorized_response("Authentication failed")
 
         return await call_next(request)
 
@@ -488,8 +488,8 @@ class CloudflareAuthMiddleware(BaseHTTPMiddleware):
         Returns:
             bool: True if path is public.
         """
-        # Exact match or prefix match for health endpoints
-        return path in self.PUBLIC_PATHS or path.startswith("/health")
+        # Exact match, or anything in the /health/ folder
+        return path in self.PUBLIC_PATHS or path.startswith("/health/")
 
     def _get_bypass_user(self) -> CloudflareUser:
         """Create mock user for local development bypass mode.
@@ -582,7 +582,13 @@ async def verify_cloudflare_token(token: str) -> dict[str, Any]:
         token (str): JWT token string.
 
     Returns:
-        dict[str, Any]: Dictionary with user info (email, user_id).
+        dict[str, Any]: Dictionary with user info (email, user_id) and when the
+        token expires (expires_at, seconds since the epoch, or None).
     """
     user = await _authenticate(await _load_jwks(), token)
-    return {"email": user.email, "user_id": user.user_id}
+    return {
+        "email": user.email,
+        "user_id": user.user_id,
+        # Seconds since the epoch; the WebSocket closes itself when this passes.
+        "expires_at": user.expires_at.timestamp(),
+    }

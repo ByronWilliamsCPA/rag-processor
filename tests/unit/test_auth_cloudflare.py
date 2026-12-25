@@ -173,6 +173,8 @@ class TestVerifyCloudflareToken:
         result = await verify_cloudflare_token(token)
         assert result["email"] == "cf@example.com"
         assert result["user_id"] == "user-xyz"
+        # The WebSocket closes itself when this passes, so it must be the token's.
+        assert result["expires_at"] - time.time() == pytest.approx(3600, abs=60)
 
     @pytest.mark.anyio
     async def test_expired_token_raises(self) -> None:

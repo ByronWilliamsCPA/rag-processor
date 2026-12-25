@@ -32,6 +32,7 @@ from rag_processor.queue.redis_store import (
     ACTIVE_JOBS_KEY,
     RedisStore,
     batch_events_key,
+    batch_sequence_key,
 )
 from rag_processor.queue.sweeper import StaleJobSweeper
 
@@ -168,6 +169,21 @@ class TestRetention:
         ):
             assert 0 < store._redis.ttl(key) <= week, key
         assert 0 < event_redis.ttl(batch_events_key(batch.batch_id)) <= week
+        assert 0 < event_redis.ttl(batch_sequence_key(batch.batch_id)) <= week
+
+    def test_deleting_a_batch_removes_the_event_keys(
+        self, store: RedisStore, event_redis: fakeredis.FakeRedis
+    ) -> None:
+        batch, (job,) = _save_batch(store, JobStatus.QUEUED)
+        jobs_module.process_job_task(str(job.job_id))
+
+        # The store and the publisher use separate fake servers in this test.
+        with patch.object(store, "_redis", event_redis):
+            store.delete_batch(batch.batch_id)
+
+        assert not event_redis.exists(
+            batch_events_key(batch.batch_id), batch_sequence_key(batch.batch_id)
+        )
 
     def test_zero_days_keeps_records_forever(
         self, store: RedisStore, monkeypatch: pytest.MonkeyPatch

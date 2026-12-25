@@ -6,18 +6,27 @@ Provides endpoints for uploading files for RAG pipeline processing.
 from __future__ import annotations
 
 import asyncio
-import re
 import shutil
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated
-from uuid import UUID
+from typing import TYPE_CHECKING, Annotated
+from uuid import UUID, uuid4
 
 import aiofiles
-import magic
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    UploadFile,
+    status,
+)
 from pydantic import BaseModel, Field
 
 from rag_processor.api.dependencies import get_file_router
+from rag_processor.api.idempotency import IdempotencyKey, run_once
 from rag_processor.auth.dependencies import get_current_user
 from rag_processor.auth.models import CloudflareUser
 from rag_processor.core.config import settings
@@ -31,14 +40,20 @@ from rag_processor.models.job import (
 )
 from rag_processor.queue.jobs import enqueue_batch_jobs
 from rag_processor.routing import FileRouter
+from rag_processor.routing.detector import MIME_EXTENSIONS
+from rag_processor.routing.mime import detect_mime_from_path
+from rag_processor.routing.router import RoutingResult
 from rag_processor.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/ingest", tags=["ingest"])
 
-# Compile regex for filename sanitization
-SAFE_FILENAME_PATTERN = re.compile(r"[^\w\s\-.]")
+# How much of an upload is held in memory at a time.
+UPLOAD_CHUNK_BYTES = 1024 * 1024
 
 
 class JobResponse(BaseModel):
@@ -63,6 +78,18 @@ class JobResponse(BaseModel):
     pipeline: Pipeline
 
 
+class RejectedFile(BaseModel):
+    """A file of an upload that was not accepted.
+
+    Attributes:
+        filename (str): Original filename.
+        reason (str): Why the file was refused, in words meant for the user.
+    """
+
+    filename: str
+    reason: str
+
+
 class IngestResponse(BaseModel):
     """Response model for file ingestion.
 
@@ -73,6 +100,7 @@ class IngestResponse(BaseModel):
         jobs (list[JobResponse]): List of created jobs.
         tracked (bool): Whether the batch was queued, so its status can be
             followed. False when background processing is turned off.
+        rejected (list[RejectedFile]): Files that were not accepted, with the reason.
         message (str): Human-readable message.
     """
 
@@ -81,112 +109,261 @@ class IngestResponse(BaseModel):
     total_files: int
     jobs: list[JobResponse]
     tracked: bool = False
+    rejected: list[RejectedFile] = Field(default_factory=list)
     message: str = Field(default="Files uploaded successfully")
 
 
-class FileValidationError(BaseModel):
-    """Error details for file validation failures.
+@dataclass(frozen=True)
+class StoredUpload:
+    """An accepted file that has been stored and routed.
 
     Attributes:
-        filename (str): The problematic filename.
-        error (str): Description of the validation error.
+        job_id (UUID): ID of the job that will process the file.
+        filename (str): Original filename.
+        path (Path): Where the file is stored.
+        mime_type (str): Canonical MIME type.
+        size_bytes (int): Size in bytes.
+        routing (RoutingResult): Classification and target pipeline.
     """
 
+    job_id: UUID
     filename: str
-    error: str
+    path: Path
+    mime_type: str
+    size_bytes: int
+    routing: RoutingResult
 
 
-def sanitize_filename(filename: str) -> str:
-    """Sanitize filename to prevent path traversal and other issues.
+class _FileRejectedError(Exception):
+    """One file of an upload cannot be accepted. The others are unaffected.
 
     Args:
-        filename (str): Original filename from upload.
-
-    Returns:
-        str: Sanitized filename safe for filesystem use.
+        reason (str): Why, in words meant for the user.
+        too_large (bool): True if the file was refused because of its size.
     """
-    # Remove any path components
-    filename = Path(filename).name
 
-    # Replace unsafe characters
-    filename = SAFE_FILENAME_PATTERN.sub("_", filename)
-
-    # Limit length
-    max_length = 200
-    if len(filename) > max_length:
-        name, ext = Path(filename).stem, Path(filename).suffix
-        filename = name[: max_length - len(ext)] + ext
-
-    # Ensure not empty
-    if not filename or filename in (".", ".."):
-        filename = "unnamed_file"
-
-    return filename
+    def __init__(self, reason: str, *, too_large: bool = False) -> None:
+        super().__init__(reason)
+        self.too_large = too_large
 
 
-def detect_mime_type(content: bytes) -> str:
-    """Detect MIME type using magic bytes.
+def detect_mime_type(path: Path, filename: str) -> str:
+    """Detect the canonical MIME type of a stored upload.
 
     Args:
-        content (bytes): File content bytes.
+        path (Path): Where the upload is stored.
+        filename (str): Original filename from the upload.
 
     Returns:
         str: Detected MIME type string.
     """
-    return magic.from_buffer(content, mime=True)
+    return detect_mime_from_path(path, filename)
 
 
-async def validate_file(
-    file: UploadFile,
-) -> tuple[bytes, str, list[FileValidationError]]:
-    """Validate an uploaded file.
+async def _copy_to_disk(file: UploadFile, path: Path) -> None:
+    """Copy an uploaded file to disk, stopping at the size limit.
 
     Args:
-        file (UploadFile): The uploaded file to validate.
+        file (UploadFile): The uploaded file.
+        path (Path): Where to write the content. Must not exist yet.
+
+    Raises:
+        _FileRejectedError: If the file is empty or larger than the limit.
+    """
+    size = 0
+    async with aiofiles.open(path, "xb") as stored:
+        while chunk := await file.read(UPLOAD_CHUNK_BYTES):
+            size += len(chunk)
+            if size > settings.max_file_size_bytes:
+                msg = f"File exceeds maximum size of {settings.max_file_size_mb}MB"
+                raise _FileRejectedError(msg, too_large=True)
+            await stored.write(chunk)
+    if size == 0:
+        msg = "File is empty"
+        raise _FileRejectedError(msg)
+
+
+def _inspect_file(
+    path: Path,
+    filename: str,
+    file_router: FileRouter,
+) -> tuple[str, RoutingResult]:
+    """Check what a stored file is and which pipeline takes it.
+
+    Blocks on file access, and for a PDF as long as the configured probe timeout,
+    so it must not run on the event loop.
+
+    Args:
+        path (Path): Where the upload is stored.
+        filename (str): Original filename from the upload.
+        file_router (FileRouter): Classifies the file and picks its pipeline.
 
     Returns:
-        tuple[bytes, str, list[FileValidationError]]: Tuple of (content, mime_type, errors).
+        tuple[str, RoutingResult]: Canonical MIME type and routing decision.
+
+    Raises:
+        _FileRejectedError: If the type is not allowed or the file is unusable.
     """
-    errors: list[FileValidationError] = []
-    filename = file.filename or "unknown"
-
-    # Read content
-    content = await file.read()
-    await file.seek(0)  # Reset for potential re-read
-
-    # Check file size
-    if len(content) > settings.max_file_size_bytes:
-        errors.append(
-            FileValidationError(
-                filename=filename,
-                error=f"File exceeds maximum size of {settings.max_file_size_mb}MB",
-            )
-        )
-        return content, "", errors
-
-    # Check empty file
-    if len(content) == 0:
-        errors.append(
-            FileValidationError(
-                filename=filename,
-                error="File is empty",
-            )
-        )
-        return content, "", errors
-
-    # Detect MIME type
-    mime_type = detect_mime_type(content)
-
-    # Check MIME type
+    mime_type = detect_mime_type(path, filename)
     if mime_type not in settings.allowed_mime_types:
-        errors.append(
-            FileValidationError(
-                filename=filename,
-                error=f"File type '{mime_type}' is not allowed",
-            )
+        msg = f"File type '{mime_type}' is not allowed"
+        raise _FileRejectedError(msg)
+    routing = file_router.route_from_path(path, filename, mime_type=mime_type)
+    if routing.rejection_reason:
+        raise _FileRejectedError(routing.rejection_reason)
+    return mime_type, routing
+
+
+async def _store_file(
+    file: UploadFile,
+    batch_dir: Path,
+    file_router: FileRouter,
+) -> StoredUpload:
+    """Validate, route and store one uploaded file.
+
+    Args:
+        file (UploadFile): The uploaded file.
+        batch_dir (Path): Existing directory of the batch.
+        file_router (FileRouter): Classifies the file and picks its pipeline.
+
+    Returns:
+        StoredUpload: The accepted file.
+
+    Raises:
+        _FileRejectedError: If the file cannot be accepted. Nothing is left on
+            disk in that case.
+    """
+    filename = file.filename or "unknown"
+    job_id = uuid4()
+    temp_path = batch_dir / f"{job_id}.part"
+    try:
+        await _copy_to_disk(file, temp_path)
+        mime_type, routing = await asyncio.to_thread(
+            _inspect_file, temp_path, filename, file_router
+        )
+    except _FileRejectedError:
+        temp_path.unlink()
+        raise
+
+    # The stored name is built from the job ID and the detected type. The user's
+    # filename is metadata only, so it cannot be too long, collide or escape.
+    path = batch_dir / f"{job_id}{MIME_EXTENSIONS.get(mime_type, '')}"
+    temp_path.rename(path)
+    return StoredUpload(
+        job_id=job_id,
+        filename=filename,
+        path=path,
+        mime_type=mime_type,
+        size_bytes=path.stat().st_size,
+        routing=routing,
+    )
+
+
+async def _store_files(
+    files: list[UploadFile],
+    batch_dir: Path,
+    file_router: FileRouter,
+) -> tuple[list[StoredUpload], list[RejectedFile], bool]:
+    """Store every acceptable file of an upload.
+
+    Args:
+        files (list[UploadFile]): Files from the request.
+        batch_dir (Path): Directory for the batch. Created here.
+        file_router (FileRouter): Classifies files and picks their pipeline.
+
+    Returns:
+        tuple[list[StoredUpload], list[RejectedFile], bool]: Accepted files, refused
+        files, and whether size was the only reason for refusing any.
+    """
+    stored: list[StoredUpload] = []
+    rejected: list[RejectedFile] = []
+    only_too_large = True
+
+    batch_dir.mkdir(parents=True)
+    for file in files:
+        try:
+            stored.append(await _store_file(file, batch_dir, file_router))
+        except _FileRejectedError as exc:
+            filename = file.filename or "unknown"
+            rejected.append(RejectedFile(filename=filename, reason=str(exc)))
+            only_too_large = only_too_large and exc.too_large
+    return stored, rejected, only_too_large
+
+
+@contextmanager
+def _discard_on_failure(batch_dir: Path) -> Generator[None, None, None]:
+    """Remove a batch directory unless the block finishes normally.
+
+    # #CRITICAL: Data Integrity: nothing refers to these files until the batch is
+    # enqueued, so files left behind by a failed request stay on disk for good.
+    # #VERIFY: ``finally`` also runs for CancelledError, which is how a client
+    # disconnect or a shutdown ends the request. The cleanup is synchronous on
+    # purpose: an await in a cancelled task can be cancelled again.
+
+    Args:
+        batch_dir (Path): Directory of the batch. It may not exist yet.
+
+    Yields:
+        None: Control returns to the block that fills the directory.
+    """
+    finished = False
+    try:
+        yield
+        finished = True
+    finally:
+        if not finished:
+            _remove_batch_dir(batch_dir)
+
+
+def _remove_batch_dir(batch_dir: Path) -> None:
+    """Delete a batch directory and everything in it.
+
+    A failure is logged instead of raised, so it cannot hide the error that led
+    to the cleanup.
+
+    Args:
+        batch_dir (Path): Directory of the batch.
+    """
+    try:
+        shutil.rmtree(batch_dir)
+    except FileNotFoundError:
+        pass  # The failure came before the directory was created.
+    except OSError as exc:
+        logger.warning(
+            "Failed to remove upload dir; files may be leaked",
+            path=str(batch_dir),
+            error=str(exc),
         )
 
-    return content, mime_type, errors
+
+def _check_upload_limits(files: list[UploadFile]) -> None:
+    """Refuse an upload with too many files or too many bytes in total.
+
+    Args:
+        files (list[UploadFile]): Files from the request.
+
+    Raises:
+        HTTPException: 413 if a limit is exceeded.
+    """
+    # #ASSUME: External Resources: Starlette has written the whole request to its
+    # own temp files and counted the bytes before this code runs, so this keeps an
+    # upload out of the upload directory but not out of the system temp directory.
+    # #VERIFY: cap the request body in front of the application as well.
+    problem: str | None = None
+    if len(files) > settings.max_files_per_upload:
+        problem = (
+            f"Upload has {len(files)} files; "
+            f"the maximum is {settings.max_files_per_upload}"
+        )
+    elif sum(file.size or 0 for file in files) > settings.max_upload_total_bytes:
+        problem = (
+            f"Upload exceeds the maximum total size of {settings.max_upload_total_mb}MB"
+        )
+    if problem:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail={"message": "Upload is too large", "errors": [problem]},
+        )
 
 
 async def _persist_and_enqueue(
@@ -218,18 +395,7 @@ async def _persist_and_enqueue(
             "Failed to persist/enqueue batch",
             batch_id=str(batch.batch_id),
         )
-        # Clean up the on-disk uploads, but log rather than silently swallow a
-        # cleanup failure (ignore_errors=True would hide leaked files). Wrapping
-        # rmtree in try/except is version-agnostic; the onexc/onerror callback
-        # API differs across the supported 3.11 to 3.14 range.
-        try:
-            shutil.rmtree(batch_dir)
-        except OSError as cleanup_exc:
-            logger.warning(
-                "Failed to remove upload dir during rollback; files may be leaked",
-                path=str(batch_dir),
-                error=str(cleanup_exc),
-            )
+        _remove_batch_dir(batch_dir)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=(
@@ -245,13 +411,29 @@ async def _persist_and_enqueue(
     summary="Upload files for processing",
     description=(
         "Upload one or more files for RAG pipeline processing. Each file is "
-        "validated for size and MIME type, sanitized, then assigned to a "
-        "pipeline. Requires Cloudflare Access authentication."
+        "validated for size and MIME type, then assigned to a pipeline. Files "
+        "that cannot be accepted are listed in `rejected`; the others are "
+        "processed. Requires Cloudflare Access authentication."
     ),
     responses={
-        400: {"description": "Invalid file(s) provided"},
-        413: {"description": "File(s) too large"},
-        422: {"description": "Validation error"},
+        400: {"description": "No file could be accepted"},
+        409: {
+            "description": (
+                "The first request with this Idempotency-Key is still running"
+            )
+        },
+        413: {
+            "description": (
+                "Too many files, too many bytes in total, or every file is over "
+                "the size limit"
+            )
+        },
+        422: {
+            "description": (
+                "Validation error, or the Idempotency-Key was used for another upload"
+            )
+        },
+        503: {"description": "The upload could not be queued. Safe to retry"},
     },
 )
 async def ingest_files(
@@ -263,32 +445,35 @@ async def ingest_files(
         Priority,
         Form(description="Processing priority"),
     ] = Priority.NORMAL,
+    idempotency_key: IdempotencyKey = None,
     user: CloudflareUser = Depends(get_current_user),
     file_router: FileRouter = Depends(get_file_router),
 ) -> IngestResponse:
     """Upload files for RAG pipeline processing.
 
     Accepts multiple files via multipart/form-data. Each file is validated
-    for size and type, sanitized, then saved to the upload directory and
+    for size and type, saved to the upload directory under its job ID, and
     routed to the appropriate processing pipeline. A new batch is created
-    grouping the uploaded files together.
+    grouping the accepted files together.
 
     Authentication: Requires a valid Cloudflare Access JWT.
 
     Args:
         files (Annotated[list[UploadFile], File(description='Files to upload for processing')]): List of files to upload (multipart/form-data).
         priority (Annotated[Priority, Form(description='Processing priority')]): Processing priority (high, normal, low).
+        idempotency_key (IdempotencyKey): Makes a repeated upload return the original response.
         user (CloudflareUser): Authenticated user from Cloudflare Access.
         file_router (FileRouter): Injected file classification and pipeline routing service.
 
     Returns:
         IngestResponse: IngestResponse containing the new batch ID, batch status, total
-        accepted files, per-job metadata, and a human-readable message.
+        accepted files, per-job metadata, refused files, and a human-readable message.
 
     Raises:
         HTTPException: 400 if no files or all files fail validation;
-            413 if a file exceeds the configured size limit; 422 if
-            request validation fails.
+            409 or 422 if the idempotency key is in use;
+            413 if the upload exceeds the file count or total size limit, or if
+            every file exceeds the size limit; 422 if request validation fails.
     """
     if not files:
         raise HTTPException(
@@ -296,6 +481,44 @@ async def ingest_files(
             detail="No files provided",
         )
 
+    _check_upload_limits(files)
+
+    # Without background processing there may be no Redis to remember keys in.
+    if idempotency_key is None or not settings.enqueue_enabled:
+        return await _create_batch(files, priority, user, file_router)
+
+    async def create_batch() -> str:
+        response = await _create_batch(files, priority, user, file_router)
+        return response.model_dump_json()
+
+    request = [priority, *(f"{file.size}:{file.filename}" for file in files)]
+    user_key = user.user_id or user.email
+    return IngestResponse.model_validate_json(
+        await run_once(user_key, idempotency_key, request, create_batch)
+    )
+
+
+async def _create_batch(
+    files: list[UploadFile],
+    priority: Priority,
+    user: CloudflareUser,
+    file_router: FileRouter,
+) -> IngestResponse:
+    """Store the files of an upload and queue them for processing.
+
+    Args:
+        files (list[UploadFile]): Files from the request.
+        priority (Priority): Processing priority.
+        user (CloudflareUser): Owner of the batch.
+        file_router (FileRouter): Classifies files and picks their pipeline.
+
+    Returns:
+        IngestResponse: The created batch.
+
+    Raises:
+        HTTPException: 413 if every file exceeds the size limit; 400 if no file is
+            acceptable for other reasons.
+    """
     # Create batch
     batch = Batch(
         created_by_email=user.email,
@@ -303,84 +526,49 @@ async def ingest_files(
         total_files=len(files),
     )
 
-    # Create upload directory
     batch_dir = Path(settings.upload_dir) / str(batch.batch_id)
-    batch_dir.mkdir(parents=True, exist_ok=True)
-
-    # Process and validate files
-    jobs: list[Job] = []
-    validation_errors: list[FileValidationError] = []
-
-    for file in files:
-        original_filename = file.filename or "unknown"
-        content, mime_type, errors = await validate_file(file)
-
-        if errors:
-            validation_errors.extend(errors)
-            continue
-
-        # Sanitize filename and save
-        safe_filename = sanitize_filename(original_filename)
-        file_path = batch_dir / safe_filename
-
-        # Handle duplicate filenames
-        counter = 1
-        while file_path.exists():
-            name, ext = Path(safe_filename).stem, Path(safe_filename).suffix
-            file_path = batch_dir / f"{name}_{counter}{ext}"
-            counter += 1
-
-        # Defense-in-depth: ensure the resolved path stays within batch_dir.
-        # sanitize_filename already strips path components, so this is not
-        # reachable today; it is a second containment guard before any write in
-        # case the sanitizer ever regresses.
-        if not file_path.resolve().is_relative_to(batch_dir.resolve()):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid filename: {original_filename}",
-            )
-
-        # Save file
-        async with aiofiles.open(file_path, "wb") as f:
-            await f.write(content)
-
-        # Route file to determine classification and pipeline
-        routing_result = file_router.route_from_bytes(content, original_filename)
-
-        # Create job
-        job = Job(
-            batch_id=batch.batch_id,
-            filename=original_filename,
-            file_path=str(file_path),
-            file_type=mime_type,
-            file_size_bytes=len(content),
-            priority=priority,
-            classification=routing_result.classification,
-            routed_to=routing_result.pipeline,
+    with _discard_on_failure(batch_dir):
+        uploads, rejected, only_too_large = await _store_files(
+            files, batch_dir, file_router
         )
-        jobs.append(job)
+        if not uploads:
+            raise HTTPException(
+                status_code=(
+                    status.HTTP_413_CONTENT_TOO_LARGE
+                    if only_too_large
+                    else status.HTTP_400_BAD_REQUEST
+                ),
+                detail={
+                    "message": "No valid files uploaded",
+                    "errors": [f"{file.filename}: {file.reason}" for file in rejected],
+                },
+            )
+        jobs = [
+            Job(
+                job_id=upload.job_id,
+                batch_id=batch.batch_id,
+                filename=upload.filename,
+                file_path=str(upload.path),
+                file_type=upload.mime_type,
+                file_size_bytes=upload.size_bytes,
+                priority=priority,
+                classification=upload.routing.classification,
+                routed_to=upload.routing.pipeline,
+            )
+            for upload in uploads
+        ]
 
+    for job in jobs:
         logger.info(
             "File uploaded",
             job_id=str(job.job_id),
             batch_id=str(batch.batch_id),
-            filename=original_filename,
-            file_type=mime_type,
-            file_size=len(content),
-            classification=routing_result.classification.value,
-            pipeline=routing_result.pipeline.value,
+            filename=job.filename,
+            file_type=job.file_type,
+            file_size=job.file_size_bytes,
+            classification=job.classification.value,
+            pipeline=job.routed_to.value,
             user_email=user.email,
-        )
-
-    # Check if any files were valid
-    if not jobs:
-        # Clean up batch directory
-        batch_dir.rmdir()
-
-        error_messages = [f"{e.filename}: {e.error}" for e in validation_errors]
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"message": "No valid files uploaded", "errors": error_messages},
         )
 
     # Update batch with actual valid file count
@@ -398,7 +586,7 @@ async def ingest_files(
         batch_id=str(batch.batch_id),
         total_files=batch.total_files,
         user_email=user.email,
-        validation_errors=len(validation_errors),
+        validation_errors=len(rejected),
     )
 
     # Build response
@@ -416,8 +604,8 @@ async def ingest_files(
     ]
 
     message = f"Successfully uploaded {len(jobs)} file(s)"
-    if validation_errors:
-        message += f" ({len(validation_errors)} file(s) rejected)"
+    if rejected:
+        message += f" ({len(rejected)} file(s) rejected)"
     if not settings.enqueue_enabled:
         message += (
             ". Background processing is turned off, so the files are stored but"
@@ -430,6 +618,7 @@ async def ingest_files(
         total_files=batch.total_files,
         jobs=job_responses,
         tracked=settings.enqueue_enabled,
+        rejected=rejected,
         message=message,
     )
 

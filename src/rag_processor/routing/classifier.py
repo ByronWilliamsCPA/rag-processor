@@ -7,17 +7,23 @@ from __future__ import annotations
 
 import io
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-
-import pdfplumber
-from pdfminer.pdfdocument import PDFEncryptionError, PDFPasswordIncorrect
-from pdfminer.pdfparser import PDFSyntaxError
-from pdfplumber.utils.exceptions import PdfminerException
+from typing import TYPE_CHECKING
 
 from rag_processor.core.config import settings
 from rag_processor.models.job import FileClassification
 from rag_processor.routing.detector import FileTypeDetector
+from rag_processor.routing.pdf_probe import (
+    PdfText,
+    UnreadablePdfError,
+    measure_text,
+    probe_pdf,
+)
 from rag_processor.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = get_logger(__name__)
 
@@ -30,11 +36,14 @@ class ClassificationResult:
         classification (FileClassification): The file classification enum value.
         confidence (str): Confidence level (high, medium, low).
         details (dict[str, str | int | float]): Additional classification details.
+        rejection_reason (str | None): Why the file cannot be processed at all, in
+            words meant for the user. None if it can.
     """
 
     classification: FileClassification
     confidence: str
     details: dict[str, str | int | float]
+    rejection_reason: str | None = None
 
 
 class FileClassifier:
@@ -51,6 +60,9 @@ class FileClassifier:
             classification is 'high' confidence. Defaults to settings.
         digital_high_confidence_chars (int | None): Chars/page above which a born-digital
             classification is 'high' confidence. Defaults to settings.
+        pdf_max_pages (int | None): Maximum pages read per PDF. Defaults to settings.
+        pdf_timeout_seconds (float | None): Time limit per PDF on disk. Defaults to
+            settings.
 
     Example:
         classifier = FileClassifier()
@@ -64,6 +76,8 @@ class FileClassifier:
         scanned_chars_threshold: int | None = None,
         scanned_high_confidence_chars: int | None = None,
         digital_high_confidence_chars: int | None = None,
+        pdf_max_pages: int | None = None,
+        pdf_timeout_seconds: float | None = None,
     ) -> None:
         self._detector = FileTypeDetector()
         self._scanned_chars_threshold = (
@@ -81,6 +95,14 @@ class FileClassifier:
             if digital_high_confidence_chars is not None
             else settings.pdf_digital_high_confidence_chars
         )
+        self._pdf_max_pages = (
+            pdf_max_pages if pdf_max_pages is not None else settings.pdf_probe_max_pages
+        )
+        self._pdf_timeout_seconds = (
+            pdf_timeout_seconds
+            if pdf_timeout_seconds is not None
+            else settings.pdf_probe_timeout_seconds
+        )
 
     def classify_from_bytes(
         self,
@@ -89,6 +111,9 @@ class FileClassifier:
     ) -> ClassificationResult:
         """Classify a file from its content bytes.
 
+        A PDF is parsed in the calling thread without a time limit. Use
+        :meth:`classify_from_path` for files from users.
+
         Args:
             content (bytes): File content as bytes.
             filename (str | None): Optional filename for type detection.
@@ -96,13 +121,65 @@ class FileClassifier:
         Returns:
             ClassificationResult: ClassificationResult with classification and confidence.
         """
-        # First, detect the file type
         detection = self._detector.detect_from_bytes(content, filename)
-        mime_type = detection.mime_type
+        return self._classify(
+            detection.mime_type,
+            partial(measure_text, io.BytesIO(content), self._pdf_max_pages),
+        )
 
-        # Classify based on MIME type
+    def classify_from_path(
+        self,
+        file_path: str | Path,
+        filename: str | None = None,
+        *,
+        mime_type: str | None = None,
+    ) -> ClassificationResult:
+        """Classify a file from its path without loading the whole file.
+
+        Blocks while a PDF is analyzed in a child process, at most for the
+        configured timeout.
+
+        Args:
+            file_path (str | Path): Path to the file.
+            filename (str | None): Name the user gave the file. Defaults to the
+                name on disk.
+            mime_type (str | None): Canonical MIME type, if the caller has already
+                detected it.
+
+        Returns:
+            ClassificationResult: ClassificationResult with classification and confidence.
+        """
+        path = Path(file_path)
+        if mime_type is None:
+            mime_type = self._detector.detect_from_path(path, filename).mime_type
+        return self._classify(
+            mime_type,
+            partial(
+                probe_pdf,
+                path,
+                max_pages=self._pdf_max_pages,
+                timeout_seconds=self._pdf_timeout_seconds,
+                memory_mb=settings.pdf_probe_memory_mb,
+            ),
+        )
+
+    def _classify(
+        self,
+        mime_type: str,
+        measure_pdf: Callable[[], PdfText],
+    ) -> ClassificationResult:
+        """Map a detected MIME type to a classification.
+
+        Args:
+            mime_type (str): Canonical MIME type of the file.
+            measure_pdf (Callable[[], PdfText]): Reads the text density. Called for
+                PDFs only; every other type is classified by MIME type alone.
+
+        Returns:
+            ClassificationResult: ClassificationResult with classification and confidence.
+        """
         if mime_type == "application/pdf":
-            return self._classify_pdf(content)
+            return self._classify_pdf(measure_pdf)
         if mime_type.startswith("image/"):
             return ClassificationResult(
                 classification=FileClassification.IMAGE,
@@ -133,103 +210,54 @@ class FileClassifier:
             details={"mime_type": mime_type},
         )
 
-    def classify_from_path(self, file_path: str | Path) -> ClassificationResult:
-        """Classify a file from its path.
-
-        Args:
-            file_path (str | Path): Path to the file.
-
-        Returns:
-            ClassificationResult: ClassificationResult with classification and confidence.
-        """
-        path = Path(file_path)
-        with path.open("rb") as f:
-            content = f.read()
-
-        return self.classify_from_bytes(content, path.name)
-
-    def _classify_pdf(self, content: bytes) -> ClassificationResult:
+    def _classify_pdf(
+        self,
+        measure_pdf: Callable[[], PdfText],
+    ) -> ClassificationResult:
         """Classify a PDF as scanned or born-digital.
 
-        Uses pdfplumber to extract text and calculate the text density.
-        PDFs with low text density are classified as scanned.
+        PDFs with a low text density on the sampled pages are classified as
+        scanned.
 
         Args:
-            content (bytes): PDF file content.
+            measure_pdf (Callable[[], PdfText]): Reads the text density.
 
         Returns:
-            ClassificationResult: ClassificationResult for the PDF.
+            ClassificationResult: ClassificationResult for the PDF. A PDF that
+            cannot be read has a ``rejection_reason``.
         """
         try:
-            with pdfplumber.open(io.BytesIO(content)) as pdf:
-                total_pages = len(pdf.pages)
-
-                if total_pages == 0:
-                    return ClassificationResult(
-                        classification=FileClassification.UNKNOWN,
-                        confidence="low",
-                        details={
-                            "error": "PDF has no pages",
-                            "total_pages": 0,
-                        },
-                    )
-
-                total_chars = 0
-                for page in pdf.pages:
-                    text = page.extract_text() or ""
-                    total_chars += len(text)
-
-                chars_per_page = total_chars / total_pages
-
-                if chars_per_page < self._scanned_chars_threshold:
-                    classification = FileClassification.SCANNED_PDF
-                    confidence = (
-                        "high"
-                        if chars_per_page < self._scanned_high_confidence_chars
-                        else "medium"
-                    )
-                else:
-                    classification = FileClassification.BORN_DIGITAL_PDF
-                    confidence = (
-                        "high"
-                        if chars_per_page > self._digital_high_confidence_chars
-                        else "medium"
-                    )
-
-                logger.debug(
-                    "PDF classified",
-                    classification=classification.value,
-                    total_pages=total_pages,
-                    total_chars=total_chars,
-                    chars_per_page=round(chars_per_page, 2),
-                )
-
-                return ClassificationResult(
-                    classification=classification,
-                    confidence=confidence,
-                    details={
-                        "total_pages": total_pages,
-                        "total_chars": total_chars,
-                        "chars_per_page": round(chars_per_page, 2),
-                        "threshold": self._scanned_chars_threshold,
-                    },
-                )
-
-        except (
-            PDFSyntaxError,
-            PDFPasswordIncorrect,
-            PDFEncryptionError,
-            PdfminerException,
-            ValueError,
-            OSError,
-        ) as e:
-            # Handle encrypted, corrupted, or malformed PDFs
-            logger.warning("PDF classification failed", error=str(e))
+            text = measure_pdf()
+        except UnreadablePdfError as exc:
+            logger.warning("PDF rejected", reason=exc.message)
             return ClassificationResult(
                 classification=FileClassification.UNKNOWN,
                 confidence="low",
-                details={"error": str(e)},
+                details={"error": exc.message},
+                rejection_reason=exc.message,
             )
+
+        chars_per_page = text.sampled_chars / text.sampled_pages
+        if chars_per_page < self._scanned_chars_threshold:
+            classification = FileClassification.SCANNED_PDF
+            is_clear_cut = chars_per_page < self._scanned_high_confidence_chars
+        else:
+            classification = FileClassification.BORN_DIGITAL_PDF
+            is_clear_cut = chars_per_page > self._digital_high_confidence_chars
+
+        details: dict[str, str | int | float] = {
+            "total_pages": text.total_pages,
+            "sampled_pages": text.sampled_pages,
+            "sampled_chars": text.sampled_chars,
+            "chars_per_page": round(chars_per_page, 2),
+            "threshold": self._scanned_chars_threshold,
+        }
+        logger.debug("PDF classified", classification=classification.value, **details)
+        return ClassificationResult(
+            classification=classification,
+            confidence="high" if is_clear_cut else "medium",
+            details=details,
+        )
 
     def _is_document_mime(self, mime_type: str) -> bool:
         """Check if MIME type is an office document.

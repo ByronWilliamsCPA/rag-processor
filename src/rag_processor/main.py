@@ -323,6 +323,7 @@ def _add_middleware(app: FastAPI) -> None:
             "X-Correlation-ID",
             "X-Request-ID",
             "Cf-Access-Jwt-Assertion",
+            "Idempotency-Key",
         ],
         # Without this a UI on another origin cannot read a download's file name
         # or the IDs to quote when something fails.

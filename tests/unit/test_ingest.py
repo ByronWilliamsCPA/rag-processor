@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from rag_processor.main import app
 from rag_processor.models.batch import Batch
+from tests.unit import file_samples as samples
 
 
 @pytest.fixture
@@ -32,6 +33,9 @@ def mock_ingest_settings(temp_upload_dir):
     with patch("rag_processor.api.ingest.settings") as mock:
         mock.max_file_size_mb = 100
         mock.max_file_size_bytes = 100 * 1024 * 1024
+        mock.max_files_per_upload = 100
+        mock.max_upload_total_mb = 500
+        mock.max_upload_total_bytes = 500 * 1024 * 1024
         mock.allowed_mime_types = [
             "application/pdf",
             "image/png",
@@ -52,10 +56,8 @@ def client():
 
 @pytest.fixture
 def sample_pdf():
-    """Create a minimal PDF file for testing."""
-    # Minimal valid PDF
-    content = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\nxref\n0 0\ntrailer\n<<>>\nstartxref\n0\n%%EOF"
-    return BytesIO(content)
+    """Create a one-page PDF with a text layer."""
+    return BytesIO(samples.text_pdf())
 
 
 @pytest.fixture
@@ -101,7 +103,7 @@ class TestIngestEndpoint:
             mock_detect.side_effect = ["application/pdf", "text/plain"]
 
             files = [
-                ("files", ("doc1.pdf", BytesIO(b"%PDF-1.4"), "application/pdf")),
+                ("files", ("doc1.pdf", BytesIO(samples.text_pdf()), "application/pdf")),
                 ("files", ("doc2.txt", BytesIO(b"text content"), "text/plain")),
             ]
 
@@ -185,15 +187,11 @@ class TestIngestEndpoint:
         assert response.status_code == status.HTTP_400_BAD_REQUEST
 
 
-class TestFilenameSanitization:
-    """Tests for filename sanitization."""
+class TestAwkwardFilenames:
+    """Tests for filenames that must not reach the file system."""
 
-    def test_sanitize_path_traversal_in_storage(self, client, temp_upload_dir):
-        """Test that path traversal attempts are sanitized in storage path.
-
-        Note: The original filename is preserved in the response for display,
-        but the actual file is stored with a sanitized name.
-        """
+    def test_path_traversal_stays_in_upload_dir(self, client, temp_upload_dir):
+        """The name is kept for display, but is not used to store the file."""
         from pathlib import Path
 
         with patch("rag_processor.api.ingest.detect_mime_type") as mock_detect:
@@ -212,14 +210,13 @@ class TestFilenameSanitization:
         # The original filename is preserved for user reference
         assert data["jobs"][0]["filename"] == "../../../etc/passwd"
 
-        # But check that no files were created outside the upload dir
-        batch_id = data["batch_id"]
-        batch_dir = Path(temp_upload_dir) / batch_id
+        # The file itself is stored under its job ID, inside the batch directory
+        batch_dir = Path(temp_upload_dir) / data["batch_id"]
+        assert [p.name for p in batch_dir.iterdir()] == [
+            f"{data['jobs'][0]['job_id']}.txt"
+        ]
 
-        # Verify the batch directory exists within the temp upload dir
-        assert batch_dir.exists()
-
-    def test_sanitize_special_characters(self, client):
+    def test_special_characters(self, client):
         """Test that special characters are handled."""
         with patch("rag_processor.api.ingest.detect_mime_type") as mock_detect:
             mock_detect.return_value = "text/plain"

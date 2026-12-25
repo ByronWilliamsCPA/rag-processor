@@ -48,7 +48,7 @@ class TestVerifyWsToken:
         Regression for PR #26 review: httpx.ConnectError / TimeoutException /
         HTTPStatusError and json.JSONDecodeError aren't jwt.* subclasses and
         previously propagated, closing the socket with 1011 (internal error)
-        instead of 1008 (policy violation). Mirror the HTTP middleware's
+        instead of 4401 (unauthenticated). Mirror the HTTP middleware's
         broad except.
         """
         import httpx
@@ -169,6 +169,7 @@ class TestReplayEvents:
         mock_history = MagicMock(return_value=events)
         mock_cm = MagicMock()
         mock_cm.send_personal = AsyncMock()
+        mock_cm.release = AsyncMock()
 
         with (
             patch("rag_processor.websocket.events.get_event_history", mock_history),
@@ -195,6 +196,7 @@ class TestReplayEvents:
         mock_history = MagicMock(return_value=events)
         mock_cm = MagicMock()
         mock_cm.send_personal = AsyncMock()
+        mock_cm.release = AsyncMock()
 
         with (
             patch("rag_processor.websocket.events.get_event_history", mock_history),
@@ -204,8 +206,9 @@ class TestReplayEvents:
 
             await _replay_events(mock_websocket, batch_id, "nonexistent-event")
 
-        # Should not send any events since last_event_id wasn't found
-        mock_cm.send_personal.assert_not_called()
+        # The client missed more than is stored, so it gets everything there is
+        sent = [call.args[1] for call in mock_cm.send_personal.await_args_list]
+        assert sent == events
 
 
 class TestHandleClientMessage:
@@ -254,7 +257,7 @@ class TestWebSocketEndpoint:
     @pytest.mark.asyncio
     async def test_websocket_rejects_unauthenticated(self) -> None:
         """Test WebSocket rejects connection without valid auth."""
-        from fastapi import WebSocket, status
+        from fastapi import WebSocket
 
         batch_id = uuid4()
         mock_websocket = AsyncMock(spec=WebSocket)
@@ -268,14 +271,12 @@ class TestWebSocketEndpoint:
                 mock_websocket, batch_id, cf_access_token=None, last_event_id=None
             )
 
-        mock_websocket.close.assert_called_once_with(
-            code=status.WS_1008_POLICY_VIOLATION
-        )
+        mock_websocket.close.assert_called_once_with(code=4401)
 
     @pytest.mark.asyncio
     async def test_websocket_rejects_invalid_batch(self) -> None:
         """Test WebSocket rejects connection for non-existent batch."""
-        from fastapi import WebSocket, status
+        from fastapi import WebSocket
 
         batch_id = uuid4()
         mock_websocket = AsyncMock(spec=WebSocket)
@@ -298,14 +299,12 @@ class TestWebSocketEndpoint:
                 mock_websocket, batch_id, cf_access_token="valid-token"
             )
 
-        mock_websocket.close.assert_called_once_with(
-            code=status.WS_1008_POLICY_VIOLATION
-        )
+        mock_websocket.close.assert_called_once_with(code=4404)
 
     @pytest.mark.asyncio
     async def test_websocket_rejects_non_owner(self, mock_ws_logger: MagicMock) -> None:
         """Caller authenticated as user A cannot subscribe to user B's batch."""
-        from fastapi import WebSocket, status
+        from fastapi import WebSocket
 
         batch_id = uuid4()
         mock_websocket = AsyncMock(spec=WebSocket)
@@ -321,7 +320,6 @@ class TestWebSocketEndpoint:
         mock_batch_status = AsyncMock(return_value=(mock_batch, []))
 
         mock_cm = MagicMock()
-        mock_cm.connect = AsyncMock()
         mock_cm.send_personal = AsyncMock()
         mock_cm.disconnect = MagicMock()
 
@@ -340,11 +338,9 @@ class TestWebSocketEndpoint:
             )
 
         # Closes with the same code as "not found" so existence is not leaked.
-        mock_websocket.close.assert_called_once_with(
-            code=status.WS_1008_POLICY_VIOLATION
-        )
-        # Never accepted the connection.
-        mock_cm.connect.assert_not_called()
+        mock_websocket.close.assert_called_once_with(code=4404)
+        # Never registered for the batch's events.
+        mock_cm.track.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_websocket_rejects_matching_email_with_different_user_id(
@@ -357,7 +353,7 @@ class TestWebSocketEndpoint:
         would bypass the user_id check. user_id must take precedence when
         both sides have it. (CodeRabbit PR #26 review.)
         """
-        from fastapi import WebSocket, status
+        from fastapi import WebSocket
 
         batch_id = uuid4()
         mock_websocket = AsyncMock(spec=WebSocket)
@@ -373,7 +369,6 @@ class TestWebSocketEndpoint:
         mock_batch_status = AsyncMock(return_value=(mock_batch, []))
 
         mock_cm = MagicMock()
-        mock_cm.connect = AsyncMock()
         mock_cm.send_personal = AsyncMock()
         mock_cm.disconnect = MagicMock()
 
@@ -391,10 +386,8 @@ class TestWebSocketEndpoint:
                 mock_websocket, batch_id, cf_access_token="valid-token"
             )
 
-        mock_websocket.close.assert_called_once_with(
-            code=status.WS_1008_POLICY_VIOLATION
-        )
-        mock_cm.connect.assert_not_called()
+        mock_websocket.close.assert_called_once_with(code=4404)
+        mock_cm.track.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_websocket_accepts_valid_connection(
@@ -410,7 +403,6 @@ class TestWebSocketEndpoint:
         mock_batch.created_by_email = "user@example.com"
 
         mock_cm = MagicMock()
-        mock_cm.connect = AsyncMock()
         mock_cm.send_personal = AsyncMock()
 
         with (
@@ -436,7 +428,7 @@ class TestWebSocketEndpoint:
                 mock_websocket, batch_id, cf_access_token="valid-token"
             )
 
-        mock_cm.connect.assert_awaited_once_with(mock_websocket, batch_id)
+        mock_cm.track.assert_called_once_with(mock_websocket, batch_id)
         greeting = mock_cm.send_personal.await_args_list[0].args[1]
         assert greeting["type"] == "connected"
         assert greeting["batch_id"] == str(batch_id)
@@ -465,7 +457,6 @@ class TestWebSocketEndpoint:
         mock_batch_status = AsyncMock(return_value=(mock_batch, []))
 
         mock_cm = MagicMock()
-        mock_cm.connect = AsyncMock()
         mock_cm.send_personal = AsyncMock()
         mock_cm.disconnect = MagicMock()
 

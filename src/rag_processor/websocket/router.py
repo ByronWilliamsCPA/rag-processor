@@ -6,14 +6,25 @@ Provides WebSocket endpoints for batch status streaming.
 from __future__ import annotations
 
 import asyncio
+import time
+from typing import Annotated, Any, cast
 from uuid import UUID  # noqa: TC003 - Used at runtime by FastAPI
 
 import jwt
-from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect, status
+from fastapi import (
+    APIRouter,
+    Cookie,
+    Header,
+    Query,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 
-from rag_processor.auth.cloudflare import verify_cloudflare_token
+from rag_processor.auth.cloudflare import CF_ACCESS_JWT_HEADER, verify_cloudflare_token
 from rag_processor.auth.dependencies import batch_is_owned_by
 from rag_processor.core.config import settings
+from rag_processor.middleware import is_origin_allowed
 from rag_processor.queue.jobs import get_batch_status_async
 from rag_processor.utils.logging import get_logger
 from rag_processor.websocket.connection_manager import connection_manager
@@ -23,15 +34,37 @@ logger = get_logger(__name__)
 
 router = APIRouter(tags=["websocket"])
 
+# Close codes for reasons the client has to act on. Browsers report a refused
+# handshake as a plain network error, so these are sent after accepting it.
+WS_UNAUTHENTICATED = 4401
+WS_BATCH_NOT_FOUND = 4404
 
-async def verify_ws_token(token: str | None) -> dict[str, str] | None:
+# Cookie in which Cloudflare Access keeps the same JWT in the user's browser.
+CF_ACCESS_JWT_COOKIE = "CF_Authorization"
+
+
+def _seconds_until_expiry(user: dict[str, Any]) -> float | None:
+    """Return how long the login behind a connection remains valid.
+
+    Args:
+        user (dict[str, Any]): What ``verify_ws_token`` returned.
+
+    Returns:
+        float | None: Seconds left, or None if the login does not expire, which
+        is the case when authentication is off.
+    """
+    expires_at = user.get("expires_at")
+    return None if expires_at is None else float(expires_at) - time.time()
+
+
+async def verify_ws_token(token: str | None) -> dict[str, Any] | None:
     """Verify WebSocket authentication token.
 
     Args:
-        token (str | None): CF Access token from query parameter.
+        token (str | None): Cloudflare Access JWT sent with the handshake.
 
     Returns:
-        dict[str, str] | None: User info dict if valid, None otherwise.
+        dict[str, Any] | None: User info dict if valid, None otherwise.
     """
     if not settings.cloudflare_enabled:
         # Bypass mode. The returned identity MUST match
@@ -59,7 +92,7 @@ async def verify_ws_token(token: str | None) -> dict[str, str] | None:
         # JWKS fetch failures (httpx.ConnectError, TimeoutException,
         # HTTPStatusError) and json.JSONDecodeError aren't JWT exceptions and
         # would otherwise propagate, closing the WS with 1011 (internal error)
-        # instead of 1008 (policy violation). Mirror the HTTP middleware which
+        # instead of 4401 (unauthenticated). Mirror the HTTP middleware which
         # already handles this with a broad except.
         logger.warning("WebSocket token verification error", error=str(e))
         return None
@@ -72,6 +105,10 @@ async def _replay_events(
 ) -> None:
     """Replay missed events to a reconnecting client.
 
+    Sends everything that is stored if the last event is not in the history: more
+    events were missed than are kept, or the history has expired. Then sends the
+    live events that arrived in the meantime.
+
     Args:
         websocket (WebSocket): WebSocket connection.
         batch_id (UUID): Batch identifier.
@@ -80,31 +117,60 @@ async def _replay_events(
     # Non-blocking read via the shared async wrapper (offloads the sync Redis
     # call off the event loop); see websocket.events.
     history = await get_event_history_async(batch_id)
-    found_last = False
+    event_ids = [event.get("event_id") for event in history]
+    start = event_ids.index(last_event_id) + 1 if last_event_id in event_ids else 0
+    for event in history[start:]:
+        await connection_manager.send_personal(websocket, event)
+    last_sequence = history[-1].get("sequence", 0) if history else 0
+    await connection_manager.release(websocket, after=last_sequence)
 
-    for event in history:
-        if found_last:
-            await connection_manager.send_personal(websocket, event)
-        elif event.get("event_id") == last_event_id:
-            found_last = True
 
-
-async def _handle_client_message(
-    websocket: WebSocket,
-    data: dict[str, str | int | float | bool | None],
-) -> None:
+async def _handle_client_message(websocket: WebSocket, data: object) -> None:
     """Handle incoming message from client.
 
     Args:
         websocket (WebSocket): WebSocket connection.
-        data (dict[str, str | int | float | bool | None]): Message data from client.
+        data (object): Decoded JSON from the client, or None if it was not JSON.
     """
-    # Handle ping
-    if data.get("type") == "ping":
+    if not isinstance(data, dict):
         await connection_manager.send_personal(
             websocket,
-            {"type": "pong", "timestamp": data.get("timestamp")},
+            {
+                "type": "error",
+                "message": "Messages must be JSON objects sent as text",
+            },
         )
+        return
+
+    # Handle ping
+    message = cast("dict[str, object]", data)
+    if message.get("type") == "ping":
+        # Only a number is echoed. JSON can carry strings that have no UTF-8 form,
+        # and sending one back would end the connection.
+        timestamp = message.get("timestamp")
+        await connection_manager.send_personal(
+            websocket,
+            {
+                "type": "pong",
+                "timestamp": timestamp if isinstance(timestamp, int | float) else None,
+            },
+        )
+
+
+async def _receive_json(websocket: WebSocket) -> object:
+    """Receive one message, tolerating frames that do not contain JSON.
+
+    Args:
+        websocket (WebSocket): WebSocket connection.
+
+    Returns:
+        object: The decoded JSON value, or None if the frame has none.
+    """
+    try:
+        return await websocket.receive_json()
+    except (KeyError, TypeError, ValueError, RecursionError):
+        # Binary frame, invalid JSON, or JSON nested too deeply to decode.
+        return None
 
 
 async def _websocket_message_loop(websocket: WebSocket) -> None:
@@ -117,7 +183,7 @@ async def _websocket_message_loop(websocket: WebSocket) -> None:
         try:
             # Wait for messages (client can send ping or other commands)
             data = await asyncio.wait_for(
-                websocket.receive_json(),
+                _receive_json(websocket),
                 timeout=30.0,
             )
             await _handle_client_message(websocket, data)
@@ -133,35 +199,88 @@ async def _websocket_message_loop(websocket: WebSocket) -> None:
                 break
 
 
+async def _stream_events(
+    websocket: WebSocket,
+    batch_id: UUID,
+    last_event_id: str | None,
+) -> None:
+    """Greet a registered client, catch it up and serve it until it leaves.
+
+    Args:
+        websocket (WebSocket): WebSocket connection.
+        batch_id (UUID): Batch identifier.
+        last_event_id (str | None): Last event ID received by client.
+    """
+    await connection_manager.send_personal(
+        websocket,
+        {
+            "type": "connected",
+            "batch_id": str(batch_id),
+            "message": "Connected to batch status stream",
+        },
+    )
+
+    # Replay missed events if last_event_id provided
+    if last_event_id:
+        await _replay_events(websocket, batch_id, last_event_id)
+
+    await _websocket_message_loop(websocket)
+
+
 @router.websocket("/ws/batch/{batch_id}")
 async def websocket_batch_status(
     websocket: WebSocket,
     batch_id: UUID,
-    cf_access_token: str | None = Query(default=None, alias="token"),
-    last_event_id: str | None = Query(default=None),
+    *,
+    cf_access_token: Annotated[str | None, Header(alias=CF_ACCESS_JWT_HEADER)] = None,
+    cf_access_cookie: Annotated[str | None, Cookie(alias=CF_ACCESS_JWT_COOKIE)] = None,
+    origin: Annotated[str | None, Header()] = None,
+    host: Annotated[str | None, Header()] = None,
+    last_event_id: Annotated[str | None, Query()] = None,
 ) -> None:
     """WebSocket endpoint for real-time batch status updates.
 
     Connect to receive job status updates for a specific batch.
-    Authentication via query parameter `token` (Cloudflare Access JWT).
+
+    Authentication: Cloudflare Access JWT, which Cloudflare adds to the handshake as
+    the `Cf-Access-Jwt-Assertion` header. The `CF_Authorization` cookie is used if
+    the header is missing. A token in the URL is not accepted, because URLs end up
+    in access logs and browser history.
+
+    Close codes:
+
+    - 1008 (handshake refused): the page's origin is not allowed.
+    - 4401: no valid token, or the token has expired. Log in again.
+    - 4404: the batch does not exist or belongs to someone else.
 
     Args:
         websocket (WebSocket): WebSocket connection.
         batch_id (UUID): Batch to subscribe to.
-        cf_access_token (str | None): Cloudflare Access token for authentication.
-        last_event_id (str | None): Last received event ID for replay.
+        cf_access_token (Annotated[str | None, Header(alias=CF_ACCESS_JWT_HEADER)]): Cloudflare Access JWT set by the proxy.
+        cf_access_cookie (Annotated[str | None, Cookie(alias=CF_ACCESS_JWT_COOKIE)]): Cloudflare Access JWT from the browser.
+        origin (Annotated[str | None, Header()]): Origin of the page that connects.
+        host (Annotated[str | None, Header()]): Host the client addressed.
+        last_event_id (Annotated[str | None, Query()]): Last received event ID for replay.
     """
-    # Verify authentication
-    user = await verify_ws_token(cf_access_token)
-    if user is None:
+    if not is_origin_allowed(origin, host, settings.cors_allowed_origins):
+        logger.warning("WebSocket refused: origin not allowed", origin=origin)
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    await websocket.accept()
+
+    # Verify authentication
+    token = cf_access_token or cf_access_cookie
+    user = await verify_ws_token(token)
+    if user is None:
+        await websocket.close(code=WS_UNAUTHENTICATED)
         return
 
     # Verify batch exists and the caller owns it. Treat "not found" and
     # "not authorized" identically to avoid leaking batch IDs.
     batch, _ = await get_batch_status_async(batch_id)
     if batch is None:
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        await websocket.close(code=WS_BATCH_NOT_FOUND)
         return
 
     # Shared ownership helper. user_id-takes-precedence semantics: a matching
@@ -179,11 +298,16 @@ async def websocket_batch_status(
             batch_id=str(batch_id),
             requester_user_id=requester_user_id,
         )
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        await websocket.close(code=WS_BATCH_NOT_FOUND)
         return
 
-    # Accept connection
-    await connection_manager.connect(websocket, batch_id)
+    # #CRITICAL: Timing: live events reach a client only once it is registered.
+    # #VERIFY: register before the "connected" message and the replay, so an event
+    # published in between arrives twice at worst, never not at all. Live events
+    # are held until the replay is done, because clients skip lower numbers.
+    if last_event_id:
+        connection_manager.hold(websocket)
+    connection_manager.track(websocket, batch_id)
 
     logger.info(
         "WebSocket connection established",
@@ -192,25 +316,14 @@ async def websocket_batch_status(
     )
 
     try:
-        # Send initial status
-        await connection_manager.send_personal(
-            websocket,
-            {
-                "type": "connected",
-                "batch_id": str(batch_id),
-                "message": "Connected to batch status stream",
-            },
-        )
-
-        # Replay missed events if last_event_id provided
-        if last_event_id:
-            await _replay_events(websocket, batch_id, last_event_id)
-
-        # Run message loop
-        await _websocket_message_loop(websocket)
+        async with asyncio.timeout(_seconds_until_expiry(user)):
+            await _stream_events(websocket, batch_id, last_event_id)
 
     except WebSocketDisconnect:
         logger.info("WebSocket client disconnected", batch_id=str(batch_id))
+    except TimeoutError:
+        logger.info("WebSocket closed: login expired", batch_id=str(batch_id))
+        await websocket.close(code=WS_UNAUTHENTICATED)
     except (RuntimeError, ConnectionError, OSError) as e:
         logger.exception("WebSocket error", batch_id=str(batch_id), error=str(e))
     finally:

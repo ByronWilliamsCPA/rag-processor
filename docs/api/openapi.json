@@ -111,17 +111,38 @@
           "ingest"
         ],
         "summary": "Upload files for processing",
-        "description": "Upload one or more files for RAG pipeline processing. Each file is validated for size and MIME type, sanitized, then assigned to a pipeline. Requires Cloudflare Access authentication.",
+        "description": "Upload one or more files for RAG pipeline processing. Each file is validated for size and MIME type, then assigned to a pipeline. Files that cannot be accepted are listed in `rejected`; the others are processed. Requires Cloudflare Access authentication.",
         "operationId": "ingest_files_api_v1_ingest_post",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional. A unique value chosen by the client, for example a UUID, that makes the upload safe to repeat: within 24 hours, the same upload with the same key returns the original response. Has no effect when background processing is turned off.",
+              "title": "Idempotency-Key"
+            },
+            "description": "Optional. A unique value chosen by the client, for example a UUID, that makes the upload safe to repeat: within 24 hours, the same upload with the same key returns the original response. Has no effect when background processing is turned off."
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "multipart/form-data": {
               "schema": {
                 "$ref": "#/components/schemas/Body_ingest_files_api_v1_ingest_post"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "201": {
@@ -135,13 +156,19 @@
             }
           },
           "400": {
-            "description": "Invalid file(s) provided"
+            "description": "No file could be accepted"
+          },
+          "409": {
+            "description": "The first request with this Idempotency-Key is still running"
           },
           "413": {
-            "description": "File(s) too large"
+            "description": "Too many files, too many bytes in total, or every file is over the size limit"
           },
           "422": {
-            "description": "Validation error"
+            "description": "Validation error, or the Idempotency-Key was used for another upload"
+          },
+          "503": {
+            "description": "The upload could not be queued. Safe to retry"
           }
         },
         "security": [
@@ -792,6 +819,13 @@
             "title": "Tracked",
             "default": false
           },
+          "rejected": {
+            "items": {
+              "$ref": "#/components/schemas/RejectedFile"
+            },
+            "type": "array",
+            "title": "Rejected"
+          },
           "message": {
             "type": "string",
             "title": "Message",
@@ -806,7 +840,7 @@
           "jobs"
         ],
         "title": "IngestResponse",
-        "description": "Response model for file ingestion.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    status (BatchStatus): Batch status.\n    total_files (int): Total number of files uploaded.\n    jobs (list[JobResponse]): List of created jobs.\n    tracked (bool): Whether the batch was queued, so its status can be\n        followed. False when background processing is turned off.\n    message (str): Human-readable message."
+        "description": "Response model for file ingestion.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    status (BatchStatus): Batch status.\n    total_files (int): Total number of files uploaded.\n    jobs (list[JobResponse]): List of created jobs.\n    tracked (bool): Whether the batch was queued, so its status can be\n        followed. False when background processing is turned off.\n    rejected (list[RejectedFile]): Files that were not accepted, with the reason.\n    message (str): Human-readable message."
       },
       "JobDetailResponse": {
         "properties": {
@@ -1061,6 +1095,25 @@
         ],
         "title": "ReadinessStatus",
         "description": "Readiness check response with dependency details."
+      },
+      "RejectedFile": {
+        "properties": {
+          "filename": {
+            "type": "string",
+            "title": "Filename"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "filename",
+          "reason"
+        ],
+        "title": "RejectedFile",
+        "description": "A file of an upload that was not accepted.\n\nAttributes:\n    filename (str): Original filename.\n    reason (str): Why the file was refused, in words meant for the user."
       },
       "UserResponse": {
         "properties": {

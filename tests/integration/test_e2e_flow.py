@@ -22,6 +22,7 @@ from rag_processor.websocket.events import (
     create_batch_event,
     create_job_event,
 )
+from tests.unit import file_samples as samples
 
 
 @pytest.fixture
@@ -45,6 +46,9 @@ def mock_ingest_settings(temp_upload_dir: str) -> Generator[None, None, None]:
     with patch("rag_processor.api.ingest.settings") as mock:
         mock.max_file_size_mb = 100
         mock.max_file_size_bytes = 100 * 1024 * 1024
+        mock.max_files_per_upload = 100
+        mock.max_upload_total_mb = 500
+        mock.max_upload_total_bytes = 500 * 1024 * 1024
         mock.allowed_mime_types = [
             "application/pdf",
             "image/png",
@@ -65,10 +69,8 @@ def client() -> TestClient:
 
 @pytest.fixture
 def sample_pdf() -> BytesIO:
-    """Create a minimal PDF file for testing."""
-    # Minimal valid PDF
-    content = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\nxref\n0 0\ntrailer\n<<>>\nstartxref\n0\n%%EOF"
-    return BytesIO(content)
+    """Create a one-page PDF with a text layer."""
+    return BytesIO(samples.text_pdf())
 
 
 class TestEndToEndUploadFlow:
@@ -109,7 +111,7 @@ class TestEndToEndUploadFlow:
             mock_detect.side_effect = ["application/pdf", "text/plain"]
 
             files = [
-                ("files", ("doc1.pdf", BytesIO(b"%PDF-1.4\ntest"), "application/pdf")),
+                ("files", ("doc1.pdf", BytesIO(samples.text_pdf()), "application/pdf")),
                 ("files", ("doc2.txt", BytesIO(b"text content"), "text/plain")),
             ]
 

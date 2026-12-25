@@ -1,6 +1,7 @@
 """File type detection using magic bytes.
 
-Provides MIME type detection using python-magic library.
+Adds extension matching and a confidence level to the MIME type reported by
+:mod:`rag_processor.routing.mime`.
 """
 
 from __future__ import annotations
@@ -8,8 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-import magic
-
+from rag_processor.routing.mime import detect_mime_from_bytes, detect_mime_from_path
 from rag_processor.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -51,7 +51,6 @@ MIME_EXTENSIONS: dict[str, str] = {
     "audio/mp4": ".m4a",
     "audio/ogg": ".ogg",
     "audio/flac": ".flac",
-    "audio/x-wav": ".wav",
     # Video
     "video/mp4": ".mp4",
     "video/webm": ".webm",
@@ -93,9 +92,6 @@ class FileTypeDetector:
         print(f"MIME: {result.mime_type}, Confidence: {result.confidence}")
     """
 
-    def __init__(self) -> None:
-        self._magic = magic.Magic(mime=True)
-
     def detect_from_bytes(
         self,
         content: bytes,
@@ -110,8 +106,37 @@ class FileTypeDetector:
         Returns:
             DetectionResult: DetectionResult with detected type and confidence.
         """
-        # Detect via magic bytes
-        magic_mime = self._detect_magic(content)
+        return self._to_result(self._detect_magic(content, filename), filename)
+
+    def detect_from_path(
+        self,
+        file_path: str | Path,
+        filename: str | None = None,
+    ) -> DetectionResult:
+        """Detect file type from file path without loading the whole file.
+
+        Args:
+            file_path (str | Path): Path to the file.
+            filename (str | None): Name the user gave the file. Defaults to the
+                name on disk.
+
+        Returns:
+            DetectionResult: DetectionResult with detected type and confidence.
+        """
+        path = Path(file_path)
+        name = filename or path.name
+        return self._to_result(detect_mime_from_path(path, name), name)
+
+    def _to_result(self, magic_mime: str, filename: str | None) -> DetectionResult:
+        """Compare a detected MIME type with the file extension.
+
+        Args:
+            magic_mime (str): MIME type detected from the content.
+            filename (str | None): Optional filename for extension-based fallback.
+
+        Returns:
+            DetectionResult: DetectionResult with detected type and confidence.
+        """
         magic_ext = MIME_EXTENSIONS.get(magic_mime, "")
 
         # Get extension from filename
@@ -151,31 +176,17 @@ class FileTypeDetector:
             extension_match=extension_match,
         )
 
-    def detect_from_path(self, file_path: str | Path) -> DetectionResult:
-        """Detect file type from file path.
-
-        Args:
-            file_path (str | Path): Path to the file.
-
-        Returns:
-            DetectionResult: DetectionResult with detected type and confidence.
-        """
-        path = Path(file_path)
-        with path.open("rb") as f:
-            content = f.read(8192)  # Read first 8KB for detection
-
-        return self.detect_from_bytes(content, path.name)
-
-    def _detect_magic(self, content: bytes) -> str:
+    def _detect_magic(self, content: bytes, filename: str | None = None) -> str:
         """Detect MIME type using magic bytes.
 
         Args:
             content (bytes): File content bytes.
+            filename (str | None): Optional filename to tell text types apart.
 
         Returns:
             str: Detected MIME type string.
         """
-        return self._magic.from_buffer(content)
+        return detect_mime_from_bytes(content, filename)
 
     def is_pdf(self, content: bytes) -> bool:
         """Check if content is a PDF file.
