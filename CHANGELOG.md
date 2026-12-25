@@ -39,8 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   HIGH or CRITICAL image finding that has a fix. `.trivyignore` became `.trivyignore.yaml` with expiry dates, and five
   suppressions for fixed findings were dropped.
 - Dependencies: bumped filelock 4.7.0, soupsieve 4.1.6 and tornado 6.6.2 to clear 35 advisories that were failing the
-  required CI Gate. Documented a time-limited exception for pillow 13.0.0 (CVE-2026-137940, no fixed release,
-  unreachable here) and removed four suppressions for advisories that no longer apply.
+  required CI Gate. Documented an exception for pillow 13.0.0 (CVE-2026-137940, no fixed release, unreachable here) and
+  removed four suppressions for advisories that no longer apply. The OSV-Scanner ignore expires on 2027-02-23; the
+  pip-audit ignore has no expiry and must be removed by hand once a fixed release exists.
 - Dependencies: refreshed `uv.lock` to clear advisories reported by pip-audit and OSV-Scanner (urllib3 2.8.0, tornado 6.5.10, pyjwt 2.15.1, virtualenv 21.14.2, gitpython 3.2.0, jupyterlab 4.6.4, notebook 7.6.3).
 
 ### Added
