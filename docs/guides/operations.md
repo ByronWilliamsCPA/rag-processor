@@ -53,8 +53,9 @@ docker compose exec app python -m rag_processor.queue.roster --forget-lost   # d
 ```
 
 A lost worker stays on the roll, and the alert stays on, until a worker starts again in the same container or you use
-`--forget-lost`. Workers are told apart by host name (in a container, its ID) and process ID, so do not give a scaled
-worker service a fixed `hostname:`.
+`--forget-lost`. Outside a container, a new worker for the same queues on the same host takes a lost one's place, also
+if you meant it as an extra one. Workers are told apart by host name (in a container, its ID) and process ID, so do not
+give a scaled worker service a fixed `hostname:`.
 
 A worker can only sign off while it can reach Redis. One that is stopped while Redis is down counts as lost, unless
 Redis is back before the worker is killed.
@@ -78,16 +79,20 @@ Not noticed this way:
 | A worker container crashes or is killed | Its job fails with `worker_lost` after about three minutes, once an idle worker on that queue (usually the replacement) finds it | Retry the job |
 | A worker stops and does not come back (`docker kill`, a hang, a host that is gone), while others run | The others carry on. `RagProcessorWorkerLost` fires six to seven minutes later | See [Noticing a worker that stops](#noticing-a-worker-that-stops) |
 | The process running one job is killed, for example for lack of memory | The job fails with `worker_lost` at once | Retry, or give the worker more memory |
+| A worker stops between taking a job and starting it | Fails with `not_started` in about 7 minutes; see below | Retry |
+| The gateway stops during an upload or a retry | All its jobs are queued, or nothing changes | Try again |
 | `docker compose stop` or `down`, later `up -d` | Queued jobs are kept and run. A running job gets 60 seconds to finish; else it fails with `worker_lost` about three minutes after the stack is back | Retry the failed jobs |
 
-One case is not covered: a worker killed just after it took a job, before the job started, leaves that job **Queued**.
-It has no **Retry** button, so upload the file again.
+`not_started` comes later for a worker of a single queue, if no worker of that queue is free to tidy up after it.
 
 Retry a failed job with the button on the status page, or `POST /api/v1/batch/job/{job_id}/retry`. The file is sent to
 the service again, so whatever one run of the service costs is spent again.
 
 As a last resort the gateway fails any job that has not reported back within its time limit plus two minutes (just over
 two hours for a transcription).
+
+Keep the clocks of all machines that run workers in step (NTP). A worker whose clock is a few minutes ahead of another's
+can take that one's running job for abandoned, which then fails with `worker_lost`.
 
 Never run `docker compose down -v` on data you want to keep: `-v` deletes the volumes.
 
@@ -209,7 +214,7 @@ The example rules only raise alerts inside Prometheus. To be told about them, ad
 | `RagProcessorWorkerLost` | A worker has been lost for 5 minutes. `queues="high"` is the priority worker | `docker compose ps -a`; the command under [Noticing a worker that stops](#noticing-a-worker-that-stops) |
 | `RagProcessorQueueBacklog` | A job has waited more than 15 minutes | Long recordings in progress; raise `WORKER_REPLICAS` |
 | `RagProcessorJobFailureRate` | Over a quarter of the jobs of the last 30 minutes failed (at least 4 jobs) | "Failures by reason" on the dashboard; the downstream services |
-| `RagProcessorJobLostWorker` | A job failed with `worker_lost` | Worker restarts and memory: `docker compose ps`, `docker inspect` for `OOMKilled` |
+| `RagProcessorJobLostWorker` | A job failed with `worker_lost` or `not_started` | Worker restarts and memory: `docker compose ps`, `docker inspect` for `OOMKilled` |
 | `RagProcessorPipelineNotConfigured` | A job needed a service that is not set up | `PREPARE_DOC_URL`, `PREPARE_AUDIO_URL` and the keys; see [Downstream services](configuration.md#downstream-services) |
 | `RagProcessorHttpErrors` | Over 5% of requests got a server error for 10 minutes | `docker compose logs app`, and the error reports |
 

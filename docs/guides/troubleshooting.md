@@ -244,7 +244,9 @@ instead. A refused file is not stored and does not appear in the batch.
 - **Queued** (○)
 
   Your file is waiting behind other files. A long recording ahead of you can take a long time.
-  If nothing moves for hours, processing may have stopped. Tell your operator.
+  If nothing moves for hours, processing may have stopped. Tell your operator. A file that has
+  dropped out of the queue is not left like this: it is marked **Failed**, usually within
+  minutes, and you can retry it.
 
 - **Processing** (…)
 
@@ -304,6 +306,10 @@ is the `error_code` in the batch ZIP's `metadata.json`.
   "What to do: Try again, or split the file into smaller parts."
 
 - **"Processing was interrupted before it finished."** (`worker_lost`)
+
+  "What to do: Try again. Your file is still stored." Click **Retry**.
+
+- **"Processing never started: the file dropped out of the queue."** (`not_started`)
 
   "What to do: Try again. Your file is still stored." Click **Retry**.
 

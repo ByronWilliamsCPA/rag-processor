@@ -34,7 +34,7 @@ class Settings(BaseSettings):
         enqueue_enabled (bool): Enable background processing via Redis/RQ.
         job_retention_days (int): Days to keep batch, job and event data in Redis (0 keeps it forever).
         file_retention_days (int): Days before the files of finished, expired batches are deleted (0 keeps them).
-        stale_job_sweep_interval_seconds (int): Seconds between checks for jobs whose worker died.
+        stale_job_sweep_interval_seconds (int): Seconds between checks for lost jobs.
         rate_limiting_enabled (bool): Enable rate limiting middleware.
         rate_limit_rpm (int): Rate limit requests per minute per IP.
         rate_limit_trusted_proxies (list[IPvAnyNetwork]): Networks whose client IP header the rate limiter believes.
@@ -173,8 +173,9 @@ class Settings(BaseSettings):
         default=60,
         ge=5,
         description=(
-            "How often the gateway looks for jobs whose worker died mid-run and "
-            "marks them failed. Only runs when enqueue_enabled is true."
+            "How often the gateway looks for jobs whose worker died mid-run, or "
+            "that left the queue without starting, and marks them failed. Only "
+            "runs when enqueue_enabled is true."
         ),
     )
 

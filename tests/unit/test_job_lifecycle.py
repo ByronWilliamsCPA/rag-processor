@@ -11,6 +11,7 @@ import json
 import time
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 import fakeredis
 import pytest
@@ -31,11 +32,13 @@ from rag_processor.pipelines.outcome import PipelineResult
 from rag_processor.queue import jobs as jobs_module
 from rag_processor.queue.redis_store import (
     ACTIVE_JOBS_KEY,
+    BatchProgress,
     RedisStore,
     batch_events_key,
     batch_sequence_key,
 )
 from rag_processor.queue.sweeper import StaleJobSweeper
+from tests.unit.round_trips import round_trips
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -88,31 +91,68 @@ class TestBatchProgressRace:
     def test_late_recount_does_not_overwrite_final_status(
         self, store: RedisStore
     ) -> None:
-        batch, (first, second) = _save_batch(
-            store, JobStatus.COMPLETED, JobStatus.PROCESSING
-        )
-        assert first.status is JobStatus.COMPLETED
-        real_hget = fakeredis.FakeRedis.hget
-        interrupted = False
+        """Worker 2 finishes completely before any one step of worker 1's recount."""
+        for step in range(1, 100):
+            batch, (_, second) = _save_batch(
+                store, JobStatus.COMPLETED, JobStatus.PROCESSING
+            )
+            others: list[BatchProgress | None] = []
 
-        def finish_second_job_midway(client: Any, name: str, key: str) -> Any:
-            # Worker 2 finishes completely while worker 1 is still counting.
-            nonlocal interrupted
-            value = real_hget(client, name, key)
-            if name == f"job:{second.job_id}" and not interrupted:
-                interrupted = True
-                store.update_job_status(second.job_id, status="completed")
-                store.refresh_batch_progress(batch.batch_id)
-            return value
+            def finish_second_job(
+                number: int,
+                step: int = step,
+                batch: Batch = batch,
+                second: Job = second,
+                others: list[BatchProgress | None] = others,
+            ) -> None:
+                if number == step:
+                    store.update_job_status(second.job_id, status="completed")
+                    others.append(store.refresh_batch_progress(batch.batch_id))
 
-        with patch("redis.client.Pipeline.hget", finish_second_job_midway):
-            store.refresh_batch_progress(batch.batch_id)
+            with round_trips(finish_second_job):
+                mine = store.refresh_batch_progress(batch.batch_id)
 
-        assert interrupted
-        stored = store.get_batch(batch.batch_id)
-        assert stored is not None
-        assert stored.status is BatchStatus.COMPLETED
-        assert stored.completed_files == 2
+            if not others:  # The recount has fewer steps than this
+                break
+            stored = store.get_batch(batch.batch_id)
+            assert stored is not None
+            assert (stored.status, stored.completed_files) == (
+                BatchStatus.COMPLETED,
+                2,
+            ), f"interrupted before step {step}"
+            (other,) = others
+            assert mine is not None
+            assert other is not None
+            assert [mine.just_finished, other.just_finished].count(True) == 1
+        assert step > 1
+
+    def test_a_job_added_while_recounting_is_counted(self, store: RedisStore) -> None:
+        batch, (job,) = _save_batch(store, JobStatus.COMPLETED)
+        added = job.model_copy(update={"job_id": uuid4(), "status": JobStatus.FAILED})
+
+        def add_job(number: int) -> None:
+            if number == 2:  # After the job list was read
+                store.save_job(added)
+
+        with round_trips(add_job):
+            progress = store.refresh_batch_progress(batch.batch_id)
+
+        assert progress is not None
+        assert (progress.status, progress.total) == (BatchStatus.PARTIAL, 2)
+
+    def test_a_batch_deleted_while_recounting_is_not_recreated(
+        self, store: RedisStore
+    ) -> None:
+        batch, _ = _save_batch(store, JobStatus.COMPLETED)
+
+        def delete(number: int) -> None:
+            if number == 2:
+                store.delete_batch(batch.batch_id)
+
+        with round_trips(delete):
+            assert store.refresh_batch_progress(batch.batch_id) is None
+
+        assert store._redis.keys() == []
 
     def test_only_the_finishing_recount_reports_just_finished(
         self, store: RedisStore
@@ -349,7 +389,7 @@ class TestStaleJobs:
         assert jobs_module.fail_stale_jobs() == 0, "deadline has not passed"
         limit = jobs_module._job_timeout(job) + jobs_module.LOST_JOB_GRACE_SECONDS
         later = time.time() + limit + 1
-        with patch.object(jobs_module.time, "time", return_value=later):
+        with patch.object(store, "server_time", return_value=later):
             assert jobs_module.fail_stale_jobs() == 1
             assert jobs_module.fail_stale_jobs() == 0, "already handled"
 

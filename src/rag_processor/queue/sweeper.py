@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from redis.exceptions import RedisError
 
-from rag_processor.queue.jobs import fail_stale_jobs
+from rag_processor.queue.jobs import fail_stale_jobs, fail_unstarted_jobs
 from rag_processor.queue.retention import prune_batch_lists, remove_expired_files
 from rag_processor.queue.roster import LostWorkerReporter
 from rag_processor.utils.logging import get_logger
@@ -27,7 +27,7 @@ CLEANUP_INTERVAL_SECONDS = 3600
 
 
 class StaleJobSweeper:
-    """Runs :func:`fail_stale_jobs` on a fixed interval, and an hourly cleanup.
+    """Recovers lost jobs on a fixed interval, and cleans up hourly.
 
     Args:
         interval_seconds (float): Seconds between runs.
@@ -57,6 +57,9 @@ class StaleJobSweeper:
         while True:
             await self._attempt(
                 fail_stale_jobs, "Stale job sweep", "Recovered stale jobs"
+            )
+            await self._attempt(
+                fail_unstarted_jobs, "Unstarted job sweep", "Recovered unstarted jobs"
             )
             await self._attempt(
                 self._report_lost_workers,

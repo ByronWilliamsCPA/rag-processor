@@ -80,7 +80,7 @@ listed. Requests without an `Origin` header, such as from `curl`, are not affect
 | `RAG_PROCESSOR_REDIS_DB` | Redis database number, 0 to 15 | `0` |
 | `RAG_PROCESSOR_JOB_RETENTION_DAYS` | Days Redis keeps batch and job data after its last change. `0` keeps it forever. The API and worker need the same value | `7` |
 | `RAG_PROCESSOR_FILE_RETENTION_DAYS` | Delete the files and results of finished work this many days old, once its records have expired. Deleted files cannot be recovered. `0` keeps them | `0` |
-| `RAG_PROCESSOR_STALE_JOB_SWEEP_INTERVAL_SECONDS` | How often the API marks jobs failed whose worker died. At least `5` | `60` |
+| `RAG_PROCESSOR_STALE_JOB_SWEEP_INTERVAL_SECONDS` | How often the API marks lost jobs failed. At least `5` | `60` |
 | `RAG_PROCESSOR_READINESS_REQUIRE_REDIS` | Let `/health/ready` return 503 when Redis is down | `false` |
 
 With `RAG_PROCESSOR_ENQUEUE_ENABLED` off, uploads are only stored. The upload response then says

@@ -97,7 +97,7 @@ dev = [
     "anyio[trio]>=4.0.0",      # async test runner used by pytest.mark.anyio
     "pytest-xdist>=3.3.0",
     "hypothesis>=6.82.0",
-    "fakeredis>=2.32.1",    # In-memory Redis for testing
+    "fakeredis[lua]>=2.32.1",  # In-memory Redis for testing, with scripts
     "respx>=0.21.0",        # HTTP mocking for httpx
 
     # Code Quality (always included)

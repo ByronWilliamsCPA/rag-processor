@@ -44,10 +44,9 @@ def store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[RedisStor
         yield fake
 
 
-def _save_batch(store: RedisStore, *statuses: JobStatus) -> tuple[Batch, list[Job]]:
-    """Store a batch with one job per given status, counted as the worker would."""
+def _new_batch(*statuses: JobStatus) -> tuple[Batch, list[Job]]:
+    """Build a batch with one job per given status."""
     batch = Batch(created_by_email=OWNER, total_files=len(statuses))
-    store.save_batch(batch)
     jobs = [
         Job(
             batch_id=batch.batch_id,
@@ -61,6 +60,13 @@ def _save_batch(store: RedisStore, *statuses: JobStatus) -> tuple[Batch, list[Jo
         )
         for number, status in enumerate(statuses)
     ]
+    return batch, jobs
+
+
+def _save_batch(store: RedisStore, *statuses: JobStatus) -> tuple[Batch, list[Job]]:
+    """Store a batch job by job, counted as the worker would."""
+    batch, jobs = _new_batch(*statuses)
+    store.save_batch(batch)
     for job in jobs:
         store.save_job(job)
     store.refresh_batch_progress(batch.batch_id)
@@ -119,6 +125,29 @@ def test_every_write_renews_all_records_of_a_batch(
     ]
     ttls = {key: store._redis.ttl(key) for key in keys}
     assert min(ttls.values()) > ALMOST_EXPIRED, ttls
+
+
+def test_a_created_batch_has_one_expiry_for_everything(store: RedisStore) -> None:
+    batch, jobs = _new_batch(JobStatus.QUEUED, JobStatus.QUEUED, JobStatus.QUEUED)
+
+    store.create_batch(batch, jobs)
+
+    ttls = {key: store._redis.pttl(key) for key in store._redis.scan_iter()}
+    assert len(ttls) == 3 + len(jobs)  # batch, job list, user's list, the jobs
+    assert max(ttls.values()) - min(ttls.values()) <= 5, ttls
+    assert min(ttls.values()) > 1000 * ALMOST_EXPIRED, ttls
+
+
+def test_retention_turned_off_creates_records_without_expiry(
+    store: RedisStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "job_retention_days", 0)
+    batch, jobs = _new_batch(JobStatus.QUEUED, JobStatus.FAILED)
+
+    store.create_batch(batch, jobs)
+    store.refresh_batch_progress(batch.batch_id)
+
+    assert {store._redis.ttl(key) for key in store._redis.scan_iter()} == {-1}
 
 
 def test_retention_turned_off_sets_no_expiry(

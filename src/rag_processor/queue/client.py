@@ -5,10 +5,12 @@ Provides interface for enqueueing jobs to Redis queues.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import redis
 from rq import Queue, Retry
+from rq.registry import DeferredJobRegistry, ScheduledJobRegistry, StartedJobRegistry
 
 from rag_processor.core.redis import get_redis_client
 from rag_processor.models.job import Priority
@@ -16,6 +18,7 @@ from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from uuid import UUID
 
 logger = get_logger(__name__)
 
@@ -30,6 +33,52 @@ PRIORITY_QUEUE_MAP = {
     Priority.NORMAL: QUEUE_DEFAULT,
     Priority.LOW: QUEUE_LOW,
 }
+
+
+def run_id(job_id: UUID | str, trace_id: UUID | str) -> str:
+    """Name the RQ job that carries out one run of a job.
+
+    The name lets the queue be asked whether it still holds a job, and lets a
+    late delivery of an earlier run be told apart from the current one.
+
+    Args:
+        job_id (UUID | str): Job identifier.
+        trace_id (UUID | str): Identifier of the run.
+
+    Returns:
+        str: The RQ job ID.
+    """
+    return f"{job_id}_{trace_id}"
+
+
+def parse_run_id(rq_job_id: str) -> tuple[str, str | None]:
+    """Take an RQ job ID apart.
+
+    Args:
+        rq_job_id (str): ID of an RQ job.
+
+    Returns:
+        tuple[str, str | None]: Job ID and run. The run is None for an ID that
+            does not name one, as of jobs queued by an earlier release.
+    """
+    job_id, _, trace_id = rq_job_id.partition("_")
+    return job_id, trace_id or None
+
+
+@dataclass(frozen=True)
+class HoldingKeys:
+    """Where RQ keeps the ID of a job that it has yet to finish.
+
+    Attributes:
+        lists (tuple[str, ...]): Queues, and the lists a worker that takes from a
+            single queue moves a job to.
+        sorted_sets (tuple[str, ...]): Jobs that are running, scheduled for later
+            or waiting for another job. A member of the running ones is
+            `<job ID>:<execution ID>`, of the others the job ID.
+    """
+
+    lists: tuple[str, ...]
+    sorted_sets: tuple[str, ...]
 
 
 class QueueClient:
@@ -77,7 +126,8 @@ class QueueClient:
             priority (Priority): Job priority (determines queue).
             job_timeout (int | None): Optional timeout in seconds.
             retry (int | None): Optional number of retries on failure.
-            **kwargs (Any): Keyword arguments for the function.
+            **kwargs (Any): Keyword arguments for the function, or RQ's own
+                options such as `job_id` and `pipeline`.
 
         Returns:
             Any: RQ Job instance.
@@ -115,6 +165,34 @@ class QueueClient:
         """
         queue_name = PRIORITY_QUEUE_MAP.get(priority, QUEUE_DEFAULT)
         return self._queues[queue_name]
+
+    def holding_keys(self) -> HoldingKeys:
+        """Name the Redis keys that hold the jobs of all queues.
+
+        Returns:
+            HoldingKeys: The keys.
+        """
+        queues = self._queues.values()
+        # #ASSUME: External Resources: RQ keeps a job that it has yet to finish
+        # in one of these. Anywhere else, the sweeper would take it for lost.
+        # #VERIFY: test_unstarted_jobs.py puts a job in each with RQ's own code.
+        # After an RQ upgrade, check that RQ has not gained another place.
+        return HoldingKeys(
+            lists=tuple(
+                key
+                for queue in queues
+                for key in (queue.key, queue.intermediate_queue_key)
+            ),
+            sorted_sets=tuple(
+                registry(queue=queue).key
+                for queue in queues
+                for registry in (
+                    StartedJobRegistry,
+                    ScheduledJobRegistry,
+                    DeferredJobRegistry,
+                )
+            ),
+        )
 
     def get_queue_lengths(self) -> dict[str, int]:
         """Get the length of all queues.

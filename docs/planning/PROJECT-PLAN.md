@@ -30,7 +30,6 @@ Before anyone relies on it:
 - **Routing is 88.0% correct** (81.4% for PDFs) on generated files, below the 95% target. No rate for real files is
   known. See [routing accuracy](../guides/routing-accuracy.md).
 - Office, GIF, text, Markdown and CSV files are accepted, and their jobs then fail: no service takes them.
-- **Known fault**: a job can stay queued after a worker is killed (S8).
 
 ## Scope
 
@@ -111,13 +110,12 @@ worthwhile later.
 | S5 | P2 | Fail jobs whose worker dies | A worker killed mid-job leaves a failed job | Done |
 | S6 | P2 | Expire old records and events | Records expire after 7 days; memory stays flat | Partly done: memory not measured |
 | S7 | P1 | Never report a batch complete with files gone | Lost job records make it partial or failed | Done |
-| S8 | P2 | Close the gap between taking and claiming a job | A worker killed there leaves no job queued | Not started |
+| S8 | P2 | Close the gap between taking and claiming a job | A worker killed there leaves no job queued | Done |
 | S9 | P2 | Keep recordings from blocking documents | Two long recordings do not delay a document | Not started |
 | S10 | P3 | Estimate completion time (project vision) | A running batch shows an estimate | Not started |
 
-S8 was reproduced for a general and for a priority worker: the job stays queued until its record expires, with no
-**Retry** button. From reading the code, not reproduced: a gateway stopped between saving and queueing a batch leaves
-the same.
+S8: a job left behind by a worker that stopped is now failed as `not_started` after a few minutes and can be
+retried. A job that was already stuck before this change stays **Queued** until its record expires.
 
 ### M4: Processing handoff
 
@@ -175,7 +173,7 @@ Before the first real run (from reading the services' code, not from running the
 | O11 | P2 | Whole-flow test in CI | Real Redis and worker, stand-in services | Done |
 | O12 | P3 | Send errors to Sentry | A planted error appears once, without personal data | Partly done: no real Sentry |
 | O13 | P3 | Limit actions by Access group | An owner decision says which groups can do what | Needs owner |
-| O14 | P1 | Recover from worker and Redis failures | Jobs finish, or fail with a reason | Partly done: see S8 |
+| O14 | P1 | Recover from worker and Redis failures | Jobs finish, or fail with a reason | Done |
 | O15 | P2 | Back up and restore | A restored stack has the same batches and results | Done |
 | O16 | P2 | Alert on a nearly full data disk | A filling test disk raises an alert | Done |
 | O17 | P3 | Notice a worker process that stops | The owner is told, even if other workers remain | Partly done: see below |
@@ -257,7 +255,7 @@ Python test files are in `tests/unit/`.
 | U7, U9 | `test_idempotency.py`, `test_service_size_limits.py` |
 | U8 | `test_routing_accuracy.py` |
 | S1, S2 | `test_job_lifecycle.py`, `test_worker.py`, `tests/e2e` |
-| S8, O14 | Later run: workers killed after taking a job and before starting it |
+| S8, O14 | `test_unstarted_jobs.py`, `test_store_faults.py`; runs: killed workers and gateway, lost Redis replies |
 | S3 | `frontend/e2e/batch-status.spec.ts` |
 | S5, O14 | `test_worker.py`; runs: a killed worker, and a Redis stop |
 | S6, S7 | `test_job_lifecycle.py`, `test_retention.py`, `test_batch_expiry.py`; Redis memory not measured |

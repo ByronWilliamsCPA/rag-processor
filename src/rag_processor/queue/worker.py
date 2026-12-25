@@ -27,7 +27,12 @@ from rag_processor.core.pipeline_config import get_pipeline_config
 from rag_processor.core.redis import get_redis_client
 from rag_processor.core.sentry import init_sentry, redacting
 from rag_processor.queue import roster
-from rag_processor.queue.client import QUEUE_DEFAULT, QUEUE_HIGH, QUEUE_LOW
+from rag_processor.queue.client import (
+    QUEUE_DEFAULT,
+    QUEUE_HIGH,
+    QUEUE_LOW,
+    parse_run_id,
+)
 from rag_processor.queue.jobs import fail_lost_job
 from rag_processor.queue.redis_store import get_redis_store
 from rag_processor.utils.logging import get_logger, setup_logging
@@ -86,7 +91,7 @@ def _fail_lost(rq_job: RQJob) -> None:
     try:
         job_id = _job_id(rq_job)
         if job_id is not None:
-            fail_lost_job(job_id)
+            fail_lost_job(job_id, parse_run_id(rq_job.id)[1])
     except (RedisError, KeyError, ValueError):
         # #EDGE: External Resources: an error here would stop the whole worker.
         # #VERIFY: the API's sweeper fails the job once its deadline passes.

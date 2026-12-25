@@ -8,8 +8,9 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import islice
 from typing import TYPE_CHECKING, Any, TypeVar, cast
-from uuid import UUID  # noqa: TC003 - Used at runtime in function signatures
+from uuid import UUID, uuid4
 
 import redis
 
@@ -23,17 +24,28 @@ from rag_processor.models.job import (
     JobStatus,
     add_attempt,
 )
+from rag_processor.queue.client import parse_run_id, run_id
 from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterator, Mapping
+    from collections.abc import (
+        Callable,
+        Collection,
+        Iterable,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
 
     # redis-py's hset() takes Mapping[FieldT, EncodableT], a Mapping keyed by
     # a Union type. Mapping's key parameter is invariant, so a plain
     # dict[str, str] is not directly assignable; cast() below tells the
     # checker the runtime-correct, upstream-defined type instead of
     # suppressing the check.
+    from redis.client import Pipeline
     from redis.typing import EncodableT, FieldT
+
+    from rag_processor.queue.client import HoldingKeys
 
 UTC = timezone.utc  # noqa: UP017
 
@@ -50,12 +62,89 @@ BATCH_JOBS_KEY_PREFIX = "batch_jobs:"
 # the job can no longer be running. Lets the sweeper find jobs whose worker died.
 ACTIVE_JOBS_KEY = "jobs:active"
 
+# Sorted set of the runs (`client.run_id`) that were put on a queue and that no
+# worker has claimed yet. The score is the time a run was first seen to be
+# missing from the queue, or 0 while it has not been. Lets the sweeper find jobs
+# that were lost before they started. It names runs, not jobs, so that a job
+# queued by a release that does not keep this set is never judged by it.
+WAITING_JOBS_KEY = "jobs:waiting"
+
 # Sorted set of one user's batch IDs, scored by creation time.
 USER_BATCHES_KEY_PREFIX = "user_batches:"
 
 # Set of file folders whose work was seen finished. It never expires: it is what
 # allows a folder to be deleted once its records are gone.
 FINISHED_FOLDERS_KEY = "files:finished"
+
+# Most records that are read in one round trip by a scan of all of them.
+SCAN_CHUNK_SIZE = 500
+
+# Recounts a batch inside Redis, so that nothing can change between reading the
+# jobs and storing the counts, and writes to the batch cannot make a recount start
+# over. These are the only rules for a batch's status.
+#
+# KEYS: the batch, its job list, anything else kept about it, then one key per
+# job (see `_batch_keys`). ARGV: number of job keys, retention in seconds (empty
+# to keep for good), time of the recount.
+# Returns nil if there is no such batch, "changed" if the job list is not the
+# size the caller saw, and else: status, previous status, completed, failed, total.
+_RECOUNT_SCRIPT = """
+local batch = redis.call('HMGET', KEYS[1], 'status', 'total_files')
+if not batch[1] then return false end
+local jobs = tonumber(ARGV[1])
+if redis.call('SCARD', KEYS[2]) ~= jobs then return 'changed' end
+
+local known, completed, failed, processing, warned = 0, 0, 0, 0, 0
+for i = #KEYS - jobs + 1, #KEYS do
+    local job = redis.call('HMGET', KEYS[i], 'status', 'warnings')
+    if job[1] then
+        known = known + 1
+        if job[1] == 'completed' then completed = completed + 1
+        elseif job[1] == 'failed' then failed = failed + 1
+        elseif job[1] == 'processing' then processing = processing + 1
+        end
+    end
+    if job[2] and job[2] ~= '' then warned = warned + 1 end
+end
+-- A file whose record is gone did not come through. Counted as failed, so the
+-- batch cannot read "completed" without it.
+local total = math.max(tonumber(batch[2]) or 0, known)
+failed = failed + total - known
+
+local status = 'queued'
+if total > 0 and completed + failed == total then
+    if failed == 0 then status = 'completed'
+    elseif completed == 0 then status = 'failed'
+    else status = 'partial'
+    end
+elseif processing > 0 or completed > 0 or failed > 0 then
+    status = 'processing'
+end
+
+-- The first write, and the only one that Redis can refuse (out of memory): a
+-- script that fails is not rolled back, so nothing may come before it.
+redis.call('HSET', KEYS[1], 'status', status, 'completed_files', completed,
+    'failed_files', failed, 'warning_files', warned, 'updated_at', ARGV[3])
+if ARGV[2] ~= '' then
+    for _, key in ipairs(KEYS) do redis.call('EXPIRE', key, ARGV[2]) end
+end
+return {status, batch[1], completed, failed, total}
+"""
+
+
+# Drops a job's deadline unless the job has moved on to a later run. A script,
+# because Redis out of memory refuses a transaction, but still runs a ZREM.
+#
+# KEYS: the job, the deadlines. ARGV: job ID, the run that stopped.
+_CLEAR_DEADLINE_SCRIPT = """
+if redis.call('EXISTS', KEYS[1]) == 1 then
+    local run = redis.call('HGET', KEYS[1], 'trace_id')
+    -- Jobs written before runs had a trace ID used their own
+    if not run or run == '' then run = ARGV[1] end
+    if run ~= ARGV[2] then return 0 end
+end
+return redis.call('ZREM', KEYS[2], ARGV[1])
+"""
 
 
 def batch_events_key(batch_id: UUID | str) -> str:
@@ -80,6 +169,23 @@ def batch_sequence_key(batch_id: UUID | str) -> str:
         str: Redis string key (written by `websocket.events.publish_event`).
     """
     return f"{BATCH_KEY_PREFIX}{batch_id}:event_sequence"
+
+
+@dataclass(frozen=True)
+class WaitingRun:
+    """What Redis knows at one moment about a run that should be waiting.
+
+    Attributes:
+        status (str | None): Stored status of the job, or None if it is gone.
+        missing_since (float): When the run was first seen to be missing from the
+            queue, or 0.
+        held (bool): Whether the queue has the run: waiting, running, scheduled
+            or deferred.
+    """
+
+    status: str | None
+    missing_since: float
+    held: bool
 
 
 @dataclass(frozen=True)
@@ -202,29 +308,6 @@ class BatchProgress:
         )
 
 
-def _batch_status_from_counts(
-    *, completed: int, failed: int, processing: int, total: int
-) -> BatchStatus:
-    """Derive a batch's status from its job counts.
-
-    Args:
-        completed (int): Completed jobs.
-        failed (int): Failed jobs.
-        processing (int): Jobs being processed.
-        total (int): All jobs in the batch.
-
-    Returns:
-        BatchStatus: The batch status.
-    """
-    if total > 0 and completed + failed == total:
-        if failed == 0:
-            return BatchStatus.COMPLETED
-        return BatchStatus.FAILED if completed == 0 else BatchStatus.PARTIAL
-    if processing or completed or failed:
-        return BatchStatus.PROCESSING
-    return BatchStatus.QUEUED
-
-
 def _hget_optional(client: Any, key: str, field: str) -> str | None:
     """Read one hash field that may be missing.
 
@@ -237,6 +320,32 @@ def _hget_optional(client: Any, key: str, field: str) -> str | None:
         str | None: The value, or None if the hash or field does not exist.
     """
     return cast("str | None", client.hget(key, field))
+
+
+def _may_update(
+    current: str | None,
+    run: str,
+    expected_status: Collection[JobStatus] | None,
+    expected_trace_id: UUID | None,
+) -> bool:
+    """Say whether a job is still as a status write expects it.
+
+    Args:
+        current (str | None): The stored status, or None if the job is gone.
+        run (str): The trace ID of the job's current run.
+        expected_status (Collection[JobStatus] | None): States it may be in, or
+            None for any.
+        expected_trace_id (UUID | None): The run it must still be at, or None
+            for any.
+
+    Returns:
+        bool: True if the write may go ahead.
+    """
+    if current is None:
+        return False
+    if expected_status is not None and JobStatus(current) not in expected_status:
+        return False
+    return expected_trace_id is None or run == str(expected_trace_id)
 
 
 class RedisStore:
@@ -261,49 +370,66 @@ class RedisStore:
             # Decoded (str) client from the shared pool; see core/redis.py.
             self._redis = get_redis_client(decode_responses=True)
 
-    def _expire(self, *keys: str) -> None:
-        """(Re)start the retention period on keys that were just written.
-
-        In one transaction, so that all of them get the same expiry time.
+    def _batch_keys(
+        self, batch_id: UUID | str, job_ids: Iterable[str], email: str | None
+    ) -> list[str]:
+        """Name everything that is kept about a batch, the job records last.
 
         Args:
-            *keys (str): Redis keys to expire.
+            batch_id (UUID | str): Batch identifier.
+            job_ids (Iterable[str]): IDs of all of its jobs.
+            email (str | None): Uploader, in whose list the batch is.
+
+        Returns:
+            list[str]: Redis keys.
+        """
+        keys = [
+            f"{BATCH_KEY_PREFIX}{batch_id}",
+            f"{BATCH_JOBS_KEY_PREFIX}{batch_id}",
+            batch_events_key(batch_id),
+            # The counter must live as long as the batch: it must not start over.
+            batch_sequence_key(batch_id),
+        ]
+        if email:
+            keys.append(f"{USER_BATCHES_KEY_PREFIX}{email}")
+        keys.extend(f"{JOB_KEY_PREFIX}{job_id}" for job_id in job_ids)
+        return keys
+
+    def _queue_expiry(self, pipe: Pipeline, keys: list[str]) -> None:
+        """Add the (re)start of the retention period to a transaction.
+
+        In one transaction, so that all of the keys get the same expiry time.
+
+        Args:
+            pipe (Pipeline): Redis pipeline that is collecting a transaction.
+            keys (list[str]): Redis keys to expire.
         """
         ttl = settings.job_retention_seconds
         if ttl is None:
             return
-        pipe = self._redis.pipeline()
         for key in keys:
             pipe.expire(key, ttl)
-        pipe.execute()
 
     def _expire_batch(self, batch_id: UUID | str) -> None:
         """(Re)start the retention period of everything kept about a batch.
 
         # #CRITICAL: Data integrity: records that expire one by one leave a batch
         # that lists fewer files than it counts, with results nobody can download.
-        # #VERIFY: every write to a batch or job record ends here, never with an
-        # expiry of its own. See test_batch_expiry.py.
+        # #VERIFY: every write to a batch or job record ends here, or renews the
+        # same keys (`_batch_keys`) in its own transaction or script, never one
+        # record with an expiry of its own. See test_batch_expiry.py.
 
         Args:
             batch_id (UUID | str): Batch identifier.
         """
         if settings.job_retention_seconds is None:
             return
+        job_ids = self._members(f"{BATCH_JOBS_KEY_PREFIX}{batch_id}")
         batch_key = f"{BATCH_KEY_PREFIX}{batch_id}"
-        jobs_key = f"{BATCH_JOBS_KEY_PREFIX}{batch_id}"
-        keys = [
-            batch_key,
-            jobs_key,
-            batch_events_key(batch_id),
-            # The counter must live as long as the batch: it must not start over.
-            batch_sequence_key(batch_id),
-            *(f"{JOB_KEY_PREFIX}{job_id}" for job_id in self._members(jobs_key)),
-        ]
         email = _hget_optional(self._redis, batch_key, "created_by_email")
-        if email:
-            keys.append(f"{USER_BATCHES_KEY_PREFIX}{email}")
-        self._expire(*keys)
+        pipe = self._redis.pipeline()
+        self._queue_expiry(pipe, self._batch_keys(batch_id, job_ids, email))
+        pipe.execute()
 
     def _check_records(self, batches: list[Batch]) -> list[Batch]:
         """Stop a batch from reading "completed" while records of its files are gone.
@@ -381,6 +507,60 @@ class RedisStore:
         self._expire_batch(batch.batch_id)
         logger.debug("Batch saved to Redis", batch_id=str(batch.batch_id))
 
+    def create_batch(
+        self,
+        batch: Batch,
+        jobs: Sequence[Job],
+        enqueue: Callable[[Pipeline], None] | None = None,
+    ) -> None:
+        """Save a new batch and all of its jobs in one transaction.
+
+        No reader sees only part of it, and all of it gets one expiry time. Saving
+        the jobs one at a time would renew the expiry of all earlier ones each
+        time, which grows with the square of the number of files.
+
+        Args:
+            batch (Batch): A batch that is not stored yet.
+            jobs (Sequence[Job]): Its jobs.
+            enqueue (Callable[[Pipeline], None] | None): Adds the queue entries of
+                all the jobs to the transaction it is given.
+        """
+        job_ids = [str(job.job_id) for job in jobs]
+        pipe = self._redis.pipeline()
+        # Said explicitly, or RQ, adding to this transaction, tries to start it.
+        pipe.multi()
+        pipe.hset(
+            f"{BATCH_KEY_PREFIX}{batch.batch_id}",
+            mapping=cast("Mapping[FieldT, EncodableT]", batch.to_redis_dict()),
+        )
+        if batch.created_by_email:
+            index = f"{USER_BATCHES_KEY_PREFIX}{batch.created_by_email}"
+            pipe.zadd(index, {str(batch.batch_id): batch.created_at.timestamp()})
+        for job in jobs:
+            pipe.hset(
+                f"{JOB_KEY_PREFIX}{job.job_id}",
+                mapping=cast("Mapping[FieldT, EncodableT]", job.to_redis_dict()),
+            )
+        if job_ids:
+            pipe.sadd(f"{BATCH_JOBS_KEY_PREFIX}{batch.batch_id}", *job_ids)
+        self._queue_expiry(
+            pipe, self._batch_keys(batch.batch_id, job_ids, batch.created_by_email)
+        )
+        # #CRITICAL: Data integrity: saved first and queued afterwards, a process
+        # that dies in between leaves jobs that read "queued" for good.
+        # #VERIFY: one transaction for both. See test_unstarted_jobs.py.
+        if enqueue is not None:
+            if jobs:
+                runs = [run_id(job.job_id, job.trace_id) for job in jobs]
+                pipe.zadd(WAITING_JOBS_KEY, dict.fromkeys(runs, 0))
+            enqueue(pipe)
+        pipe.execute()
+        logger.debug(
+            "Batch and jobs saved to Redis",
+            batch_id=str(batch.batch_id),
+            jobs=len(job_ids),
+        )
+
     def get_batch(self, batch_id: UUID | str) -> Batch | None:
         """Load a batch from Redis.
 
@@ -450,61 +630,48 @@ class RedisStore:
         # #CRITICAL: Concurrency: two workers can finish jobs of one batch at the
         # same moment. A plain read-then-write lets the slower one overwrite the
         # final status with a stale "processing", and nothing would correct it.
-        # #VERIFY: WATCH the batch, so a recount that another one overtook starts
-        # again. That is enough because every job status change is followed by a
-        # recount: the last one to commit has seen them all. See
-        # TestBatchProgressRace.
+        # #VERIFY: one script reads the jobs and writes the counts, and every job
+        # status change is followed by a recount, so the last one has seen them
+        # all. See TestBatchProgressRace.
         batch_key = f"{BATCH_KEY_PREFIX}{batch_id}"
         jobs_key = f"{BATCH_JOBS_KEY_PREFIX}{batch_id}"
 
-        def _recount(pipe: Any) -> BatchProgress | None:
-            previous = _hget_optional(pipe, batch_key, "status")
-            if previous is None:
-                pipe.multi()
-                return None
-
-            job_keys = [
-                f"{JOB_KEY_PREFIX}{job_id}" for job_id in pipe.smembers(jobs_key)
-            ]
-            statuses = [pipe.hget(key, "status") for key in job_keys]
-            known = [s for s in statuses if s is not None]
-            with_warnings = sum(bool(pipe.hget(key, "warnings")) for key in job_keys)
-            completed = known.count(JobStatus.COMPLETED.value)
-            # A file whose record is gone did not come through. Counted as
-            # failed, so the batch cannot read "completed" without it.
-            total_files = _hget_optional(pipe, batch_key, "total_files")
-            total = max(int(total_files or 0), len(known))
-            failed = known.count(JobStatus.FAILED.value) + total - len(known)
-            status = _batch_status_from_counts(
-                completed=completed,
-                failed=failed,
-                processing=known.count(JobStatus.PROCESSING.value),
-                total=total,
+        while True:
+            # A script is given the keys it may touch, so ask for them first. Jobs
+            # are never taken off the list one by one, so the script can tell by
+            # its size that it is still the same list, and else asks to be given
+            # the new one.
+            pipe = self._redis.pipeline(transaction=False)
+            pipe.smembers(jobs_key)
+            pipe.hget(batch_key, "created_by_email")
+            job_ids, email = cast("tuple[set[str], str | None]", pipe.execute())
+            keys = self._batch_keys(batch_id, job_ids, email)
+            reply = cast(
+                "tuple[str, str, int, int, int] | str | None",
+                self._redis.eval(
+                    _RECOUNT_SCRIPT,
+                    len(keys),
+                    *keys,
+                    str(len(job_ids)),
+                    str(settings.job_retention_seconds or ""),
+                    datetime.now(tz=UTC).isoformat(),
+                ),
             )
+            if reply != "changed":
+                break
 
-            pipe.multi()
-            pipe.hset(
-                batch_key,
-                mapping={
-                    "status": status.value,
-                    "completed_files": str(completed),
-                    "failed_files": str(failed),
-                    "warning_files": str(with_warnings),
-                    "updated_at": datetime.now(tz=UTC).isoformat(),
-                },
-            )
-            return BatchProgress(
-                status=status,
-                previous_status=BatchStatus(previous),
-                completed=completed,
-                failed=failed,
-                total=total,
-            )
-
-        progress = self._transact(_recount, batch_key)
-        if progress is not None:
-            self._expire_batch(batch_id)
-        return progress
+        if reply is None:
+            return None
+        status, previous, completed, failed, total = cast(
+            "tuple[str, str, int, int, int]", reply
+        )
+        return BatchProgress(
+            status=BatchStatus(status),
+            previous_status=BatchStatus(previous),
+            completed=completed,
+            failed=failed,
+            total=total,
+        )
 
     def save_job(self, job: Job) -> None:
         """Save a job to Redis.
@@ -562,6 +729,7 @@ class RedisStore:
         started_at: str | None = None,
         completed_at: str | None = None,
         expected_status: Collection[JobStatus] | None = None,
+        expected_trace_id: UUID | None = None,
     ) -> bool:
         """Update job status fields.
 
@@ -581,6 +749,8 @@ class RedisStore:
             completed_at (str | None): Processing completion time (ISO format).
             expected_status (Collection[JobStatus] | None): Only update if the job
                 is currently in one of these states.
+            expected_trace_id (UUID | None): Only update if the job is still at
+                this run, so that a late word about an earlier one changes nothing.
 
         Returns:
             bool: True if the job was updated.
@@ -600,15 +770,33 @@ class RedisStore:
         if not updates:
             return False
         updates["updated_at"] = datetime.now(tz=UTC).isoformat()
+        # Names this write, so that it can be recognised if its reply is lost.
+        write_id = uuid4().hex
+        updates["write_id"] = write_id
 
         def _compare_and_set(pipe: Any) -> bool:
-            current = _hget_optional(pipe, key, "status")
-            allowed = current is not None and (
-                expected_status is None or JobStatus(current) in expected_status
+            current, trace_id, last_write = cast(
+                "list[str | None]",
+                pipe.hmget(key, ["status", "trace_id", "write_id"]),
+            )
+            # #CRITICAL: External Resources: a connection lost after Redis ran the
+            # transaction looks like a concurrent change, so this runs again. To
+            # refuse its own write would leave a claimed job that nobody runs, or
+            # delete the results of a job that reads "completed".
+            # #VERIFY: a write that is already there counts as made. See
+            # test_store_faults.py.
+            if last_write == write_id:
+                pipe.multi()
+                return True
+            # Jobs written before runs had a trace ID used their own
+            allowed = _may_update(
+                current, trace_id or str(job_id), expected_status, expected_trace_id
             )
             pipe.multi()
             if allowed:
                 pipe.hset(key, mapping=updates)
+                if status == JobStatus.PROCESSING.value:
+                    pipe.zrem(WAITING_JOBS_KEY, run_id(job_id, trace_id or job_id))
             return allowed
 
         updated = self._transact(_compare_and_set, key)
@@ -632,23 +820,68 @@ class RedisStore:
 
         Args:
             job_id (UUID | str): Job identifier.
-            deadline (float): Epoch seconds after which the job cannot still run.
+            deadline (float): Epoch seconds, by `server_time`, after which the job
+                cannot still run.
         """
         self._redis.zadd(ACTIVE_JOBS_KEY, {str(job_id): deadline})
 
-    def clear_active(self, job_id: UUID | str) -> None:
+    def clear_active(
+        self, job_id: UUID | str, trace_id: UUID | str | None = None
+    ) -> None:
         """Forget that a job is running.
 
         Args:
             job_id (UUID | str): Job identifier.
+            trace_id (UUID | str | None): The run that stopped. The deadline of a
+                later run is left alone. None to forget it whatever the run.
         """
-        self._redis.zrem(ACTIVE_JOBS_KEY, str(job_id))
+        if trace_id is None:
+            self._redis.zrem(ACTIVE_JOBS_KEY, str(job_id))
+            return
+        self._redis.eval(
+            _CLEAR_DEADLINE_SCRIPT,
+            2,
+            f"{JOB_KEY_PREFIX}{job_id}",
+            ACTIVE_JOBS_KEY,
+            str(job_id),
+            str(trace_id),
+        )
+
+    def server_time(self) -> float:
+        """Read the clock of the Redis server.
+
+        # #CRITICAL: Timing Dependencies: a deadline is written by one machine and
+        # judged on another. With their own clocks, a gateway that is ahead fails
+        # jobs that are running.
+        # #VERIFY: every time that one process stores and another compares comes
+        # from here.
+
+        Returns:
+            float: Epoch seconds.
+        """
+        seconds, microseconds = cast("tuple[int, int]", self._redis.time())
+        return seconds + microseconds / 1_000_000
+
+    def is_overdue(self, job_id: UUID | str, now: float) -> bool:
+        """Tell whether a job is still past its deadline.
+
+        Args:
+            job_id (UUID | str): Job identifier.
+            now (float): Time to compare with, from `server_time`.
+
+        Returns:
+            bool: False also if the job has no deadline any more.
+        """
+        deadline = cast(
+            "float | None", self._redis.zscore(ACTIVE_JOBS_KEY, str(job_id))
+        )
+        return deadline is not None and deadline <= now
 
     def get_overdue_jobs(self, now: float) -> list[str]:
         """List jobs that should have finished by now but never reported back.
 
         Args:
-            now (float): Current time in epoch seconds.
+            now (float): Current time, from `server_time`.
 
         Returns:
             list[str]: Job IDs, most overdue first.
@@ -656,6 +889,93 @@ class RedisStore:
         return cast(
             "list[str]", self._redis.zrangebyscore(ACTIVE_JOBS_KEY, "-inf", now)
         )
+
+    def get_waiting_runs(self) -> dict[str, float]:
+        """List the runs that are waiting for a worker to claim them.
+
+        Returns:
+            dict[str, float]: By run, when it was first seen to be missing from
+                the queue, or 0.
+        """
+        return dict(
+            cast(
+                "list[tuple[str, float]]",
+                self._redis.zrange(WAITING_JOBS_KEY, 0, -1, withscores=True),
+            )
+        )
+
+    def get_queue_entries(self, keys: HoldingKeys) -> list[str]:
+        """List everything that the queues hold.
+
+        Not a snapshot: an entry that moves during the call can be missed, so this
+        only tells which runs need a closer look (`inspect_waiting_run`).
+
+        Args:
+            keys (HoldingKeys): Where the queues keep their jobs.
+
+        Returns:
+            list[str]: RQ job IDs, each possibly followed by `:<execution ID>`.
+        """
+        pipe = self._redis.pipeline(transaction=False)
+        for key in keys.lists:
+            pipe.lrange(key, 0, -1)
+        for key in keys.sorted_sets:
+            pipe.zrange(key, 0, -1)
+        return [
+            entry for held in cast("list[list[str]]", pipe.execute()) for entry in held
+        ]
+
+    def inspect_waiting_run(self, run: str, keys: HoldingKeys) -> WaitingRun:
+        """Read a run's record and its place in the queues at one moment.
+
+        # #CRITICAL: Concurrency: a job moves between these keys all the time, and
+        # reading them one by one could miss it in all of them.
+        # #VERIFY: one transaction, so nothing moves while it reads.
+
+        Args:
+            run (str): The run, as named by `client.run_id`.
+            keys (HoldingKeys): Where the queues keep their jobs.
+
+        Returns:
+            WaitingRun: The state.
+        """
+        pipe = self._redis.pipeline()
+        pipe.hget(f"{JOB_KEY_PREFIX}{parse_run_id(run)[0]}", "status")
+        pipe.zscore(WAITING_JOBS_KEY, run)
+        for key in keys.lists:
+            pipe.lpos(key, run)
+        for key in keys.sorted_sets:
+            pipe.zrange(key, 0, -1)
+        status, since, *places = cast("list[Any]", pipe.execute())
+        positions = places[: len(keys.lists)]
+        members = places[len(keys.lists) :]
+        return WaitingRun(
+            status=status,
+            missing_since=float(since or 0),
+            held=any(position is not None for position in positions)
+            or any(
+                member.split(":", 1)[0] == run for held in members for member in held
+            ),
+        )
+
+    def set_missing_since(self, run: str, since: float) -> None:
+        """Note when a waiting run was first seen to be missing from the queue.
+
+        Args:
+            run (str): The run.
+            since (float): Epoch seconds, or 0 if it is not missing.
+        """
+        self._redis.zadd(WAITING_JOBS_KEY, {run: since}, xx=True)
+
+    def forget_waiting(self, run: str) -> None:
+        """Stop looking after a run that is not waiting any more.
+
+        A run never waits again once it has stopped: a retry is a new one.
+
+        Args:
+            run (str): The run.
+        """
+        self._redis.zrem(WAITING_JOBS_KEY, run)
 
     def get_batch_jobs(self, batch_id: UUID | str) -> list[Job]:
         """Get all jobs for a batch.
@@ -712,15 +1032,18 @@ class RedisStore:
         Yields:
             tuple[str, list[str | None]]: Record ID and the values of `fields`.
         """
-        for key in self._redis.scan_iter(match=f"{prefix}*", count=500):
-            # A record's own key has one colon; keys that hang off it have more.
-            if str(key).count(":") != 1:
-                continue
-            values = cast("list[str | None]", self._redis.hmget(str(key), fields))
-            # Expired since it was listed: it says nothing about its folders
-            if not any(values):
-                continue
-            yield str(key).removeprefix(prefix), values
+        listed = self._redis.scan_iter(match=f"{prefix}*", count=SCAN_CHUNK_SIZE)
+        # A record's own key has one colon; keys that hang off it have more.
+        keys = (str(key) for key in listed if str(key).count(":") == 1)
+        while chunk := list(islice(keys, SCAN_CHUNK_SIZE)):
+            pipe = self._redis.pipeline(transaction=False)
+            for key in chunk:
+                pipe.hmget(key, fields)
+            rows = cast("list[list[str | None]]", pipe.execute())
+            for key, values in zip(chunk, rows, strict=True):
+                # Expired since it was listed: it says nothing about its folders
+                if any(values):
+                    yield key.removeprefix(prefix), values
 
     def mark_folders(self, folders: RecordedFolders) -> None:
         """Remember which folders are finished, and forget those that are not.
@@ -813,7 +1136,12 @@ class RedisStore:
             self._redis.zrem(index, *expired)
         return self._check_records(batches)
 
-    def requeue_failed_job(self, job_id: UUID | str, trace_id: UUID) -> bool:
+    def requeue_failed_job(
+        self,
+        job_id: UUID | str,
+        trace_id: UUID,
+        enqueue: Callable[[Pipeline], None] | None = None,
+    ) -> bool:
         """Reset a failed job so that it can be run again.
 
         The failed run is kept in the job's history.
@@ -821,6 +1149,8 @@ class RedisStore:
         Args:
             job_id (UUID | str): Job identifier.
             trace_id (UUID): Identifier for the new run.
+            enqueue (Callable[[Pipeline], None] | None): Adds the queue entry of
+                the new run to the transaction it is given.
 
         Returns:
             bool: True if this call reset the job, False if it is not failed or
@@ -829,6 +1159,11 @@ class RedisStore:
         key = f"{JOB_KEY_PREFIX}{job_id}"
 
         def _reset(pipe: Any) -> bool:
+            # The trace ID is new with this call, so a job that has it was reset by
+            # it: only the reply was lost (see `update_job_status`).
+            if pipe.hget(key, "trace_id") == str(trace_id):
+                pipe.multi()
+                return True
             if pipe.hget(key, "status") != JobStatus.FAILED.value:
                 pipe.multi()
                 return False
@@ -872,6 +1207,13 @@ class RedisStore:
                     "updated_at": datetime.now(tz=UTC).isoformat(),
                 },
             )
+            # A deadline left by the failed run must not end the new one.
+            pipe.zrem(ACTIVE_JOBS_KEY, str(job_id))
+            # In this transaction, so that a job cannot read "queued" without
+            # being on a queue (see `create_batch`).
+            if enqueue is not None:
+                pipe.zadd(WAITING_JOBS_KEY, {run_id(job_id, trace_id): 0})
+                enqueue(pipe)
             return True
 
         # #CRITICAL: Concurrency: two retry requests can arrive together.
@@ -887,26 +1229,34 @@ class RedisStore:
         Args:
             batch_id (UUID | str): Batch identifier.
         """
-        # Get all job IDs
         batch_jobs_key = f"{BATCH_JOBS_KEY_PREFIX}{batch_id}"
-        job_ids = self._members(batch_jobs_key)
-
-        # Delete jobs
-        for job_id in job_ids:
-            self._redis.delete(f"{JOB_KEY_PREFIX}{job_id}")
-            self.clear_active(job_id)
-
-        # Delete batch jobs set and what is kept for replaying events
-        self._redis.delete(
-            batch_jobs_key, batch_events_key(batch_id), batch_sequence_key(batch_id)
-        )
-
-        # Delete batch
         batch_key = f"{BATCH_KEY_PREFIX}{batch_id}"
+        job_ids = self._members(batch_jobs_key)
         email = _hget_optional(self._redis, batch_key, "created_by_email")
+
+        # #CRITICAL: External Resources: a failed upload is rolled back with this,
+        # also when Redis is out of memory. It then still deletes, but refuses
+        # every command of a transaction.
+        # #VERIFY: no MULTI here. One DEL takes all the records at once, so no
+        # reader sees a batch that is half deleted. See test_store_cost.py.
+        pipe = self._redis.pipeline(transaction=False)
+        for job_id in job_ids:
+            pipe.hget(f"{JOB_KEY_PREFIX}{job_id}", "trace_id")
+        traces = cast("list[str | None]", pipe.execute())
+        runs = [
+            run_id(job_id, trace_id or job_id)
+            for job_id, trace_id in zip(job_ids, traces, strict=True)
+        ]
+
+        pipe = self._redis.pipeline(transaction=False)
+        # Without an email, which would name the user's whole list of batches
+        pipe.delete(*self._batch_keys(batch_id, job_ids, None))
+        if job_ids:
+            pipe.zrem(ACTIVE_JOBS_KEY, *job_ids)
+            pipe.zrem(WAITING_JOBS_KEY, *runs)
         if email:
-            self._redis.zrem(f"{USER_BATCHES_KEY_PREFIX}{email}", str(batch_id))
-        self._redis.delete(batch_key)
+            pipe.zrem(f"{USER_BATCHES_KEY_PREFIX}{email}", str(batch_id))
+        pipe.execute()
 
         logger.info("Batch deleted", batch_id=str(batch_id), jobs_deleted=len(job_ids))
 

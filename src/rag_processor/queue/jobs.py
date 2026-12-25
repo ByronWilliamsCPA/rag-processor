@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import shutil
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 from redis.exceptions import RedisError
+from rq import get_current_job
+from rq.exceptions import InvalidJobOperation
 from rq.timeouts import JobTimeoutException
 
 from rag_processor.core.config import settings
@@ -24,7 +25,7 @@ from rag_processor.models.job import Job, JobStatus
 from rag_processor.models.job_errors import JobErrorCode, describe_job_error
 from rag_processor.models.job_warnings import dump_warnings
 from rag_processor.pipelines import PipelineError, run_pipeline
-from rag_processor.queue.client import get_queue_client
+from rag_processor.queue.client import get_queue_client, parse_run_id, run_id
 from rag_processor.queue.redis_store import get_redis_store
 from rag_processor.utils.logging import get_logger
 from rag_processor.websocket.events import (
@@ -36,6 +37,11 @@ from rag_processor.websocket.events import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
+    from redis.client import Pipeline
+
+    from rag_processor.queue.client import HoldingKeys, QueueClient
     from rag_processor.queue.redis_store import BatchProgress, RedisStore
 
 UTC = timezone.utc  # noqa: UP017
@@ -49,6 +55,12 @@ JOB_TIMEOUT_MARGIN_SECONDS = 60
 # Extra time after the timeout before a silent job is declared lost. RQ enforces
 # the timeout, so a job past this point has no live worker.
 LOST_JOB_GRACE_SECONDS = 60
+
+# How long a job must be missing from the queue before it is failed. Between
+# taking a job and recording that it runs it, a worker holds it nowhere in Redis:
+# for milliseconds, or for as long as it retries a Redis that is away
+# (`worker.REDIS_OUTAGE_SECONDS`, which this must stay well above).
+UNSTARTED_GRACE_SECONDS = 300
 
 
 def _job_timeout(job: Job) -> int:
@@ -72,7 +84,9 @@ def _publish(event: BatchEvent) -> None:
     """
     # #ASSUME: External Resources: events are only a hint to refresh. The job
     # and batch records are the source of truth, so losing one is acceptable.
-    # #VERIFY: call this after the matching record was written, never before.
+    # #VERIFY: call this after the matching record was written. The exception is
+    # "queued": a worker can claim a job the moment it is written, so it is
+    # announced first, to never arrive after "processing".
     try:
         publish_event(event)
     except (RedisError, OSError) as exc:
@@ -82,6 +96,28 @@ def _publish(event: BatchEvent) -> None:
             batch_id=str(event.batch_id),
             error=str(exc),
         )
+
+
+def _queue_job(client: QueueClient, job: Job, pipeline: Pipeline | None = None) -> Any:
+    """Put the current run of a job on its queue.
+
+    Args:
+        client (QueueClient): Queue client.
+        job (Job): The job.
+        pipeline (Pipeline | None): Transaction to add the queue entry to, instead
+            of queueing it at once.
+
+    Returns:
+        Any: The RQ job.
+    """
+    return client.enqueue(
+        process_job_task,
+        str(job.job_id),
+        priority=job.priority,
+        job_timeout=_job_timeout(job),
+        job_id=run_id(job.job_id, job.trace_id),
+        pipeline=pipeline,
+    )
 
 
 def enqueue_job(job: Job) -> str:
@@ -122,11 +158,12 @@ def enqueue_job(job: Job) -> str:
 def enqueue_batch_jobs(batch: Batch, jobs: list[Job]) -> list[str]:
     """Submit a batch of jobs to the queue with all-or-nothing semantics.
 
-    Saves the batch and each job to Redis and enqueues them to RQ, tracking the
-    RQ jobs as they are created. If any enqueue fails partway through, every
-    already-enqueued RQ job is cancelled and the batch's Redis state is removed
-    before re-raising, so a caller never observes a partially-enqueued batch
-    (which would otherwise leave orphaned RQ jobs whose metadata was deleted).
+    The batch, its jobs and their queue entries are written in one Redis
+    transaction, so a process that dies on the way leaves all of them or none. If
+    the call fails and Redis may have stored them all the same (the reply was
+    lost), they are removed again before re-raising. That needs Redis back at
+    once: if it stays away, the batch remains, although the caller was told it
+    failed.
 
     Args:
         batch (Batch): Parent batch.
@@ -140,26 +177,26 @@ def enqueue_batch_jobs(batch: Batch, jobs: list[Job]) -> list[str]:
     """
     store = get_redis_store()
     client = get_queue_client()
+    rq_jobs: list[Any] = []
 
-    # Save batch first
-    store.save_batch(batch)
-    _publish(
-        create_batch_event(
-            EventType.BATCH_CREATED,
-            batch.batch_id,
-            batch.status.value,
-            f"Batch created with {len(jobs)} file(s)",
-            total_files=len(jobs),
-        )
-    )
+    def queue_all(pipeline: Pipeline) -> None:
+        # A failure part way keeps what was made, so a rollback knows how far
+        # this got.
+        rq_jobs.extend(_queue_job(client, job, pipeline) for job in jobs)
 
-    # Persist every job before enqueuing any. A fast worker could otherwise
-    # finish the first job while it is still the only one saved, and the batch
-    # would be reported as complete.
-    enqueued_rq_jobs: list[Any] = []
     try:
+        # Announced before anything is stored, so that no announcement can arrive
+        # after a worker's "processing". Nobody has been told the batch ID yet.
+        _publish(
+            create_batch_event(
+                EventType.BATCH_CREATED,
+                batch.batch_id,
+                batch.status.value,
+                f"Batch created with {len(jobs)} file(s)",
+                total_files=len(jobs),
+            )
+        )
         for job in jobs:
-            store.save_job(job)
             _publish(
                 create_job_event(
                     EventType.JOB_QUEUED,
@@ -170,23 +207,16 @@ def enqueue_batch_jobs(batch: Batch, jobs: list[Job]) -> list[str]:
                     filename=job.filename,
                 )
             )
-        for job in jobs:
-            # Tracking the RQ job lets us cancel it during rollback if a later
-            # job fails to enqueue.
-            rq_job = client.enqueue(
-                process_job_task,
-                str(job.job_id),
-                priority=job.priority,
-                job_timeout=_job_timeout(job),
-            )
-            enqueued_rq_jobs.append(rq_job)
+        # All jobs are saved before a worker can see any: it could otherwise
+        # finish the first while that is the only one, and complete the batch.
+        store.create_batch(batch, jobs, enqueue=queue_all)
     except Exception:
         logger.exception(
             "Failed to enqueue batch; rolling back",
             batch_id=str(batch.batch_id),
-            enqueued=len(enqueued_rq_jobs),
+            enqueued=len(rq_jobs),
         )
-        _rollback_enqueued_batch(store, batch, enqueued_rq_jobs)
+        _rollback_enqueued_batch(store, batch, rq_jobs)
         raise
 
     logger.info(
@@ -195,7 +225,7 @@ def enqueue_batch_jobs(batch: Batch, jobs: list[Job]) -> list[str]:
         total_jobs=len(jobs),
     )
 
-    return [rq_job.id for rq_job in enqueued_rq_jobs]
+    return [rq_job.id for rq_job in rq_jobs]
 
 
 def _rollback_enqueued_batch(
@@ -203,10 +233,11 @@ def _rollback_enqueued_batch(
     batch: Batch,
     enqueued_rq_jobs: list[Any],
 ) -> None:
-    """Cancel already-enqueued RQ jobs and delete the batch's Redis state.
+    """Cancel the batch's RQ jobs and delete its Redis state.
 
     Best-effort: individual cancellation failures are logged but do not prevent
     the remaining cleanup, since this runs while handling an enqueue failure.
+    Usually the transaction was refused and there is nothing to remove.
 
     Note: ``rq_job.cancel()`` only removes a job that is still *queued*; it
     cannot stop one a worker has already started. That worker cannot bring the
@@ -215,12 +246,14 @@ def _rollback_enqueued_batch(
     Args:
         store (RedisStore): Redis store used to delete the batch and its jobs.
         batch (Batch): The batch being rolled back.
-        enqueued_rq_jobs (list[Any]): RQ jobs that were successfully enqueued before failure.
+        enqueued_rq_jobs (list[Any]): RQ jobs that may have been queued.
     """
     for rq_job in enqueued_rq_jobs:
         try:
             rq_job.cancel()
             rq_job.delete()
+        except InvalidJobOperation:
+            continue  # Never stored: the transaction did not go through
         except Exception:  # noqa: BLE001 - best-effort cleanup during rollback
             logger.warning(
                 "Failed to cancel enqueued RQ job during rollback",
@@ -347,6 +380,28 @@ def _batch_finished_event(batch_id: UUID | str, progress: BatchProgress) -> Batc
     )
 
 
+def _reason_to_skip(store: RedisStore, job: Job) -> str | None:
+    """Tell why a delivered job must not be claimed, if so.
+
+    Args:
+        store (RedisStore): Redis store.
+        job (Job): The job as stored.
+
+    Returns:
+        str | None: The reason, or None to go ahead.
+    """
+    # An enqueue that failed partway deletes its batch, but cannot recall a job
+    # a worker has already picked up.
+    if store.get_batch(job.batch_id) is None:
+        return "Parent batch not found"
+    # A worker that stalled after taking a job can deliver it once the job has
+    # been failed and retried. The retry has a queue entry of its own.
+    run = _current_run()
+    if run is not None and run != str(job.trace_id):
+        return "Earlier run"
+    return None
+
+
 def process_job_task(job_id: str) -> dict[str, str]:
     """RQ task to process a job.
 
@@ -369,31 +424,30 @@ def process_job_task(job_id: str) -> dict[str, str]:
     # Logs of this run, here and in the downstream service, share the trace ID.
     set_correlation_id(str(job.trace_id))
 
-    # An enqueue that failed partway deletes its batch, but cannot recall a job
-    # a worker has already picked up.
-    if store.get_batch(job.batch_id) is None:
+    reason = _reason_to_skip(store, job)
+    if reason:
         logger.warning(
-            "Parent batch missing; skipping job",
+            "Skipping job",
             job_id=job_id,
             batch_id=str(job.batch_id),
+            reason=reason,
         )
-        return {
-            "status": "skipped",
-            "job_id": job_id,
-            "error": "Parent batch not found",
-        }
+        return {"status": "skipped", "job_id": job_id, "error": reason}
 
     # #CRITICAL: Concurrency: RQ can hand the same job to a second worker, and
     # the batch may be deleted between the check above and this write.
-    # #VERIFY: claim the job with a compare-and-set, which fails if it is gone or
-    # no longer queued. The deadline is recorded first, so a worker that dies
-    # right after claiming is still found by fail_stale_jobs().
-    store.mark_active(job_id, time.time() + _job_timeout(job) + LOST_JOB_GRACE_SECONDS)
+    # #VERIFY: claim the job with a compare-and-set, which fails if it is gone, no
+    # longer queued or at another run. The deadline is recorded first, so a worker
+    # that dies right after claiming is still found by fail_stale_jobs().
+    store.mark_active(
+        job_id, store.server_time() + _job_timeout(job) + LOST_JOB_GRACE_SECONDS
+    )
     claimed = store.update_job_status(
         job_id,
         status=JobStatus.PROCESSING.value,
         started_at=datetime.now(tz=UTC).isoformat(),
         expected_status=(JobStatus.QUEUED,),
+        expected_trace_id=job.trace_id,
     )
     if not claimed:
         logger.warning(
@@ -469,8 +523,9 @@ def process_job_task(job_id: str) -> dict[str, str]:
         warnings=dump_warnings(list(outcome.warnings)),
         completed_at=datetime.now(tz=UTC).isoformat(),
         expected_status=(JobStatus.PROCESSING,),
+        # This run may have been given up and the job queued again since.
+        expected_trace_id=job.trace_id,
     )
-    store.clear_active(job_id)
     if not completed:
         # Nothing refers to these results, so nothing would ever remove them.
         shutil.rmtree(
@@ -499,18 +554,39 @@ def process_job_task(job_id: str) -> dict[str, str]:
         )
     )
     update_batch_progress(job.batch_id)
+    # After the recount: a process that dies before it leaves the deadline, and
+    # the sweeper then recounts.
+    store.clear_active(job_id, job.trace_id)
     logger.info("Job completed", job_id=job_id, batch_id=str(job.batch_id))
 
     return {"status": "completed", "job_id": job_id}
 
 
-def _fail_job(store: RedisStore, job: Job, code: JobErrorCode) -> bool:
+def _current_run() -> str | None:
+    """Return the run that the RQ job being executed stands for.
+
+    Returns:
+        str | None: The run, or None outside a worker and for jobs queued by an
+            earlier release.
+    """
+    rq_job = get_current_job()
+    return parse_run_id(rq_job.id)[1] if rq_job else None
+
+
+def _fail_job(
+    store: RedisStore,
+    job: Job,
+    code: JobErrorCode,
+    *,
+    expected_status: Collection[JobStatus] = (JobStatus.QUEUED, JobStatus.PROCESSING),
+) -> bool:
     """Record a failure on a job that has not finished, and update its batch.
 
     Args:
         store (RedisStore): Redis store.
         job (Job): The job that failed.
         code (JobErrorCode): Why it failed.
+        expected_status (Collection[JobStatus]): Fail it only in these states.
 
     Returns:
         bool: True if this call marked the job failed, False if it had already
@@ -523,7 +599,8 @@ def _fail_job(store: RedisStore, job: Job, code: JobErrorCode) -> bool:
         error_code=code.value,
         error_message=message,
         completed_at=datetime.now(tz=UTC).isoformat(),
-        expected_status=(JobStatus.QUEUED, JobStatus.PROCESSING),
+        expected_status=expected_status,
+        expected_trace_id=job.trace_id,
     )
     if failed:
         _publish(
@@ -537,10 +614,14 @@ def _fail_job(store: RedisStore, job: Job, code: JobErrorCode) -> bool:
                 error_code=code.value,
             )
         )
+    elif JobStatus.PROCESSING not in expected_status:
+        # A worker may have claimed it just now: its deadline must stay.
+        return False
     # Recount even if the job was already failed: an earlier attempt may have
     # been interrupted between the two writes.
     update_batch_progress(job.batch_id)
-    store.clear_active(job.job_id)
+    store.clear_active(job.job_id, job.trace_id)
+    store.forget_waiting(run_id(job.job_id, job.trace_id))
     return failed
 
 
@@ -558,36 +639,38 @@ def retry_failed_job(job_id: UUID | str) -> Job | None:
         Exception: If the queue does not accept the job. The job stays failed.
     """
     store = get_redis_store()
-    if not store.requeue_failed_job(job_id, uuid4()):
+    failed = store.get_job(job_id)
+    if failed is None or failed.status is not JobStatus.FAILED:
         return None
-    job = store.get_job(job_id)
-    if job is None:
-        return None
+    trace_id = uuid4()
+    queued = failed.model_copy(update={"trace_id": trace_id})
+    client = get_queue_client()
 
     # Announced before it is queued, so it cannot arrive after "processing".
     _publish(
         create_job_event(
             EventType.JOB_QUEUED,
-            job.batch_id,
-            job.job_id,
-            job.status.value,
-            f"{job.filename} is waiting to be processed",
-            filename=job.filename,
+            queued.batch_id,
+            queued.job_id,
+            JobStatus.QUEUED.value,
+            f"{queued.filename} is waiting to be processed",
+            filename=queued.filename,
         )
     )
-    update_batch_progress(job.batch_id)
 
     try:
-        get_queue_client().enqueue(
-            process_job_task,
-            str(job.job_id),
-            priority=job.priority,
-            job_timeout=_job_timeout(job),
+        reset = store.requeue_failed_job(
+            job_id,
+            trace_id,
+            enqueue=lambda pipeline: _queue_job(client, queued, pipeline),
         )
     except Exception:
         logger.exception("Failed to enqueue a retried job", job_id=str(job_id))
-        _fail_job(store, job, JobErrorCode.SERVICE_UNAVAILABLE)
         raise
+    job = store.get_job(job_id)
+    if not reset or job is None:
+        return None
+    update_batch_progress(job.batch_id)
 
     logger.info("Job queued again", job_id=str(job_id), batch_id=str(job.batch_id))
     return job
@@ -603,17 +686,26 @@ def fail_stale_jobs() -> int:
     Returns:
         int: Number of jobs marked failed.
     """
-    overdue = get_redis_store().get_overdue_jobs(time.time())
-    return sum(fail_lost_job(job_id) for job_id in overdue)
+    store = get_redis_store()
+    now = store.server_time()
+    overdue = store.get_overdue_jobs(now)
+    return sum(fail_lost_job(job_id, overdue_at=now) for job_id in overdue)
 
 
-def fail_lost_job(job_id: str) -> bool:
+def fail_lost_job(
+    job_id: str, run: str | None = None, *, overdue_at: float | None = None
+) -> bool:
     """Fail a job whose worker is gone.
 
     Does nothing to a job that has finished, so it is safe to call twice.
 
     Args:
         job_id (str): Job identifier.
+        run (str | None): Run that was lost, if it is known. A job that has been
+            retried since is left alone: RQ notices an abandoned run late, also
+            after the user has queued the job again.
+        overdue_at (float | None): Set when the job is failed because its deadline
+            had passed at this time. It is then left alone if that no longer holds.
 
     Returns:
         bool: True if this call marked the job failed.
@@ -629,10 +721,106 @@ def fail_lost_job(job_id: str) -> bool:
     if job is None:
         store.clear_active(job_id)
         return False
+    if run is not None and run != str(job.trace_id):
+        return False
+    # #CRITICAL: Concurrency: the overdue list was read a while ago. Since then
+    # another gateway may have failed the job, and the user may have retried it.
+    # #VERIFY: look at the deadline again, after reading the job. A worker records
+    # the deadline of a new run before it claims it, so either that shows here, or
+    # the compare-and-set on the run read above fails.
+    if overdue_at is not None and not store.is_overdue(job_id, overdue_at):
+        return False
     failed = _fail_job(store, job, JobErrorCode.WORKER_LOST)
     if failed:
         logger.warning(
             "Job lost its worker; marked failed",
+            job_id=job_id,
+            batch_id=str(job.batch_id),
+        )
+    return failed
+
+
+def fail_unstarted_jobs() -> int:
+    """Fail queued jobs that the queue no longer has.
+
+    A worker that stops after taking a job off its queue, before recording that it
+    runs it, leaves the job in no queue and no registry: nothing would ever start
+    it. The same is true of an entry removed by hand or by RQ's own cleanup.
+
+    A job that the queue still has is never touched, however long it has waited.
+    Safe to run from several gateways at once.
+
+    Returns:
+        int: Number of jobs marked failed.
+    """
+    store = get_redis_store()
+    waiting = store.get_waiting_runs()
+    if not waiting:
+        return 0
+    keys = get_queue_client().holding_keys()
+    # A first, rough look, so that only a run that seems to be missing (or did the
+    # last time) is examined one by one.
+    held = {entry.split(":", 1)[0] for entry in store.get_queue_entries(keys)}
+    # One clock for all gateways: one of them notes when a run went missing, and
+    # another may be the one that finds the grace period over.
+    now = store.server_time()
+    return sum(
+        _fail_if_unstarted(store, keys, run, now)
+        for run, missing_since in waiting.items()
+        if missing_since or run not in held
+    )
+
+
+def _fail_if_unstarted(
+    store: RedisStore, keys: HoldingKeys, run: str, now: float
+) -> bool:
+    """Examine one run that may have been lost before it started.
+
+    # #CRITICAL: Concurrency: a job that is waiting, running or deferred must not
+    # be failed, and a worker may be taking it at this very moment.
+    # #VERIFY: fail it only if two looks, UNSTARTED_GRACE_SECONDS apart, find it
+    # in none of the places RQ keeps jobs, and only by a compare-and-set from
+    # "queued". A worker claims with the same compare-and-set, so whichever comes
+    # second does nothing: a job cannot be both failed here and run. A worker
+    # that stalled longer than the grace period finds it failed and skips it.
+
+    Args:
+        store (RedisStore): Redis store.
+        keys (HoldingKeys): Where the queues keep their jobs.
+        run (str): The run.
+        now (float): Current time, from the Redis server.
+
+    Returns:
+        bool: True if this call marked the job failed.
+    """
+    job_id, trace_id = parse_run_id(run)
+    seen = store.inspect_waiting_run(run, keys)
+    # Read second: a retry in between shows here, and leaves the new run alone.
+    job = store.get_job(job_id)
+    if (
+        job is None
+        or str(job.trace_id) != trace_id
+        or seen.status != JobStatus.QUEUED.value
+    ):
+        if job is not None and job.status is JobStatus.FAILED:
+            # Whoever failed it may have stopped before recounting the batch.
+            update_batch_progress(job.batch_id)
+        store.forget_waiting(run)
+        return False
+    if seen.held or not seen.missing_since:
+        since = 0 if seen.held else now
+        if since != seen.missing_since:
+            store.set_missing_since(run, since)
+        return False
+    if now - seen.missing_since < UNSTARTED_GRACE_SECONDS:
+        return False
+
+    failed = _fail_job(
+        store, job, JobErrorCode.NOT_STARTED, expected_status=(JobStatus.QUEUED,)
+    )
+    if failed:
+        logger.warning(
+            "Job left the queue without starting; marked failed",
             job_id=job_id,
             batch_id=str(job.batch_id),
         )
