@@ -134,7 +134,7 @@ def close_code(url: str, token: str | None) -> int | None:
 
 
 def test_pdf_and_audio_complete_and_results_download(
-    stack: Stack, alice: httpx.Client
+    stack: Stack, alice: httpx.Client, email: str
 ) -> None:
     # Prepare-Audio reports other states before "completed".
     stack.audio.report_steps("meeting.wav", "transcribing")
@@ -182,8 +182,18 @@ def test_pdf_and_audio_complete_and_results_download(
     transcription = json.loads(files["result.json"])["result"]["transcription"]
     assert transcription["transcript"] == stand_ins.transcript_of("meeting.wav")
 
-    # The whole batch is one folder per file.
+    # The whole batch is one folder per file, plus a description of the batch.
     everything = unzip(alice.get(f"/api/v1/batch/{batch_id}/results"))
+    described = everything.pop("metadata.json")
+    assert email.encode() not in described  # the archive is often passed on
+    metadata = json.loads(described)
+    assert metadata["batch_id"] == batch_id
+    assert [(entry["name"], entry["status"]) for entry in metadata["files"]] == [
+        ("report.pdf", "completed"),
+        ("meeting.wav", "completed"),
+    ]
+    listed = [name for entry in metadata["files"] for name in entry["result_files"]]
+    assert sorted(listed) == sorted(everything)
     folders = sorted({name.split("/")[0] for name in everything})
     assert [folder[:4] for folder in folders] == ["001-", "002-"]
     assert sorted(folder[4:] for folder in folders) == ["meeting", "report"]
