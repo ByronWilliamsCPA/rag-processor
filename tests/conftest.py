@@ -8,9 +8,7 @@ This module provides:
 - Temporary directory management
 """
 
-import contextlib
 import os
-import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
@@ -36,14 +34,11 @@ os.environ.setdefault(
     '"http://127.0.0.1:3000","http://frontend:3000"]',
 )
 
-# #CRITICAL: Data Integrity: Settings reads `.env` from the working directory, and
-# importing the module builds the global `settings`. A developer's .env must not
-# change what the tests see, or break the import with an invalid value.
-# #VERIFY: import from an empty directory, then switch the file off for every
-# Settings() a test builds. Must run before anything else imports the app.
-with tempfile.TemporaryDirectory() as _empty_dir, contextlib.chdir(_empty_dir):
-    from rag_processor.core.config import Settings
-Settings.model_config["env_file"] = None
+# #CRITICAL: Data Integrity: Settings reads `.env` from the working directory. A
+# developer's .env must not change what the tests see, here or in the processes
+# the tests start (the PDF probe runs in one).
+# #VERIFY: set before anything imports the app; children inherit the environment.
+os.environ["RAG_PROCESSOR_ENV_FILE"] = ""
 
 # ============================================================================
 # Test Fixture Paths

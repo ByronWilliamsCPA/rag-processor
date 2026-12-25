@@ -15,7 +15,8 @@ and their validation are defined in `src/rag_processor/core/config.py`.
 ## Where values come from
 
 1. Environment variables. They always win.
-2. A `.env` file in the directory the process starts in. Copy `.env.example` to `.env` to begin.
+2. A `.env` file in the directory the process starts in. Copy `.env.example` to `.env` to begin. The environment
+   variable `RAG_PROCESSOR_ENV_FILE` names a different file; set it to an empty value to read none.
 3. The defaults below.
 
 A name without the prefix, such as `LOG_LEVEL`, has no effect on the application itself. Docker Compose reads those
@@ -76,7 +77,8 @@ listed. Requests without an `Origin` header, such as from `curl`, are not affect
 | `RAG_PROCESSOR_REDIS_PORT` | Redis port | `6379` |
 | `RAG_PROCESSOR_REDIS_PASSWORD` | Redis password | empty |
 | `RAG_PROCESSOR_REDIS_DB` | Redis database number, 0 to 15 | `0` |
-| `RAG_PROCESSOR_JOB_RETENTION_DAYS` | Days Redis keeps batch and job data after its last change. `0` keeps it forever. Uploaded files are not deleted | `7` |
+| `RAG_PROCESSOR_JOB_RETENTION_DAYS` | Days Redis keeps batch and job data after its last change. `0` keeps it forever. The API and worker need the same value | `7` |
+| `RAG_PROCESSOR_FILE_RETENTION_DAYS` | Delete the files and results of finished work this many days old, once its records have expired. Deleted files cannot be recovered. `0` keeps them | `0` |
 | `RAG_PROCESSOR_STALE_JOB_SWEEP_INTERVAL_SECONDS` | How often the API marks jobs failed whose worker died. At least `5` | `60` |
 | `RAG_PROCESSOR_READINESS_REQUIRE_REDIS` | Let `/health/ready` return 503 when Redis is down | `false` |
 
@@ -160,6 +162,7 @@ or in your shell:
 | `JSON_LOGS` | JSON logs. Always on in production | `false` |
 | `REDIS_PASSWORD` | Redis password. Required in production | `redispassword` |
 | `ENQUEUE_ENABLED` | Queue uploads for the worker | `true` |
+| `RAG_PROCESSOR_FILE_RETENTION_DAYS`, `RAG_PROCESSOR_JOB_RETENTION_DAYS` | Passed on under their own names; see [Queue and Redis](#queue-and-redis) | `0`, `7` |
 | `CLOUDFLARE_ENABLED` | Authentication. Always on in production | `false` |
 | `CLOUDFLARE_TEAM_DOMAIN`, `CLOUDFLARE_AUDIENCE_TAG` | Cloudflare Access. Required in production | empty |
 | `CORS_ALLOWED_ORIGINS` | Trusted origins in production, as a JSON array | `[]` |

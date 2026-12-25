@@ -6,6 +6,7 @@ Pydantic-settings handles the parsing and validation.
 
 from __future__ import annotations
 
+import os
 from typing import Literal
 
 from pydantic import Field, IPvAnyNetwork
@@ -59,7 +60,9 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(
         env_prefix="rag_processor_",
-        env_file=".env",
+        # RAG_PROCESSOR_ENV_FILE names another file; empty reads none. It is an
+        # environment variable so that child processes follow it too.
+        env_file=os.environ.get("RAG_PROCESSOR_ENV_FILE", ".env"),
         case_sensitive=False,
         extra="ignore",
     )

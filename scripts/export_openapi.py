@@ -86,6 +86,8 @@ def build_schema() -> dict[str, object]:
     # #VERIFY: Confirm this script is only invoked from CI / local dev tooling.
     os.environ.setdefault("RAG_PROCESSOR_CLOUDFLARE_ENABLED", "false")
     os.environ.setdefault("RAG_PROCESSOR_RATE_LIMITING_ENABLED", "false")
+    # The committed document must not depend on a developer's .env file.
+    os.environ["RAG_PROCESSOR_ENV_FILE"] = ""
 
     # Import after the environment is configured.
     from rag_processor.auth.cloudflare import CloudflareAuthMiddleware
