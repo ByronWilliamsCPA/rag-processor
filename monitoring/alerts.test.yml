@@ -38,8 +38,8 @@ tests:
   - name: One of several workers stops
     interval: 1m
     input_series:
-      # The priority worker is gone from minute 3 on; general workers carry on.
-      - series: 'rag_processor_workers_lost{queues="high", instance="a", job="rag-processor"}'
+      # The priority worker is gone from minute 3 on; the other workers carry on.
+      - series: 'rag_processor_workers_lost{queues="high,recordings-high", instance="a", job="rag-processor"}'
         values: "0x2 1x20"
       - series: 'rag_processor_workers_lost{queues="high,default,low", instance="a", job="rag-processor"}'
         values: "0x23"
@@ -54,10 +54,52 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: warning
-              queues: high
+              queues: high,recordings-high
             exp_annotations:
-              summary: "1 worker(s) for the queues high stopped without being told to."
+              summary: "1 worker(s) for the queues high,recordings-high stopped without being told to."
       # The older alert stays quiet, because the queue still has workers.
       - eval_time: 20m
         alertname: RagProcessorQueueHasNoWorker
         exp_alerts: []
+
+  - name: Only workers that leave recordings alone are left
+    interval: 1m
+    input_series:
+      # From minute 3 on, documents still have a worker and recordings have none.
+      - series: 'rag_processor_queue_workers{queue="default", instance="a", job="rag-processor"}'
+        values: "3x2 1x20"
+      - series: 'rag_processor_queue_workers{queue="recordings-default", instance="a", job="rag-processor"}'
+        values: "2x2 0x20"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: RagProcessorQueueHasNoWorker
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: RagProcessorQueueHasNoWorker
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              queue: recordings-default
+            exp_annotations:
+              summary: "No worker takes jobs from the recordings-default queue."
+
+  - name: A recording that waits
+    interval: 1m
+    input_series:
+      # A minute older every minute, past 15 minutes from minute 16.
+      - series: 'rag_processor_queue_oldest_job_age_seconds{queue="recordings-default", instance="a", job="rag-processor"}'
+        values: "0+60x30"
+      - series: 'rag_processor_queue_oldest_job_age_seconds{queue="default", instance="a", job="rag-processor"}'
+        values: "0x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: RagProcessorQueueBacklog
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: RagProcessorQueueBacklog
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              queue: recordings-default
+            exp_annotations:
+              summary: "A job in the recordings-default queue has waited over 15 minutes."
