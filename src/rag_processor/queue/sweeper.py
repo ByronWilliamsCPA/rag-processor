@@ -1,4 +1,4 @@
-"""Periodic recovery of jobs whose worker died.
+"""Periodic housekeeping: recover jobs whose worker died and remove old files.
 
 The gateway runs this loop rather than the worker: a crashed or missing worker
 is exactly the case it has to notice.
@@ -7,17 +7,26 @@ is exactly the case it has to notice.
 from __future__ import annotations
 
 import asyncio
+import time
+from typing import TYPE_CHECKING
 
 from redis.exceptions import RedisError
 
 from rag_processor.queue.jobs import fail_stale_jobs
+from rag_processor.queue.retention import remove_expired_files
 from rag_processor.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = get_logger(__name__)
 
+# Retention is counted in days, so looking once an hour is plenty.
+CLEANUP_INTERVAL_SECONDS = 3600
+
 
 class StaleJobSweeper:
-    """Runs :func:`fail_stale_jobs` on a fixed interval.
+    """Runs :func:`fail_stale_jobs` on a fixed interval, and hourly file removal.
 
     Args:
         interval_seconds (float): Seconds between runs.
@@ -42,15 +51,35 @@ class StaleJobSweeper:
 
     async def _run(self) -> None:
         """Sweep until cancelled, whatever a single run does."""
+        next_cleanup = 0.0
         while True:
-            try:
-                recovered = await asyncio.to_thread(fail_stale_jobs)
-            except (RedisError, OSError) as exc:
-                logger.warning("Stale job sweep failed; will retry", error=str(exc))
-            except Exception:
-                # Nothing restarts this task, so an error must not end it.
-                logger.exception("Stale job sweep hit an unexpected error")
-            else:
-                if recovered:
-                    logger.warning("Recovered stale jobs", count=recovered)
+            await self._attempt(
+                fail_stale_jobs, "Stale job sweep", "Recovered stale jobs"
+            )
+            if time.monotonic() >= next_cleanup:
+                next_cleanup = time.monotonic() + CLEANUP_INTERVAL_SECONDS
+                await self._attempt(
+                    remove_expired_files, "File cleanup", "Deleted expired files"
+                )
             await asyncio.sleep(self._interval)
+
+    async def _attempt(
+        self, task: Callable[[], int], name: str, done_message: str
+    ) -> None:
+        """Run one housekeeping task off the event loop and report on it.
+
+        Args:
+            task (Callable[[], int]): Returns how many things it dealt with.
+            name (str): What to call the task if it fails.
+            done_message (str): What to log if it dealt with anything.
+        """
+        try:
+            count = await asyncio.to_thread(task)
+        except (RedisError, OSError) as exc:
+            logger.warning("Housekeeping failed; will retry", task=name, error=str(exc))
+        except Exception:
+            # Nothing restarts this loop, so an error must not end it.
+            logger.exception("Housekeeping hit an unexpected error", task=name)
+        else:
+            if count:
+                logger.warning(done_message, count=count)

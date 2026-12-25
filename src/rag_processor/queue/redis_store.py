@@ -496,6 +496,33 @@ class RedisStore:
         # that polls does not see rows jump around.
         return sorted(jobs, key=lambda job: (job.created_at, str(job.job_id)))
 
+    def batch_exists(self, batch_id: UUID | str) -> bool:
+        """Tell whether a batch still has a record.
+
+        Args:
+            batch_id (UUID | str): Batch identifier.
+
+        Returns:
+            bool: False once the record has expired or been deleted.
+        """
+        return bool(self._redis.exists(f"{BATCH_KEY_PREFIX}{batch_id}"))
+
+    def result_folders(self) -> set[str]:
+        """Collect the result folders that job records still refer to.
+
+        Returns:
+            set[str]: Names of folders directly inside the result directory.
+        """
+        folders: set[str] = set()
+        for key in self._redis.scan_iter(match=f"{JOB_KEY_PREFIX}*", count=500):
+            # A job's own key has one colon; keys that hang off it have more.
+            if str(key).count(":") != 1:
+                continue
+            result_path = _hget_optional(self._redis, str(key), "result_path")
+            if result_path:
+                folders.add(result_path.split("/", 1)[0])
+        return folders
+
     def get_batches_by_email(self, email: str) -> list[Batch]:
         """List the batches that were uploaded under an email address.
 

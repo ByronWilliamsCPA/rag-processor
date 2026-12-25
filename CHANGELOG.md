@@ -149,6 +149,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **storage**: `RAG_PROCESSOR_FILE_RETENTION_DAYS` deletes uploaded files and results once they are that old and their
+  records have expired. It is off by default (0), so nothing is deleted until you set it. Until now files were never
+  removed.
 - **api**: `GET /api/v1/batch` lists the user's batches, newest first, with `status`, `limit` and `offset`.
 - **api**: results can be downloaded per file (`GET /api/v1/batch/job/{job_id}/result`) or per batch as a ZIP
   (`GET /api/v1/batch/{batch_id}/results`). Job responses include `has_result`. Batches uploaded before this release

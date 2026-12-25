@@ -42,6 +42,8 @@ services:
 
       # Persistence/enqueue is enabled because this stack runs an RQ worker.
       RAG_PROCESSOR_ENQUEUE_ENABLED: ${ENQUEUE_ENABLED:-true}
+      # Off (0) unless set in .env. Deletes old files for good; see .env.example.
+      RAG_PROCESSOR_FILE_RETENTION_DAYS: ${RAG_PROCESSOR_FILE_RETENTION_DAYS:-0}
 
       # Sentry (error tracking)
       # SENTRY_DSN: ${SENTRY_DSN:-}

@@ -29,6 +29,7 @@ class Settings(BaseSettings):
         cors_allowed_origins (list[str]): Allowed CORS origins list.
         enqueue_enabled (bool): Enable background processing via Redis/RQ.
         job_retention_days (int): Days to keep batch, job and event data in Redis (0 keeps it forever).
+        file_retention_days (int): Days before the files of expired batches are deleted (0 keeps them).
         stale_job_sweep_interval_seconds (int): Seconds between checks for jobs whose worker died.
         rate_limiting_enabled (bool): Enable rate limiting middleware.
         rate_limit_rpm (int): Rate limit requests per minute per IP.
@@ -141,7 +142,16 @@ class Settings(BaseSettings):
         ge=0,
         description=(
             "Days to keep batch, job and event data in Redis, counted from the "
-            "last update. 0 keeps it forever. Uploaded files are not deleted."
+            "last update. 0 keeps it forever. See file_retention_days for files."
+        ),
+    )
+    file_retention_days: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Delete uploaded files and results that are at least this many days "
+            "old and whose records have expired (see job_retention_days). 0, the "
+            "default, keeps files forever. Only runs when enqueue_enabled is true."
         ),
     )
     stale_job_sweep_interval_seconds: int = Field(
