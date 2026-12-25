@@ -110,6 +110,34 @@ Not noticed this way:
 - A worker that crashes and is started again straight away, over and over. Look at its restart count.
 - A worker that never started, so never signed on, for example a new replica that fails at startup.
 
+## Time estimates
+
+`GET /api/v1/batch/{batch_id}` gives an unfinished batch a `time_remaining` range in seconds, which the status page
+shows. It is null when it cannot be said honestly. The code is `src/rag_processor/queue/estimate.py`.
+
+It is based on:
+
+- **Run times.** Workers note how long each successful run took, by pipeline and file type (`eta:runs:*` in Redis,
+  the latest 20 of each, for up to 7 days). A file is compared with runs of files from half to twice its size, and at
+  least 5 are needed. The range is their 10th to 90th percentile.
+- **The queues.** The first 200 entries of each queue.
+- **The workers.** Those heard from in the last 90 seconds, with the queues each takes from and the job it is on.
+
+The queues are played forward from there: each worker takes the next job of its first queue that has one. This
+assumes first-in, first-out queues, one job at a time per worker, workers that prefer their queues in the order they
+list them (RQ's default worker does), and that nothing further is uploaded. Which jobs go to which queue, and how many
+workers serve each, is read from Redis, so it holds for other queue layouts. A new queue must be added to
+`QueueClient`, or batches in it get no estimate.
+
+There is no estimate if any job between the batch and its end lacks a duration: fewer than 5 comparable runs; runs
+whose long ones take over twice as long as the short ones (and more than 2 seconds longer); a pipeline whose last run
+failed for a reason other than the file, until one succeeds (`eta:failing:*`); a running job over its usual time; a
+file of the batch that no queue holds and no live worker is on; a queue ahead of the batch with 200 entries or more;
+or more than 200 unfinished files in the batch. One such job on a worker that also serves the batch's queue is enough,
+even if other workers are free.
+
+The run times say nothing about the load on a service. If it slows down, estimates lag until new runs are recorded.
+
 ## Restarts and failures
 
 | What happens | Effect | What to do |

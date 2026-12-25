@@ -144,6 +144,31 @@ processed, both update by themselves and say "Updating live." or "Checking for u
 regularly." With several batches open, each is updated less often, so that the page stays
 within the server's request limit.
 
+### Time left
+
+While a batch is unfinished, the panel may say how long it still needs, for example "About 3 to
+5 minutes left, judging by similar files processed recently." It is a range, not a promise. It is
+worked out from:
+
+- how long recent files of the same type and similar size took;
+- what is waiting in the queue before your files;
+- how many workers are there to take them.
+
+It assumes that nothing further is uploaded. A file of high priority that someone uploads after
+yours can push your time back.
+
+Often there is no estimate at all. That is deliberate: none is shown rather than a doubtful one.
+For example:
+
+- fewer than five files like one of those waiting (yours or ahead of yours) were processed in the
+  last week;
+- files like it took very different times, as recordings of different length do;
+- a file is taking longer than usual, or the processing service just failed;
+- a worker stopped, or no worker is running;
+- very many files are waiting ahead of yours.
+
+No estimate does not mean that something is wrong.
+
 ### File status
 
 | Status | Symbol | Meaning | What to do |
