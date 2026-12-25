@@ -178,9 +178,10 @@ export RAG_PROCESSOR_CLOUDFLARE_ENABLED=false RAG_PROCESSOR_UPLOAD_DIR=output/up
 uv run uvicorn rag_processor.main:app --reload --port 8000
 ```
 
-Without `RAG_PROCESSOR_CLOUDFLARE_ENABLED=false` every request needs a Cloudflare Access token. Run this way, the API
-validates and stores uploads but does not queue them, and it starts without Redis after a few seconds of retries. The
-settings can also go in `.env`; see the [configuration guide](docs/guides/configuration.md).
+Authentication is on by default: without `RAG_PROCESSOR_CLOUDFLARE_ENABLED=false` the API does not start unless the
+Cloudflare team domain and audience tag are set. Run this way, the API validates and stores uploads but does not queue
+them, and it starts without Redis after a few seconds of retries. The settings can also go in `.env`; see the
+[configuration guide](docs/guides/configuration.md).
 
 **Frontend Development (with hot reload):**
 
