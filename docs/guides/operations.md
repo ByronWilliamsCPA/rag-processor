@@ -90,6 +90,9 @@ the service again, so whatever one run of the service costs is spent again.
 As a last resort the gateway fails any job that has not reported back within its time limit plus two minutes (just over
 two hours for a transcription).
 
+Keep the clocks of all machines that run workers in step (NTP). A worker whose clock is a few minutes ahead of another's
+can take that one's running job for abandoned, which then fails with `worker_lost`.
+
 Never run `docker compose down -v` on data you want to keep: `-v` deletes the volumes.
 
 ## Backup and restore

@@ -161,8 +161,9 @@ def enqueue_batch_jobs(batch: Batch, jobs: list[Job]) -> list[str]:
     The batch, its jobs and their queue entries are written in one Redis
     transaction, so a process that dies on the way leaves all of them or none. If
     the call fails and Redis may have stored them all the same (the reply was
-    lost), they are removed again before re-raising, so a caller never observes a
-    batch it was told had failed.
+    lost), they are removed again before re-raising. That needs Redis back at
+    once: if it stays away, the batch remains, although the caller was told it
+    failed.
 
     Args:
         batch (Batch): Parent batch.
