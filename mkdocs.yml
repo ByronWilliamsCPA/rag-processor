@@ -183,6 +183,8 @@ nav:
 
   - Project:
       - Roadmap: project/roadmap.md
+      - Project Plan: planning/PROJECT-PLAN.md
+      - Technical Spec: planning/tech-spec.md
       - Changelog: project/changelog.md
       - License: project/license.md
 

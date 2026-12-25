@@ -11,47 +11,19 @@ tags:
 
 Development roadmap for RAG Processor.
 
-## Current Version
+The roadmap is kept with the other planning documents, so that there is one version of it:
 
-**v0.1.0** - Initial release
+- [Project plan](../planning/PROJECT-PLAN.md): what is built, what is next, and open decisions
+- [Development roadmap](../planning/roadmap.md): order of work and user stories
+- [Project vision](../planning/project-vision.md): problem, scope and success metrics
+- [Technical spec](../planning/tech-spec.md): architecture, API and data model
 
-## Planned Features
+## Releases
 
-### Phase 1: Foundation
-
-- [x] Core project structure
-- [x] Type-safe configuration
-- [x] Structured logging
-- [x] Test infrastructure
-
-### Phase 2: Enhancement
-
-- [ ] Additional features (TBD)
-- [ ] Performance optimizations
-- [ ] Extended documentation
-
-### Phase 3: Production Ready
-
-- [ ] Stability improvements
-- [ ] Security hardening
-- [ ] Production deployment guides
-
-## Release Schedule
-
-Releases follow [Semantic Versioning](https://semver.org/):
-
-- **Major** (x.0.0): Breaking changes
-- **Minor** (0.x.0): New features
-- **Patch** (0.0.x): Bug fixes
+Releases follow [Semantic Versioning](https://semver.org/) and are listed on the
+[releases page](https://github.com/ByronWilliamsCPA/rag-processor/releases). Changes that are not released yet are under
+"Unreleased" in `CHANGELOG.md`.
 
 ## Contributing
 
 See the [Contributing Guide](../development/contributing.md) to help shape the roadmap.
-
-## Detailed Planning
-
-For detailed project planning documents, see:
-
-- [Project Vision](../planning/project-vision.md)
-- [Technical Spec](../planning/tech-spec.md)
-- [Development Roadmap](../planning/roadmap.md)

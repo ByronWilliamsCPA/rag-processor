@@ -12,18 +12,21 @@ component: Strategy
 source: "Derived from roadmap.md Phase 0"
 ---
 
+> **Historical.** This page records how the work was planned in December 2025. Its status marks and checklists were not
+> kept up to date. For what is built and what is next, see the [project plan](./PROJECT-PLAN.md).
+
 <!-- markdownlint-disable MD024 -->
 
 > **Phase Duration**: Week 1 (5 working days, 40 hours)
 > **Branch**: `feat/phase-0-foundation`
-> **Status**: Planned
+> **Status**: Historical
 > **Updated**: 2025-12-05
 
 ## Overview
 
 Establish development environment, Docker Compose infrastructure, and CI/CD pipeline to enable rapid feature development in subsequent phases.
 
-**Parent Plan**: [PROJECT-PLAN.md](./PROJECT-PLAN.md#phase-0-foundation-week-1)
+**Parent Plan**: [PROJECT-PLAN.md](./PROJECT-PLAN.md)
 
 ## Phase Objectives
 
@@ -504,6 +507,6 @@ After Phase 0 completion:
 ## Related Documents
 
 - [PROJECT-PLAN.md](./PROJECT-PLAN.md): Overall project plan
-- [Tech Spec](./tech-spec.md#deployment): Docker Compose specification
+- [Tech Spec](./tech-spec.md#9-deployment): Docker Compose specification
 - [ADR-001](./adr/adr-001-react-fastapi-architecture.md): Architecture decisions
-- [Roadmap](./roadmap.md#phase-0-foundation-week-1): Phase overview
+- [Roadmap](./roadmap.md): Phase overview

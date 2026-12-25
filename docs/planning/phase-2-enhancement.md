@@ -12,6 +12,9 @@ component: Strategy
 source: "Derived from roadmap.md Phase 2"
 ---
 
+> **Historical.** This page records how the work was planned in December 2025. Its status marks and checklists were not
+> kept up to date. For what is built and what is next, see the [project plan](./PROJECT-PLAN.md).
+
 > **Superseded (vector-store handoff):** Ingest does not hand off to vector stores. The pipeline ends at chunks;
 > embedding, vector storage and search belong to downstream applications (owner decision D-31). The
 > `target_vector_store` field, vector store registration and handoff described below were removed or are no longer
@@ -21,14 +24,14 @@ source: "Derived from roadmap.md Phase 2"
 
 > **Phase Duration**: Week 5 (5 working days, 40 hours)
 > **Branch**: `feat/phase-2-enhancement`
-> **Status**: Planned
+> **Status**: Historical
 > **Updated**: 2025-12-05
 
 ## Overview
 
 Add vector storage handoff integration and improve user experience with result download and batch management features.
 
-**Parent Plan**: [PROJECT-PLAN.md](./PROJECT-PLAN.md#phase-2-enhancement-week-5)
+**Parent Plan**: [PROJECT-PLAN.md](./PROJECT-PLAN.md)
 
 ## Phase Objectives
 
@@ -483,6 +486,6 @@ After Phase 2:
 ## Related Documents
 
 - [PROJECT-PLAN.md](./PROJECT-PLAN.md): Overall project plan
-- [Roadmap](./roadmap.md#phase-2-enhancement-week-5): Phase overview
+- [Roadmap](./roadmap.md): Phase overview
 - [Tech Spec](./tech-spec.md): API specifications
 - [ADR-001](./adr/adr-001-react-fastapi-architecture.md): Vector storage interface

@@ -15,20 +15,20 @@ This directory contains the essential planning documents for RAG Processor.
 
 ## Quick Start
 
-The planning documents already exist. Start with [project-vision.md](./project-vision.md) and
-[tech-spec.md](./tech-spec.md), then use [PROJECT-PLAN.md](./PROJECT-PLAN.md) and [roadmap.md](./roadmap.md) for
-sequencing. For where the code stands against the Foundry pipeline, see the
+Start with [PROJECT-PLAN.md](./PROJECT-PLAN.md). It says what is built, what is next, and which decisions are open. For
+where the code stands against the Foundry pipeline, see the
 [Level 1 architecture](../architecture/diagrams/level-1/index.md).
 
 ## Documents
 
 | Document | Purpose | Status |
 |----------|---------|--------|
-| [project-vision.md](./project-vision.md) | What & Why | Generated |
-| [tech-spec.md](./tech-spec.md) | How to build | Generated |
-| [roadmap.md](./roadmap.md) | Implementation plan | Generated |
-| [adr/](./adr/) | Architecture decisions | Generated (ADR-001) |
-| [PROJECT-PLAN.md](./PROJECT-PLAN.md) | Synthesized plan | Generated |
+| [PROJECT-PLAN.md](./PROJECT-PLAN.md) | Status, backlog, risks and open decisions | Maintained |
+| [roadmap.md](./roadmap.md) | Order of work and user stories | Maintained |
+| [project-vision.md](./project-vision.md) | What and why | Maintained |
+| [tech-spec.md](./tech-spec.md) | How it is built | Maintained |
+| [adr/](./adr/README.md) | Architecture decisions | ADR-001 |
+| `phase-*.md`, `sprint-1-implementation-plan.md` | First plan, December 2025 | Historical |
 
 ## Using Documents During Development
 
@@ -47,8 +47,8 @@ Then implement [feature].
 
 ```text
 Review this code against:
-- tech-spec.md section 6 (security)
-- adr/adr-002-*.md (relevant decision)
+- tech-spec.md section 5 (security)
+- adr/adr-001-*.md (relevant decision)
 
 Flag any violations.
 ```
@@ -57,7 +57,7 @@ Flag any violations.
 
 Update documents when:
 
-- **Roadmap**: After completing tasks
+- **Project plan**: In the pull request that changes what is true
 - **ADR**: When making architectural decisions
 - **Tech Spec**: When architecture changes
 - **PVS**: When scope changes
