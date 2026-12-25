@@ -5,7 +5,8 @@ exceptions and ERROR log entries. Without a DSN nothing is imported or sent.
 
 Uploaded documents are confidential and requests carry access tokens, so events
 never contain request bodies, query strings, local variables or any header
-outside a short allowlist.
+outside a short allowlist. Log lines are reduced to their event name and a few
+IDs, e-mail addresses are masked, and a text that names a file is withheld.
 
 Environment variables:
     SENTRY_DSN: Project DSN; enables reporting.
@@ -17,10 +18,14 @@ Environment variables:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
-from typing import TYPE_CHECKING
+import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any, cast
 
 from rag_processor import __version__
 from rag_processor.core.config import settings
@@ -32,6 +37,8 @@ from rag_processor.middleware.security import (
 from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from sentry_sdk.types import Breadcrumb, BreadcrumbHint, Event, Hint
 
 logger = get_logger(__name__)
@@ -40,6 +47,40 @@ _DEFAULT_SAMPLE_RATE = 0.1
 
 # Terminal color codes, which the console log format puts into every message.
 _ANSI_CODE = re.compile(r"\x1b\[[0-9;]*m")
+
+# An e-mail address, with or without a dot in the host part (dev@localhost).
+_EMAIL = re.compile(r"[\w.+%-]+@[\w-]+(?:\.[\w-]+)*")
+
+# The last part of a path or sentence that ends like a file a user can upload.
+# Group 1 is what precedes the extension.
+_FILE_NAME = re.compile(
+    r"(?i)([^\s'\"/\\:=()\[\]<>,;{}]+)\.(?:pdf|png|jpe?g|gif|webp|tiff?|bmp|heic|mp3"
+    r"|wav|m4[av]|mp4|og[ga]|opus|flac|aac|webm|mov|avi|mkv|docx?|xlsx?|pptx?"
+    r"|od[tsp]|rtf|txt|md|csv|zip)(?![\w-])"
+)
+
+# Names this service gives: uploads and results are called after their job.
+_OUR_NAME = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+_EMAIL_MASK = "[email]"
+_VALUE_MASK = "[redacted]"
+_WITHHELD = "[withheld: it named a file]"
+
+# Starts every rendered traceback, in either log format.
+_TRACEBACK = "Traceback (most recent call last)"
+
+# Where the key=value pairs of a structured console line begin.
+_FIRST_PAIR = re.compile(r"\s+[A-Za-z_]\w*=")
+
+# Fields of a structured log line that hold only IDs and fixed words.
+_SAFE_FIELDS = ("job_id", "batch_id", "error_code", "pipeline", "status", "queue")
+_SAFE_PAIR = re.compile(rf"\b({'|'.join(_SAFE_FIELDS)})=([\w.-]+)")
+
+# Values that must not leave the process while the current work runs.
+_PERSONAL: ContextVar[tuple[str, ...]] = ContextVar("sentry_personal", default=())
+
+# Shorter values would blank out ordinary words.
+_MIN_PERSONAL_LENGTH = 3
 
 # Request headers that help to diagnose an error and identify nobody.
 _REPORTED_HEADERS = frozenset(
@@ -55,7 +96,7 @@ _REPORTED_HEADERS = frozenset(
 )
 
 
-def init_sentry() -> bool:
+def init_sentry(component: str | None = None) -> bool:
     """Start error reporting if ``SENTRY_DSN`` is set.
 
     Call this before the application or the worker is created: the integrations
@@ -64,6 +105,10 @@ def init_sentry() -> bool:
     # #ASSUME: External Resources: sentry-sdk is an optional extra, and a
     # configured DSN without it would silently report nothing.
     # #VERIFY: log a warning when the DSN is set but the SDK is missing.
+
+    Args:
+        component (str | None): Which process this is, sent as the ``component``
+            tag of every event.
 
     Returns:
         bool: True if errors are being reported. False without a DSN, without
@@ -127,6 +172,8 @@ def init_sentry() -> bool:
     # The handler for unhandled exceptions logs one line about an exception that
     # the integrations report with its traceback.
     ignore_logger(handle_unexpected_error.__module__)
+    if component:
+        sentry_sdk.get_global_scope().set_tag("component", component)
     logger.info(
         "Sentry enabled",
         environment=environment,
@@ -165,8 +212,160 @@ def _sample_rate(variable: str) -> float:
     return _DEFAULT_SAMPLE_RATE
 
 
+@contextmanager
+def redacting(*values: str | None) -> Generator[None]:
+    """Keep these values out of everything reported inside the block.
+
+    For personal data that no pattern can recognize, such as a file name without
+    an extension.
+
+    Args:
+        *values (str | None): Values to mask, for example the uploader's file
+            name. None and very short values are ignored.
+
+    Yields:
+        None: While the values are masked.
+    """
+    kept = [v for v in values if v and len(v) >= _MIN_PERSONAL_LENGTH]
+    # Longest first, so that a file name is masked before its stem.
+    token = _PERSONAL.set(
+        tuple(sorted({*_PERSONAL.get(), *kept}, key=len, reverse=True))
+    )
+    try:
+        yield
+    finally:
+        _PERSONAL.reset(token)
+
+
+def _redact_text(text: str) -> str:
+    """Remove personal data from a text that goes into a report.
+
+    # #CRITICAL: Security: exception messages and log lines can quote the file
+    # name or e-mail address of a user.
+    # #VERIFY: a file name may hold spaces, so no part of a text that names a
+    # file can be trusted; the whole text is withheld. Names this service gave
+    # (a job ID) are kept.
+
+    Args:
+        text (str): The text.
+
+    Returns:
+        str: The text with registered values and e-mail addresses masked, or a
+        fixed note if it names a user's file.
+    """
+    for value in _PERSONAL.get():
+        text = re.sub(rf"(?<!\w){re.escape(value)}(?!\w)", _VALUE_MASK, text)
+    text = _EMAIL.sub(_EMAIL_MASK, text)
+    for name in _FILE_NAME.finditer(text):
+        if not _OUR_NAME.fullmatch(name.group(1)):
+            return _WITHHELD
+    return text
+
+
+def _redacted(value: object) -> object:
+    """Apply :func:`_redact_text` to every string in a nested structure.
+
+    Args:
+        value (object): A string, mapping, sequence or other value.
+
+    Returns:
+        object: A copy with the strings redacted.
+    """
+    if isinstance(value, str):
+        return _redact_text(value)
+    if isinstance(value, dict):
+        return {
+            key: _redacted(item)
+            for key, item in cast("dict[object, object]", value).items()
+        }
+    if isinstance(value, list | tuple):
+        return [_redacted(item) for item in cast("list[object]", value)]
+    return value
+
+
+def _log_summary(message: str) -> str:
+    """Reduce a log line to its event name and the IDs it carries.
+
+    The fields of a structured line hold whatever the caller logged, e-mail
+    addresses and file names included, and the line of a logged exception repeats
+    the exception text. Only the event name and a few known fields are kept.
+
+    Args:
+        message (str): The rendered log line, JSON or console format.
+
+    Returns:
+        str: The reduced, redacted line.
+    """
+    text = _ANSI_CODE.sub("", message)
+    fields: dict[str, object] = {}
+    record: object = None
+    if text.startswith("{"):
+        try:
+            record = json.loads(text)
+        except ValueError:
+            record = None
+    if isinstance(record, dict) and "event" in record:
+        line = cast("dict[str, object]", record)
+        name = str(line["event"])
+        fields = {key: line[key] for key in _SAFE_FIELDS if key in line}
+    else:
+        first_line = text.split("\n", 1)[0]
+        name = _FIRST_PAIR.split(first_line, maxsplit=1)[0].rstrip()
+        fields = dict(_SAFE_PAIR.findall(first_line))
+    summary = " ".join([name, *(f"{key}={value}" for key, value in fields.items())])
+    return _redact_text(summary)
+
+
+def _attach_logged_exception(event: Event, record: logging.LogRecord) -> None:
+    """Give the report of a logged exception its traceback.
+
+    structlog renders the traceback into the message and passes no exception on,
+    so the SDK sees none, and only the first line of the message is kept. The log
+    call runs inside the ``except`` block, where the exception is still current.
+
+    Args:
+        event (Event): The event made from the log record, changed in place.
+        record (logging.LogRecord): The record.
+    """
+    current = sys.exc_info()
+    if current[1] is None or _TRACEBACK not in record.getMessage():
+        return
+    import sentry_sdk
+    from sentry_sdk.utils import event_from_exception
+
+    options = sentry_sdk.get_client().options
+    reported, _ = event_from_exception(current, client_options=options)
+    exception = reported.get("exception")
+    if exception is not None:
+        event["exception"] = exception
+
+
+def _scrub_texts(event: Event, record: logging.LogRecord | None) -> None:
+    """Remove personal data from the free text of an event.
+
+    Args:
+        event (Event): The event, changed in place.
+        record (logging.LogRecord | None): The log record it was made from.
+    """
+    data = cast("dict[str, Any]", event)
+    exceptions = data.get("exception")
+    if isinstance(exceptions, dict):
+        for value in cast("list[dict[str, Any]]", exceptions.get("values") or []):
+            if isinstance(value.get("value"), str):
+                value["value"] = _redact_text(value["value"])
+    if "logentry" in data:
+        entry = cast("dict[str, Any]", data["logentry"])
+        line = record.getMessage() if record else str(entry.get("message", ""))
+        # Parameters and the formatted line would repeat what is left out.
+        data["logentry"] = {"message": _log_summary(line)}
+    for key in ("message", "extra", "tags", "spans"):
+        if key in data:
+            data[key] = _redacted(data[key])
+    data.pop("user", None)
+
+
 def scrub_event(event: Event, hint: Hint) -> Event:
-    """Reduce the request data of an event and make it findable and readable.
+    """Reduce the data of an event and make it findable and readable.
 
     # #CRITICAL: Security: requests carry the Access JWT in a header or cookie
     # and, for WebSockets, in the query string. Sentry's own filter does not know
@@ -179,11 +378,14 @@ def scrub_event(event: Event, hint: Hint) -> Event:
         hint (Hint): Context from the SDK: the exception or the log record.
 
     Returns:
-        Event: The event without bodies, query strings, cookies and credentials.
+        Event: The event without bodies, query strings, cookies, credentials,
+        e-mail addresses and file names.
     """
     request = event.get("request")
     if request is not None:
-        safe = {key: request[key] for key in ("method", "url") if key in request}
+        safe = {
+            key: _redacted(request[key]) for key in ("method", "url") if key in request
+        }
         headers = request.get("headers")
         if isinstance(headers, dict):
             safe["headers"] = {
@@ -205,13 +407,11 @@ def scrub_event(event: Event, hint: Hint) -> Event:
     if record is not None and "exception" not in event:
         event["fingerprint"] = [record.name, record.funcName, str(record.lineno)]
 
-    # Sentry titles an issue with the message; color codes make it unreadable.
-    entry = event.get("logentry")
-    if entry is not None:
-        event["logentry"] = {
-            key: _ANSI_CODE.sub("", value) if isinstance(value, str) else value
-            for key, value in entry.items()
-        }
+    if record is not None and not event.get("exception"):
+        _attach_logged_exception(event, record)
+    # Sentry titles an issue with the message, which has to be readable and free
+    # of personal data.
+    _scrub_texts(event, record)
     return event
 
 
@@ -239,7 +439,7 @@ def _noted_correlation_id(hint: Hint) -> str | None:
 def drop_server_breadcrumbs(
     crumb: Breadcrumb, _hint: BreadcrumbHint
 ) -> Breadcrumb | None:
-    """Keep the web server's own log lines out of the breadcrumbs.
+    """Keep the web server's lines and all personal data out of the breadcrumbs.
 
     Uvicorn logs the full request path, and the query string of a WebSocket
     upgrade holds the access token.
@@ -249,11 +449,15 @@ def drop_server_breadcrumbs(
         _hint (BreadcrumbHint): Context from the SDK (unused).
 
     Returns:
-        Breadcrumb | None: The breadcrumb without color codes, or None to drop it.
+        Breadcrumb | None: The breadcrumb with its texts reduced, or None to drop
+        it.
     """
     if str(crumb.get("category", "")).startswith("uvicorn"):
         return None
     message = crumb.get("message")
     if isinstance(message, str):
-        crumb["message"] = _ANSI_CODE.sub("", message)
+        crumb["message"] = _log_summary(message)
+    if "data" in crumb:
+        # The data of a log line is whatever the caller attached to it.
+        crumb["data"] = {} if crumb.get("type") == "log" else _redacted(crumb["data"])
     return crumb

@@ -352,7 +352,7 @@ def create_app() -> FastAPI:
         FastAPI: A fully configured FastAPI application.
     """
     # First, because the Sentry integrations hook into route registration.
-    init_sentry()
+    init_sentry("api")
     redact_tokens_in_server_logs()
 
     app = FastAPI(

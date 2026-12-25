@@ -1,8 +1,11 @@
 """Worker process: `python -m rag_processor.queue.worker`.
 
-Use this instead of `rq worker`. It applies the application's logging settings,
-refuses to start with a broken pipeline configuration, and reports a job at once
-when its process is killed.
+Use this instead of `rq worker`. It applies the application's logging and error
+reporting settings, refuses to start with a broken pipeline configuration, rides
+out a short Redis outage, and reports a job at once when its process is killed or
+another worker finds it abandoned.
+
+Several workers can run side by side. Each takes one job at a time.
 """
 
 from __future__ import annotations
@@ -10,21 +13,79 @@ from __future__ import annotations
 import argparse
 from typing import TYPE_CHECKING
 
+from redis.backoff import ExponentialBackoff
+from redis.exceptions import RedisError
+from redis.retry import Retry
 from rq import Worker
+from rq.exceptions import AbandonedJobError
 
 from rag_processor.core.config import settings
 from rag_processor.core.pipeline_config import get_pipeline_config
 from rag_processor.core.redis import get_redis_client
+from rag_processor.core.sentry import init_sentry, redacting
 from rag_processor.queue.client import QUEUE_DEFAULT, QUEUE_HIGH, QUEUE_LOW
 from rag_processor.queue.jobs import fail_lost_job
+from rag_processor.queue.redis_store import get_redis_store
 from rag_processor.utils.logging import get_logger, setup_logging
 
 if TYPE_CHECKING:
     from resource import struct_rusage
+    from types import TracebackType
 
     from rq.job import Job as RQJob
+    from rq.queue import Queue
 
 logger = get_logger(__name__)
+
+# In the order a worker takes jobs from them.
+ALL_QUEUES = (QUEUE_HIGH, QUEUE_DEFAULT, QUEUE_LOW)
+
+# A Redis command is retried up to this many times, the pause doubling up to
+# five seconds: about REDIS_OUTAGE_SECONDS in all, which covers a Redis restart.
+REDIS_RETRIES = 20
+REDIS_OUTAGE_SECONDS = 92
+
+# An idle worker says it is alive every WORKER_TTL_SECONDS less 15, and RQ keeps
+# its registration for this plus 60 seconds.
+WORKER_TTL_SECONDS = 60
+
+# How often an idle worker looks for jobs that a dead worker left behind.
+MAINTENANCE_INTERVAL_SECONDS = 60
+
+# #CRITICAL: Concurrency: a running job counts as abandoned once its heartbeat
+# has expired, and it is then marked failed and its result discarded.
+# #VERIFY: a heartbeat is due every 30 seconds and lasts 90 plus this margin,
+# which is longer than the outage a worker survives, so a job that is still
+# running keeps its heartbeat.
+HEARTBEAT_MARGIN_SECONDS = REDIS_OUTAGE_SECONDS
+
+
+def _job_id(rq_job: RQJob) -> str | None:
+    """Return our job ID, the first argument of the RQ job.
+
+    Args:
+        rq_job (RQJob): The RQ job.
+
+    Returns:
+        str | None: The ID, or None if the job has no arguments.
+    """
+    return str(rq_job.args[0]) if rq_job.args else None
+
+
+def _fail_lost(rq_job: RQJob) -> None:
+    """Mark the job behind an RQ job failed, if nothing else has finished it.
+
+    Args:
+        rq_job (RQJob): The RQ job that cannot report a result any more.
+    """
+    try:
+        job_id = _job_id(rq_job)
+        if job_id is not None:
+            fail_lost_job(job_id)
+    except (RedisError, KeyError, ValueError):
+        # #EDGE: External Resources: an error here would stop the whole worker.
+        # #VERIFY: the API's sweeper fails the job once its deadline passes.
+        logger.exception("Could not mark a lost job failed", rq_job_id=rq_job.id)
 
 
 def on_work_horse_killed(
@@ -42,7 +103,117 @@ def on_work_horse_killed(
         _status (int): Exit status of the child, unused.
         _usage (struct_rusage | None): Resource usage of the child, unused.
     """
-    fail_lost_job(str(rq_job.args[0]))
+    # RQ's own line about this is on a logger that error reporting ignores.
+    logger.error(
+        "The process running a job was killed", job_id=_job_id(rq_job) or "unknown"
+    )
+    _fail_lost(rq_job)
+
+
+def on_job_failure(
+    rq_job: RQJob,
+    exc_type: type[BaseException],
+    _exc_value: BaseException,
+    _traceback: TracebackType | None,
+) -> bool:
+    """Mark a job failed when RQ gives up on it.
+
+    The job function records its own outcome, so RQ only gets here when it could
+    not: a worker died and another one found the job abandoned during its
+    maintenance run, or an error escaped the job function. Without this the job
+    would stay `queued` or `processing`.
+
+    Args:
+        rq_job (RQJob): The RQ job. Its first argument is our job ID.
+        exc_type (type[BaseException]): Why RQ gave up.
+        _exc_value (BaseException): The exception, unused.
+        _traceback (TracebackType | None): The traceback, unused.
+
+    Returns:
+        bool: True, so RQ's other handlers run too.
+    """
+    # RQ will run a job that has retries left again.
+    if not rq_job.retries_left:
+        if issubclass(exc_type, AbandonedJobError):
+            logger.error(
+                "A job was abandoned by a worker that stopped",
+                job_id=_job_id(rq_job) or "unknown",
+            )
+        _fail_lost(rq_job)
+    return True
+
+
+def _personal_values(rq_job: RQJob) -> tuple[str, ...]:
+    """Collect what must not appear in an error report about a job.
+
+    Args:
+        rq_job (RQJob): The RQ job about to run.
+
+    Returns:
+        tuple[str, ...]: The file name, its stem and the uploader's e-mail
+        address, as far as they can be read.
+    """
+    job_id = _job_id(rq_job)
+    if job_id is None:
+        return ()
+    try:
+        store = get_redis_store()
+        job = store.get_job(job_id)
+        if job is None:
+            return ()
+        batch = store.get_batch(job.batch_id)
+    except (RedisError, KeyError, ValueError):
+        return ()
+    values = [job.filename, job.filename.rsplit(".", 1)[0]]
+    if batch is not None:
+        values.append(batch.created_by_email)
+    return tuple(values)
+
+
+class PipelineWorker(Worker):
+    """An RQ worker with a heartbeat margin and redacted error reports."""
+
+    # Set by main(). Reading a job's personal values costs two Redis calls.
+    reports_errors: bool = False
+
+    def get_heartbeat_ttl(self, job: RQJob) -> int:
+        """Give a running job longer before it counts as abandoned.
+
+        Args:
+            job (RQJob): The job being run.
+
+        Returns:
+            int: Seconds the next heartbeat stays valid.
+        """
+        return int(super().get_heartbeat_ttl(job)) + HEARTBEAT_MARGIN_SECONDS
+
+    def perform_job(self, job: RQJob, queue: Queue) -> bool:
+        """Run a job, keeping its personal data out of error reports.
+
+        Args:
+            job (RQJob): The job.
+            queue (Queue): The queue it came from.
+
+        Returns:
+            bool: True if the job function returned normally.
+        """
+        if not self.reports_errors:
+            return super().perform_job(job, queue)
+        with redacting(*_personal_values(job)):
+            return super().perform_job(job, queue)
+
+
+def _retry_redis_commands() -> None:
+    """Make this process and the ones it forks ride out a Redis restart.
+
+    # #CRITICAL: External Resources: without retries, one failed heartbeat while
+    # Redis restarts stops the worker, and the job it was running is lost.
+    # #VERIFY: applied to both shared pools before the worker is built, so the
+    # job and scheduler processes inherit it.
+    """
+    retry = Retry(ExponentialBackoff(cap=5, base=0.5), REDIS_RETRIES)
+    for decode in (True, False):
+        get_redis_client(decode_responses=decode).connection_pool.set_retry(retry)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -55,6 +226,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--burst", action="store_true", help="exit once the queues are empty"
     )
+    parser.add_argument(
+        "--queues",
+        nargs="+",
+        choices=ALL_QUEUES,
+        default=list(ALL_QUEUES),
+        help="queues to take jobs from (default: all, highest priority first)",
+    )
     args = parser.parse_args(argv)
 
     setup_logging(
@@ -62,6 +240,7 @@ def main(argv: list[str] | None = None) -> None:
         json_logs=settings.json_logs,
         include_timestamp=settings.include_timestamp,
     )
+    PipelineWorker.reports_errors = init_sentry("worker")
     for pipeline, config in get_pipeline_config().pipelines.items():
         if not config.url:
             logger.warning(
@@ -70,11 +249,16 @@ def main(argv: list[str] | None = None) -> None:
                 service=config.name,
             )
 
-    worker = Worker(
-        [QUEUE_HIGH, QUEUE_DEFAULT, QUEUE_LOW],
+    _retry_redis_commands()
+    worker = PipelineWorker(
+        # Highest priority first, whatever order they were named in.
+        [name for name in ALL_QUEUES if name in args.queues],
         # RQ stores pickled bytes, so responses must not be decoded.
         connection=get_redis_client(decode_responses=False),
         work_horse_killed_handler=on_work_horse_killed,
+        exception_handlers=[on_job_failure],
+        worker_ttl=WORKER_TTL_SECONDS,
+        maintenance_interval=MAINTENANCE_INTERVAL_SECONDS,
     )
     worker.work(burst=args.burst, with_scheduler=True)
 
