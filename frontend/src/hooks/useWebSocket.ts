@@ -4,12 +4,14 @@
  * Features:
  * - Automatic reconnection with exponential backoff
  * - Event replay on reconnect (sends last_event_id)
- * - Ping/pong keepalive handling
+ * - Ignores events that arrive twice or out of order
+ * - Ping/pong keepalive that replaces a connection the server stopped answering
+ * - No retry when the server refuses the subscription
  * - Graceful connection management
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { wsUrl } from '@/lib/api';
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { wsUrl } from '@/lib/api'
 
 /** Event types matching backend EventType enum */
 export type EventType =
@@ -19,86 +21,99 @@ export type EventType =
   | 'job_failed'
   | 'batch_created'
   | 'batch_completed'
-  | 'batch_failed';
+  | 'batch_failed'
 
 /** WebSocket event from backend */
 export interface BatchEvent {
-  event_id: string;
-  event_type: EventType;
-  batch_id: string;
-  job_id: string | null;
-  status: string;
-  message: string;
-  data: Record<string, unknown>;
-  timestamp: string;
+  event_id: string
+  event_type: EventType
+  batch_id: string
+  job_id: string | null
+  status: string
+  message: string
+  data: Record<string, unknown>
+  timestamp: string
+  /** Position in the batch's events, from 1. Left out by older servers. */
+  sequence?: number
 }
 
 /** System messages from WebSocket */
 export interface SystemMessage {
-  type: 'connected' | 'ping' | 'pong' | 'error' | 'server_restarting';
-  batch_id?: string;
-  message?: string;
-  timestamp?: number;
+  type: 'connected' | 'ping' | 'pong' | 'error' | 'server_restarting'
+  batch_id?: string
+  message?: string
+  timestamp?: number
 }
 
 /** Combined message type */
-export type WebSocketMessage = BatchEvent | SystemMessage;
+export type WebSocketMessage = BatchEvent | SystemMessage
 
 /** Connection state */
-export type ConnectionState =
-  | 'connecting'
-  | 'connected'
-  | 'disconnected'
-  | 'reconnecting'
-  | 'error';
+export type ConnectionState = 'connecting' | 'connected' | 'disconnected' | 'reconnecting' | 'error'
 
 /** Hook options */
 export interface UseWebSocketOptions {
   /** Batch ID to subscribe to */
-  batchId: string;
-  /** Authentication token (Cloudflare Access JWT) */
-  token?: string;
+  batchId: string
+  /**
+   * Hold a connection open (default: true). Set to false to close it; the state
+   * becomes 'disconnected' without a call to onStateChange.
+   */
+  enabled?: boolean
   /** Enable auto-reconnect (default: true) */
-  autoReconnect?: boolean;
+  autoReconnect?: boolean
   /** Maximum reconnection attempts (default: 10) */
-  maxReconnectAttempts?: number;
+  maxReconnectAttempts?: number
   /** Base delay for reconnect backoff in ms (default: 1000) */
-  reconnectBaseDelay?: number;
+  reconnectBaseDelay?: number
   /** Maximum reconnect delay in ms (default: 30000) */
-  maxReconnectDelay?: number;
+  maxReconnectDelay?: number
   /** Callback when event received */
-  onEvent?: (event: BatchEvent) => void;
+  onEvent?: (event: BatchEvent) => void
   /** Callback when connection state changes */
-  onStateChange?: (state: ConnectionState) => void;
+  onStateChange?: (state: ConnectionState) => void
   /** Callback on error */
-  onError?: (error: Error) => void;
+  onError?: (error: Error) => void
 }
 
 /** Hook return value */
 export interface UseWebSocketReturn {
   /** Current connection state */
-  connectionState: ConnectionState;
+  connectionState: ConnectionState
   /** All received events (oldest first) */
-  events: BatchEvent[];
+  events: BatchEvent[]
   /** Most recent event */
-  lastEvent: BatchEvent | null;
+  lastEvent: BatchEvent | null
   /** Last error message */
-  error: string | null;
+  error: string | null
   /** Manually connect */
-  connect: () => void;
+  connect: () => void
   /** Manually disconnect */
-  disconnect: () => void;
+  disconnect: () => void
   /** Clear all events */
-  clearEvents: () => void;
+  clearEvents: () => void
   /** Current reconnect attempt count */
-  reconnectAttempt: number;
+  reconnectAttempt: number
 }
+
+/** How often to ping. The server expects activity within 30 seconds. */
+const PING_INTERVAL_MS = 25000
+
+/** Close code for a clean end of the subscription. */
+const CLOSE_NORMAL = 1000
+
+/** Close codes for a refused subscription. Trying again cannot help. */
+const REFUSED_MESSAGES = new Map([
+  [1008, 'The server refused live updates for this batch'],
+  [4401, 'You are not signed in, or your session has ended'],
+  [4404, 'There is no such batch, or it belongs to someone else'],
+])
 
 /**
  * Check if a message is a BatchEvent (has event_id and event_type)
  */
 function isBatchEvent(msg: WebSocketMessage): msg is BatchEvent {
-  return 'event_id' in msg && 'event_type' in msg;
+  return 'event_id' in msg && 'event_type' in msg
 }
 
 /**
@@ -111,7 +126,6 @@ function isBatchEvent(msg: WebSocketMessage): msg is BatchEvent {
  * ```tsx
  * const { connectionState, events, lastEvent } = useWebSocket({
  *   batchId: 'abc-123',
- *   token: cfAccessToken,
  *   onEvent: (event) => console.log('New event:', event),
  * });
  * ```
@@ -119,7 +133,7 @@ function isBatchEvent(msg: WebSocketMessage): msg is BatchEvent {
 export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
   const {
     batchId,
-    token,
+    enabled = true,
     autoReconnect = true,
     maxReconnectAttempts = 10,
     reconnectBaseDelay = 1000,
@@ -127,300 +141,307 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
     onEvent,
     onStateChange,
     onError,
-  } = options;
+  } = options
 
   // State
-  const [connectionState, setConnectionState] =
-    useState<ConnectionState>('disconnected');
-  const [events, setEvents] = useState<BatchEvent[]>([]);
-  const [lastEvent, setLastEvent] = useState<BatchEvent | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [reconnectAttempt, setReconnectAttempt] = useState(0);
+  const [connectionState, setConnectionState] = useState<ConnectionState>('disconnected')
+  const [events, setEvents] = useState<BatchEvent[]>([])
+  const [lastEvent, setLastEvent] = useState<BatchEvent | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [reconnectAttempt, setReconnectAttempt] = useState(0)
 
-  // Refs for values that shouldn't trigger re-renders
-  const wsRef = useRef<WebSocket | null>(null);
-  const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastEventIdRef = useRef<string | null>(null);
-  const isManualDisconnectRef = useRef(false);
-  const pingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Start clean as soon as a different subscription is requested, so the state
+  // and events of the previous one are never shown under the new one.
+  const [subscription, setSubscription] = useState({ batchId, enabled })
+  if (subscription.batchId !== batchId || subscription.enabled !== enabled) {
+    setSubscription({ batchId, enabled })
+    setConnectionState('disconnected')
+    setReconnectAttempt(0)
+    setError(null)
+    if (subscription.batchId !== batchId) {
+      setEvents([])
+      setLastEvent(null)
+    }
+  }
+
+  // The socket in use. Handlers of any other socket are ignored, so replacing or
+  // clearing this ref is enough to silence a socket that is still closing.
+  const wsRef = useRef<WebSocket | null>(null)
+  const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const lastEventIdRef = useRef<string | null>(null)
+  const lastSequenceRef = useRef(0)
+  const connectRef = useRef<() => void>(() => {})
+  // Failed attempts since the last good connection. Socket handlers outlive the
+  // render that created them, so they must read this and not reconnectAttempt.
+  const attemptRef = useRef(0)
+
+  // Latest options, for the same reason.
+  const optionsRef = useRef({
+    autoReconnect,
+    maxReconnectAttempts,
+    reconnectBaseDelay,
+    maxReconnectDelay,
+    onEvent,
+    onStateChange,
+    onError,
+  })
+  useEffect(() => {
+    optionsRef.current = {
+      autoReconnect,
+      maxReconnectAttempts,
+      reconnectBaseDelay,
+      maxReconnectDelay,
+      onEvent,
+      onStateChange,
+      onError,
+    }
+  })
 
   // Update connection state with callback
-  const updateConnectionState = useCallback(
-    (state: ConnectionState) => {
-      setConnectionState(state);
-      onStateChange?.(state);
-    },
-    [onStateChange]
-  );
+  const updateConnectionState = useCallback((state: ConnectionState) => {
+    setConnectionState(state)
+    optionsRef.current.onStateChange?.(state)
+  }, [])
 
-  // Calculate reconnect delay with exponential backoff
-  const getReconnectDelay = useCallback(
-    (attempt: number): number => {
-      const delay = reconnectBaseDelay * Math.pow(2, attempt);
-      // Add jitter (0-25% of delay)
-      const jitter = delay * 0.25 * Math.random();
-      return Math.min(delay + jitter, maxReconnectDelay);
-    },
-    [reconnectBaseDelay, maxReconnectDelay]
-  );
+  const updateAttempt = useCallback((attempt: number) => {
+    attemptRef.current = attempt
+    setReconnectAttempt(attempt)
+  }, [])
 
   // Build WebSocket URL
   const buildWsUrl = useCallback((): string => {
-    let url = wsUrl(`/ws/batch/${batchId}`);
+    let url = wsUrl(`/ws/batch/${batchId}`)
 
-    const params = new URLSearchParams();
-    if (token) {
-      params.set('token', token);
-    }
+    const params = new URLSearchParams()
     if (lastEventIdRef.current) {
-      params.set('last_event_id', lastEventIdRef.current);
+      params.set('last_event_id', lastEventIdRef.current)
     }
 
-    const queryString = params.toString();
+    const queryString = params.toString()
     if (queryString) {
-      url += `?${queryString}`;
+      url += `?${queryString}`
     }
 
-    return url;
-  }, [batchId, token]);
-
-  // Send ping to keep connection alive
-  const sendPing = useCallback(() => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(
-        JSON.stringify({ type: 'ping', timestamp: Date.now() })
-      );
-    }
-  }, []);
-
-  // Start ping interval
-  const startPingInterval = useCallback(() => {
-    // Clear existing interval
-    if (pingIntervalRef.current) {
-      clearInterval(pingIntervalRef.current);
-    }
-    // Ping every 25 seconds (server expects activity within 30s)
-    pingIntervalRef.current = setInterval(sendPing, 25000);
-  }, [sendPing]);
+    return url
+  }, [batchId])
 
   // Stop ping interval
   const stopPingInterval = useCallback(() => {
     if (pingIntervalRef.current) {
-      clearInterval(pingIntervalRef.current);
-      pingIntervalRef.current = null;
+      clearInterval(pingIntervalRef.current)
+      pingIntervalRef.current = null
     }
-  }, []);
+  }, [])
 
-  // Handle incoming message
-  const handleMessage = useCallback(
-    (event: MessageEvent) => {
-      try {
-        const data = JSON.parse(event.data) as WebSocketMessage;
+  // Drop the current socket and anything scheduled for it. No state is written.
+  const teardown = useCallback(
+    (reason: string) => {
+      stopPingInterval()
 
-        // Handle system messages
-        if ('type' in data) {
-          const sysMsg = data as SystemMessage;
-
-          switch (sysMsg.type) {
-            case 'connected':
-              updateConnectionState('connected');
-              setReconnectAttempt(0);
-              break;
-            case 'ping':
-              // Respond to server ping with pong
-              wsRef.current?.send(
-                JSON.stringify({ type: 'pong', timestamp: Date.now() })
-              );
-              break;
-            case 'pong':
-              // Server responded to our ping - connection is alive
-              break;
-            case 'server_restarting':
-              // Server is shutting down, prepare to reconnect
-              updateConnectionState('reconnecting');
-              break;
-            case 'error':
-              setError(sysMsg.message || 'Unknown error');
-              onError?.(new Error(sysMsg.message || 'WebSocket error'));
-              break;
-          }
-        }
-
-        // Handle batch events
-        if (isBatchEvent(data)) {
-          // Update last event ID for replay on reconnect
-          lastEventIdRef.current = data.event_id;
-
-          // Add to events list
-          setEvents((prev) => [...prev, data]);
-          setLastEvent(data);
-
-          // Call callback
-          onEvent?.(data);
-        }
-      } catch (err) {
-        console.error('Failed to parse WebSocket message:', err);
+      if (reconnectTimeoutRef.current) {
+        clearTimeout(reconnectTimeoutRef.current)
+        reconnectTimeoutRef.current = null
       }
+
+      const ws = wsRef.current
+      wsRef.current = null
+      ws?.close(CLOSE_NORMAL, reason)
     },
-    [onEvent, onError, updateConnectionState]
-  );
+    [stopPingInterval]
+  )
 
-  // Schedule reconnection
+  // Schedule reconnection with exponential backoff
   const scheduleReconnect = useCallback(() => {
-    if (!autoReconnect || isManualDisconnectRef.current) {
-      return;
+    const { autoReconnect, maxReconnectAttempts, reconnectBaseDelay, maxReconnectDelay } =
+      optionsRef.current
+
+    if (!autoReconnect) {
+      updateConnectionState('disconnected')
+      return
     }
 
-    if (reconnectAttempt >= maxReconnectAttempts) {
-      setError(`Failed to reconnect after ${maxReconnectAttempts} attempts`);
-      updateConnectionState('error');
-      return;
+    const attempt = attemptRef.current
+    if (attempt >= maxReconnectAttempts) {
+      setError(`Failed to reconnect after ${maxReconnectAttempts} attempts`)
+      updateConnectionState('error')
+      return
     }
 
-    const delay = getReconnectDelay(reconnectAttempt);
-    updateConnectionState('reconnecting');
+    const delay = reconnectBaseDelay * Math.pow(2, attempt)
+    // Add jitter (0-25% of delay)
+    const jitter = delay * 0.25 * Math.random()
+    updateConnectionState('reconnecting')
 
-    reconnectTimeoutRef.current = setTimeout(() => {
-      setReconnectAttempt((prev) => prev + 1);
-      // Connect will be called by effect when reconnectAttempt changes
-    }, delay);
-  }, [
-    autoReconnect,
-    reconnectAttempt,
-    maxReconnectAttempts,
-    getReconnectDelay,
-    updateConnectionState,
-  ]);
+    reconnectTimeoutRef.current = setTimeout(
+      () => {
+        reconnectTimeoutRef.current = null
+        updateAttempt(attempt + 1)
+        connectRef.current()
+      },
+      Math.min(delay + jitter, maxReconnectDelay)
+    )
+  }, [updateAttempt, updateConnectionState])
 
   // Connect to WebSocket
   const connect = useCallback(() => {
-    // Clean up existing connection
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
-    }
+    teardown('Replaced by a new connection')
+    setError(null)
+    updateConnectionState('connecting')
 
-    // Clear reconnect timeout
-    if (reconnectTimeoutRef.current) {
-      clearTimeout(reconnectTimeoutRef.current);
-      reconnectTimeoutRef.current = null;
-    }
-
-    isManualDisconnectRef.current = false;
-    setError(null);
-    updateConnectionState('connecting');
-
+    let ws: WebSocket
     try {
-      const url = buildWsUrl();
-      const ws = new WebSocket(url);
-
-      ws.onopen = () => {
-        startPingInterval();
-      };
-
-      ws.onmessage = handleMessage;
-
-      ws.onerror = () => {
-        setError('WebSocket connection error');
-        onError?.(new Error('WebSocket connection error'));
-      };
-
-      ws.onclose = (event) => {
-        stopPingInterval();
-
-        if (!isManualDisconnectRef.current) {
-          // Abnormal close - attempt reconnect
-          if (event.code !== 1000 && event.code !== 1001) {
-            scheduleReconnect();
-          } else {
-            updateConnectionState('disconnected');
-          }
-        } else {
-          updateConnectionState('disconnected');
-        }
-      };
-
-      wsRef.current = ws;
+      ws = new WebSocket(buildWsUrl())
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to connect');
-      onError?.(err instanceof Error ? err : new Error('Failed to connect'));
-      updateConnectionState('error');
+      const failure = err instanceof Error ? err : new Error('Failed to connect')
+      setError(failure.message)
+      optionsRef.current.onError?.(failure)
+      updateConnectionState('error')
+      return
+    }
+    wsRef.current = ws
+
+    const isCurrent = () => wsRef.current === ws
+    let isAwaitingReply = false
+
+    const handleSystemMessage = (message: SystemMessage) => {
+      switch (message.type) {
+        case 'connected':
+          updateConnectionState('connected')
+          updateAttempt(0)
+          break
+        case 'ping':
+          ws.send(JSON.stringify({ type: 'pong', timestamp: Date.now() }))
+          break
+        case 'pong':
+          // Any message proves the connection is alive; see onmessage
+          break
+        case 'server_restarting':
+          // Server is shutting down, prepare to reconnect
+          updateConnectionState('reconnecting')
+          break
+        case 'error':
+          setError(message.message || 'Unknown error')
+          optionsRef.current.onError?.(new Error(message.message || 'WebSocket error'))
+          break
+      }
+    }
+
+    ws.onopen = () => {
+      if (!isCurrent()) return
+
+      pingIntervalRef.current = setInterval(() => {
+        // #ASSUME: Timing: a laptop waking from sleep or a dropped network can
+        // leave the socket "open" for minutes without a close event.
+        // #VERIFY: a ping with no message back by the next tick means it is dead.
+        if (isAwaitingReply) {
+          teardown('No reply to ping')
+          scheduleReconnect()
+          return
+        }
+        isAwaitingReply = true
+        ws.send(JSON.stringify({ type: 'ping', timestamp: Date.now() }))
+      }, PING_INTERVAL_MS)
+    }
+
+    ws.onmessage = (event: MessageEvent<string>) => {
+      if (!isCurrent()) return
+      isAwaitingReply = false
+
+      let message: WebSocketMessage
+      try {
+        message = JSON.parse(event.data) as WebSocketMessage
+      } catch (err) {
+        console.error('Failed to parse WebSocket message:', err)
+        return
+      }
+
+      if (isBatchEvent(message)) {
+        const batchEvent = message
+        if (batchEvent.sequence !== undefined) {
+          if (batchEvent.sequence <= lastSequenceRef.current) return
+          lastSequenceRef.current = batchEvent.sequence
+        }
+        // Remember the event so a reconnect can ask for the ones after it
+        lastEventIdRef.current = batchEvent.event_id
+        setEvents((prev) => [...prev, batchEvent])
+        setLastEvent(batchEvent)
+        optionsRef.current.onEvent?.(batchEvent)
+      } else {
+        handleSystemMessage(message)
+      }
+    }
+
+    ws.onerror = () => {
+      if (!isCurrent()) return
+      setError('WebSocket connection error')
+      optionsRef.current.onError?.(new Error('WebSocket connection error'))
+    }
+
+    ws.onclose = (event: CloseEvent) => {
+      if (!isCurrent()) return
+      wsRef.current = null
+      stopPingInterval()
+
+      const refusal = REFUSED_MESSAGES.get(event.code)
+      if (refusal) {
+        setError(refusal)
+        updateConnectionState('error')
+      } else if (event.code === CLOSE_NORMAL) {
+        updateConnectionState('disconnected')
+      } else {
+        scheduleReconnect()
+      }
     }
   }, [
     buildWsUrl,
-    handleMessage,
-    onError,
     scheduleReconnect,
-    startPingInterval,
     stopPingInterval,
+    teardown,
+    updateAttempt,
     updateConnectionState,
-  ]);
+  ])
 
   // Disconnect from WebSocket
   const disconnect = useCallback(() => {
-    isManualDisconnectRef.current = true;
-
-    // Clear reconnect timeout
-    if (reconnectTimeoutRef.current) {
-      clearTimeout(reconnectTimeoutRef.current);
-      reconnectTimeoutRef.current = null;
-    }
-
-    stopPingInterval();
-
-    if (wsRef.current) {
-      wsRef.current.close(1000, 'Manual disconnect');
-      wsRef.current = null;
-    }
-
-    updateConnectionState('disconnected');
-    setReconnectAttempt(0);
-  }, [stopPingInterval, updateConnectionState]);
+    teardown('Manual disconnect')
+    updateConnectionState('disconnected')
+    updateAttempt(0)
+  }, [teardown, updateAttempt, updateConnectionState])
 
   // Clear events
   const clearEvents = useCallback(() => {
-    setEvents([]);
-    setLastEvent(null);
-    lastEventIdRef.current = null;
-  }, []);
+    setEvents([])
+    setLastEvent(null)
+    lastEventIdRef.current = null
+  }, [])
 
-  // Connect on mount, disconnect on unmount
+  // connect and scheduleReconnect call each other, so one goes through a ref
   useEffect(() => {
+    connectRef.current = connect
+  }, [connect])
+
+  // Event IDs and numbers belong to one batch, so forget those of another batch
+  useEffect(() => {
+    lastEventIdRef.current = null
+    lastSequenceRef.current = 0
+  }, [batchId])
+
+  // Hold a connection while enabled. connect changes with the batch.
+  useEffect(() => {
+    if (!enabled) return
+
+    attemptRef.current = 0
     // Subscribing to the WebSocket on mount is the canonical effect use case.
     // connect() synchronously sets connectionState to 'connecting' so the UI
     // reflects the attempt immediately; that intentional state write is what
     // react-hooks/set-state-in-effect (new in eslint-plugin-react-hooks v7)
     // flags here. Deferring the call would only add first-paint latency.
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    connect();
+    connect()
 
-    return () => {
-      isManualDisconnectRef.current = true;
-      stopPingInterval();
-
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-      }
-
-      if (wsRef.current) {
-        wsRef.current.close(1000, 'Component unmount');
-      }
-    };
-    // Only run on mount/unmount and when batchId changes
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [batchId]);
-
-  // Reconnect when attempt counter increases
-  useEffect(() => {
-    if (
-      reconnectAttempt > 0 &&
-      connectionState === 'reconnecting' &&
-      !isManualDisconnectRef.current
-    ) {
-      connect();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reconnectAttempt]);
+    return () => teardown('No longer needed')
+  }, [enabled, connect, teardown])
 
   return {
     connectionState,
@@ -431,5 +452,5 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
     disconnect,
     clearEvents,
     reconnectAttempt,
-  };
+  }
 }

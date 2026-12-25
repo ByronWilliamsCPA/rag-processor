@@ -1,0 +1,594 @@
+import { StrictMode } from 'react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import { BatchStatusPanel } from '@/components/BatchStatusPanel'
+import { batch, failedJob, job } from './batchFixtures'
+import { batchEvent, FakeWebSocket } from './fakeWebSocket'
+import { mockApi, mockNetworkDown, restoreApi, type MockReply } from './mockApi'
+
+const SECOND = 1000
+const GET_BATCH = 'GET /api/v1/batch/batch-1'
+
+/** Let time pass, including requests that finish on the way. */
+async function advance(ms: number) {
+  await act(() => vi.advanceTimersByTimeAsync(ms))
+}
+
+async function renderPanel() {
+  render(<BatchStatusPanel batchId="batch-1" />)
+  await advance(0)
+}
+
+function row(filename: string): HTMLElement {
+  return screen.getByText(filename).closest('li')!
+}
+
+describe('BatchStatusPanel', () => {
+  let reply: MockReply
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    FakeWebSocket.install()
+    reply = {
+      body: batch([
+        job({ job_id: 'job-1', filename: 'report.pdf', status: 'completed', has_result: true }),
+        job({
+          job_id: 'job-2',
+          filename: 'voice.wav',
+          status: 'processing',
+          pipeline: 'transcription',
+        }),
+        job({ job_id: 'job-3', filename: 'scan.pdf', status: 'queued', pipeline: 'ocr' }),
+      ]),
+    }
+  })
+
+  afterEach(() => {
+    restoreApi()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  describe('contents', () => {
+    it('shows progress and every file with its pipeline and status', async () => {
+      const requests = mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+
+      expect(screen.getByRole('status')).toHaveTextContent('1 of 3 finished')
+      expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '1')
+      expect(row('report.pdf')).toHaveTextContent('Document processing')
+      expect(row('report.pdf')).toHaveTextContent('Completed')
+      expect(row('voice.wav')).toHaveTextContent('Transcription')
+      expect(row('voice.wav')).toHaveTextContent('Processing')
+      expect(row('scan.pdf')).toHaveTextContent('Queued')
+      expect(requests[0].withCredentials).toBe(true)
+    })
+
+    it('shows the explanation of a failure as the server sent it', async () => {
+      reply = { body: batch([failedJob({ error_code: 'some_new_code' })], { status: 'failed' }) }
+      mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+
+      expect(screen.getByRole('status')).toHaveTextContent('1 of 1 finished, 1 failed')
+      expect(row('report.pdf')).toHaveTextContent(
+        'Processing took longer than 10 minutes and was stopped.'
+      )
+      expect(row('report.pdf')).toHaveTextContent(
+        'Split the file into smaller parts and upload them again.'
+      )
+    })
+
+    it('explains when the batch does not exist, and stops asking', async () => {
+      const requests = mockApi({})
+      await renderPanel()
+
+      expect(screen.getByRole('alert')).toHaveTextContent('This batch was not found')
+      await advance(60 * SECOND)
+      expect(requests).toHaveLength(1)
+      expect(FakeWebSocket.instances).toHaveLength(0)
+    })
+
+    it('tries again on request', async () => {
+      reply = { status: 401 }
+      const requests = mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+      expect(screen.getByRole('alert')).toHaveTextContent('You are signed out')
+
+      reply = { body: batch([job()]) }
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+      await advance(0)
+
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(row('report.pdf')).toHaveTextContent('Queued')
+      expect(requests).toHaveLength(2)
+    })
+  })
+
+  describe('updates', () => {
+    it('polls every 5 seconds until the socket is connected', async () => {
+      const requests = mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+      expect(requests).toHaveLength(1)
+      expect(screen.getByText('Checking for updates every 5 seconds.')).toBeInTheDocument()
+
+      await advance(5 * SECOND)
+      expect(requests).toHaveLength(2)
+
+      act(() => FakeWebSocket.latest.accept())
+      await advance(0)
+      expect(requests).toHaveLength(3) // catches up on what happened before
+      expect(screen.getByText('Updating live.')).toBeInTheDocument()
+
+      await advance(20 * SECOND)
+      expect(requests).toHaveLength(3)
+    })
+
+    it('gets the status again on every reconnect', async () => {
+      const requests = mockApi({ [GET_BATCH]: () => reply })
+      vi.spyOn(Math, 'random').mockReturnValue(0)
+      await renderPanel()
+      act(() => FakeWebSocket.latest.accept())
+      await advance(0)
+      expect(requests).toHaveLength(2)
+
+      act(() => FakeWebSocket.latest.drop())
+      await advance(SECOND)
+      act(() => FakeWebSocket.latest.accept())
+      await advance(0)
+      expect(requests).toHaveLength(3)
+    })
+
+    it('keeps polling on time while the socket keeps failing', async () => {
+      const requests = mockApi({ [GET_BATCH]: () => reply })
+      vi.spyOn(Math, 'random').mockReturnValue(0)
+      await renderPanel()
+
+      for (let second = 0; second < 15; second += 1) {
+        if (FakeWebSocket.latest.readyState === FakeWebSocket.CONNECTING) {
+          act(() => FakeWebSocket.latest.drop())
+        }
+        await advance(SECOND)
+      }
+      expect(FakeWebSocket.instances.length).toBeGreaterThan(3)
+      expect(requests).toHaveLength(4) // first load, then at 5, 10 and 15 seconds
+    })
+
+    it('polls when the server refuses the socket', async () => {
+      const requests = mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+      act(() => FakeWebSocket.latest.drop(4401))
+      await advance(10 * SECOND)
+
+      expect(requests).toHaveLength(3)
+      expect(FakeWebSocket.instances).toHaveLength(1)
+    })
+
+    it('asks once for a burst of events and shows the new state', async () => {
+      const requests = mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+      act(() => FakeWebSocket.latest.accept())
+      await advance(0)
+      const before = requests.length
+
+      reply = {
+        body: batch([job({ status: 'completed' }), job({ job_id: 'job-2', status: 'completed' })]),
+      }
+      act(() => {
+        for (let i = 0; i < 5; i += 1) FakeWebSocket.latest.receive(batchEvent())
+      })
+      await advance(3 * SECOND)
+
+      expect(requests).toHaveLength(before + 1)
+      expect(screen.getByRole('status')).toHaveTextContent('2 of 2 finished')
+    })
+
+    it('checks now and then while connected, in case an event was lost', async () => {
+      const requests = mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+      act(() => FakeWebSocket.latest.accept())
+      await advance(0)
+      const before = requests.length
+
+      // Finished, and no event about it
+      reply = { body: batch([job({ status: 'completed' })], { status: 'completed' }) }
+      await advance(29 * SECOND)
+      expect(requests).toHaveLength(before)
+      await advance(SECOND)
+      expect(screen.getByRole('status')).toHaveTextContent('1 of 1 finished')
+      await advance(60 * SECOND)
+      expect(requests).toHaveLength(before + 1)
+    })
+
+    it('keeps its distance from a request made after an event arrived', async () => {
+      const requests = mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+      act(() => FakeWebSocket.latest.accept())
+      await advance(0)
+      act(() => FakeWebSocket.latest.receive(batchEvent())) // due at 3 seconds
+
+      act(() => FakeWebSocket.latest.drop())
+      await advance(0)
+      expect(FakeWebSocket.instances).toHaveLength(1)
+      await advance(1.5 * SECOND)
+      act(() => FakeWebSocket.latest.accept()) // asks again on reconnecting
+      await advance(0)
+      const before = requests.length
+      await advance(2.5 * SECOND) // past the time the event was due
+      expect(requests).toHaveLength(before)
+      await advance(0.5 * SECOND)
+      expect(requests).toHaveLength(before + 1)
+    })
+
+    it('does not show a page that is not from the API as a batch', async () => {
+      mockApi({ [GET_BATCH]: () => ({ body: '<!doctype html><title>Sign in</title>' }) })
+      await renderPanel()
+      expect(screen.getByRole('alert')).toHaveTextContent('Could not get the latest status')
+    })
+
+    it('asks soon after a single event', async () => {
+      const requests = mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+      act(() => FakeWebSocket.latest.accept())
+      await advance(10 * SECOND)
+      const before = requests.length
+
+      act(() => FakeWebSocket.latest.receive(batchEvent()))
+      await advance(300)
+
+      expect(requests).toHaveLength(before + 1)
+    })
+
+    it('stays within the request limit when events never pause', async () => {
+      const requests = mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+      act(() => FakeWebSocket.latest.accept())
+      await advance(0)
+      const before = requests.length
+
+      for (let i = 0; i < 300; i += 1) {
+        act(() => FakeWebSocket.latest.receive(batchEvent()))
+        await advance(100)
+      }
+
+      // 30 seconds: often enough to follow along, far below 60 a minute
+      expect(requests.length - before).toBeGreaterThanOrEqual(8)
+      expect(requests.length - before).toBeLessThanOrEqual(10)
+    })
+
+    it('asks again when something changed during a request', async () => {
+      const answers: Array<(answer: MockReply) => void> = []
+      const requests = mockApi({
+        [GET_BATCH]: () => new Promise<MockReply>((resolve) => answers.push(resolve)),
+      })
+      await renderPanel()
+      answers[0](reply)
+      await advance(0)
+      act(() => FakeWebSocket.latest.accept())
+      await advance(0)
+      expect(requests).toHaveLength(2) // still waiting for the answer
+
+      act(() => FakeWebSocket.latest.receive(batchEvent()))
+      await advance(3 * SECOND)
+      expect(requests).toHaveLength(2) // never two at the same time
+
+      answers[1](reply)
+      await advance(0)
+      expect(requests).toHaveLength(3)
+    })
+
+    it('repeats a request that failed while connected', async () => {
+      mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+      act(() => FakeWebSocket.latest.accept())
+      await advance(0)
+
+      reply = { status: 500 }
+      act(() => FakeWebSocket.latest.receive(batchEvent()))
+      await advance(3 * SECOND)
+      expect(screen.getByRole('alert')).toHaveTextContent('Trying again every 5 seconds')
+      expect(row('report.pdf')).toBeInTheDocument() // the last known state stays
+
+      reply = { body: batch([job({ status: 'completed' })], { status: 'completed' }) }
+      await advance(5 * SECOND)
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(screen.getByRole('status')).toHaveTextContent('1 of 1 finished')
+    })
+
+    it('recovers when the first request fails', async () => {
+      mockNetworkDown()
+      await renderPanel()
+      expect(screen.getByRole('alert')).toBeInTheDocument()
+
+      mockApi({ [GET_BATCH]: () => reply })
+      await advance(5 * SECOND)
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(row('report.pdf')).toBeInTheDocument()
+    })
+
+    it.each(['completed', 'partial', 'failed'] as const)(
+      'stops listening and polling once the batch is %s',
+      async (status) => {
+        const requests = mockApi({ [GET_BATCH]: () => reply })
+        await renderPanel()
+        act(() => FakeWebSocket.latest.accept())
+        await advance(0)
+
+        reply = { body: batch([job({ status: 'completed' })], { status }) }
+        act(() =>
+          FakeWebSocket.latest.receive(batchEvent({ event_type: 'batch_completed', status }))
+        )
+        await advance(3 * SECOND)
+        const before = requests.length
+        expect(FakeWebSocket.live).toHaveLength(0)
+
+        await advance(60 * SECOND)
+        expect(requests).toHaveLength(before)
+        expect(FakeWebSocket.instances).toHaveLength(1)
+        expect(screen.queryByText('Updating live.')).not.toBeInTheDocument()
+      }
+    )
+
+    it('does not subscribe to a batch that is already finished', async () => {
+      reply = { body: batch([job({ status: 'completed' })], { status: 'completed' }) }
+      const requests = mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+      await advance(60 * SECOND)
+      expect(requests).toHaveLength(1)
+      expect(FakeWebSocket.instances).toHaveLength(0)
+    })
+
+    it('stops everything when it is closed', async () => {
+      const requests = mockApi({ [GET_BATCH]: () => reply })
+      const { unmount } = render(<BatchStatusPanel batchId="batch-1" />)
+      await advance(0)
+      act(() => FakeWebSocket.latest.accept())
+      act(() => FakeWebSocket.latest.receive(batchEvent()))
+      unmount()
+      const before = requests.length
+
+      await advance(60 * SECOND)
+      expect(requests).toHaveLength(before)
+      expect(FakeWebSocket.live).toHaveLength(0)
+    })
+
+    it('loads under StrictMode', async () => {
+      mockApi({ [GET_BATCH]: () => reply })
+      render(<BatchStatusPanel batchId="batch-1" />, { wrapper: StrictMode })
+      await advance(0)
+      expect(row('report.pdf')).toBeInTheDocument()
+      expect(FakeWebSocket.live).toHaveLength(1)
+    })
+
+    it('shows nothing of the previous batch while the next one loads', async () => {
+      mockApi({
+        [GET_BATCH]: () => reply,
+        'GET /api/v1/batch/batch-2': () => new Promise<MockReply>(() => {}),
+      })
+      const { rerender } = render(<BatchStatusPanel batchId="batch-1" />)
+      await advance(0)
+      expect(screen.getByText('report.pdf')).toBeInTheDocument()
+
+      rerender(<BatchStatusPanel batchId="batch-2" />)
+      await advance(0)
+      expect(screen.queryByText('report.pdf')).not.toBeInTheDocument()
+      expect(screen.getByRole('status')).toHaveTextContent('Loading status...')
+    })
+
+    it('ignores a late answer for the previous batch', async () => {
+      let answerFirst: (answer: MockReply) => void = () => {}
+      mockApi({
+        [GET_BATCH]: () =>
+          new Promise<MockReply>((resolve) => {
+            answerFirst = resolve
+          }),
+        'GET /api/v1/batch/batch-2': {
+          body: batch([job({ filename: 'second.pdf' })], { batch_id: 'batch-2' }),
+        },
+      })
+      const { rerender } = render(<BatchStatusPanel batchId="batch-1" />)
+      await advance(0)
+      rerender(<BatchStatusPanel batchId="batch-2" />)
+      await advance(0)
+
+      answerFirst(reply)
+      await advance(0)
+      expect(screen.getByText('second.pdf')).toBeInTheDocument()
+      expect(screen.queryByText('report.pdf')).not.toBeInTheDocument()
+    })
+  })
+
+  describe('downloads', () => {
+    let saved: Array<{ name: string; size: number }>
+
+    beforeEach(() => {
+      saved = []
+      let latest: Blob
+      vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+        this: HTMLAnchorElement
+      ) {
+        saved.push({ name: this.download, size: latest.size })
+      })
+      // jsdom does not have these
+      URL.createObjectURL = vi.fn((blob: Blob) => {
+        latest = blob
+        return 'blob:test'
+      })
+      URL.revokeObjectURL = vi.fn()
+    })
+
+    it('downloads the result of a file under the name given by the server', async () => {
+      mockApi({
+        [GET_BATCH]: () => reply,
+        'GET /api/v1/batch/job/job-1/result': {
+          body: '# Report',
+          headers: { 'content-disposition': 'attachment; filename="report.md"' },
+        },
+      })
+      await renderPanel()
+      expect(within(row('voice.wav')).queryByRole('button')).not.toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Download result for report.pdf' }))
+      await advance(0)
+
+      expect(saved).toEqual([{ name: 'report.md', size: '# Report'.length }])
+      await advance(60 * SECOND)
+      expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1)
+    })
+
+    it('makes up a name when the browser may not read the server one', async () => {
+      mockApi({
+        [GET_BATCH]: () => reply,
+        'GET /api/v1/batch/job/job-1/result': {
+          body: '{}',
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+        },
+      })
+      await renderPanel()
+      fireEvent.click(screen.getByRole('button', { name: 'Download result for report.pdf' }))
+      await advance(0)
+      expect(saved.map((file) => file.name)).toEqual(['report.pdf-result.json'])
+    })
+
+    it.each([
+      ['the server name', { 'content-disposition': 'attachment; filename="talk.zip"' }, 'talk.zip'],
+      ['a name of its own', {}, 'talk.mp3-result.zip'],
+    ])('saves a result of several files as a ZIP under %s', async (_, headers, expected) => {
+      reply = {
+        body: batch([
+          job({ job_id: 'job-1', filename: 'talk.mp3', status: 'completed', has_result: true }),
+        ]),
+      }
+      mockApi({
+        [GET_BATCH]: () => reply,
+        'GET /api/v1/batch/job/job-1/result': {
+          body: 'PK',
+          headers: { 'content-type': 'application/zip', ...headers },
+        },
+      })
+      await renderPanel()
+      fireEvent.click(screen.getByRole('button', { name: 'Download result for talk.mp3' }))
+      await advance(0)
+      expect(saved.map((file) => file.name)).toEqual([expected])
+    })
+
+    it('downloads all results as a ZIP', async () => {
+      mockApi({ [GET_BATCH]: () => reply, 'GET /api/v1/batch/batch-1/results': { body: 'zip' } })
+      await renderPanel()
+      fireEvent.click(screen.getByRole('button', { name: 'Download all (ZIP)' }))
+      await advance(0)
+      expect(saved.map((file) => file.name)).toEqual(['batch-batch-1-results.zip'])
+    })
+
+    it('offers no ZIP when there are no results', async () => {
+      reply = { body: batch([job({ status: 'processing' })]) }
+      mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+      expect(screen.queryByRole('button', { name: /Download/ })).not.toBeInTheDocument()
+    })
+
+    it('says so when the result is gone', async () => {
+      mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+      fireEvent.click(screen.getByRole('button', { name: 'Download result for report.pdf' }))
+      await advance(0)
+      expect(within(row('report.pdf')).getByRole('alert')).toHaveTextContent(
+        'There is nothing to download'
+      )
+      expect(saved).toHaveLength(0)
+    })
+  })
+
+  describe('retry', () => {
+    const RETRY = 'POST /api/v1/batch/job/job-1/retry'
+    const other = job({ job_id: 'job-2', filename: 'other.pdf', status: 'completed' })
+
+    beforeEach(() => {
+      reply = { body: batch([failedJob({ filename: 'long.pdf' }), other], { status: 'partial' }) }
+    })
+
+    it('puts the file back in the queue and follows the batch again', async () => {
+      const requests = mockApi({
+        [GET_BATCH]: () => reply,
+        [RETRY]: () => {
+          const queued = job({ filename: 'long.pdf', retry_count: 1 })
+          reply = { body: batch([queued, other]) }
+          return { status: 202, body: queued }
+        },
+      })
+      await renderPanel()
+      expect(FakeWebSocket.instances).toHaveLength(0)
+
+      fireEvent.click(screen.getByRole('button', { name: 'Retry long.pdf' }))
+      await advance(0)
+
+      expect(row('long.pdf')).toHaveTextContent('Queued')
+      expect(row('long.pdf')).not.toHaveTextContent('Processing took longer')
+      expect(row('long.pdf')).toHaveFocus()
+      expect(screen.getByRole('status')).toHaveTextContent('1 of 2 finished')
+      expect(FakeWebSocket.live).toHaveLength(1)
+      const before = requests.length
+      await advance(5 * SECOND)
+      expect(requests).toHaveLength(before + 1)
+    })
+
+    it('ignores an answer that was asked for before the retry', async () => {
+      const running = job({ job_id: 'job-2', filename: 'other.pdf', status: 'processing' })
+      const answers: Array<(answer: MockReply) => void> = []
+      mockApi({
+        [GET_BATCH]: () => new Promise<MockReply>((resolve) => answers.push(resolve)),
+        [RETRY]: () => ({ status: 202, body: job({ filename: 'long.pdf', retry_count: 1 }) }),
+      })
+      await renderPanel()
+      answers[0]({ body: batch([failedJob({ filename: 'long.pdf' }), running]) })
+      await advance(0)
+      act(() => FakeWebSocket.latest.accept()) // asks again, no answer yet
+      await advance(0)
+
+      fireEvent.click(screen.getByRole('button', { name: 'Retry long.pdf' }))
+      await advance(0)
+      answers[1]({ body: reply.body }) // the batch as it was before the retry
+      await advance(0)
+
+      expect(row('long.pdf')).toHaveTextContent('Queued')
+      expect(answers).toHaveLength(3)
+    })
+
+    it('sends only one retry for a double click', async () => {
+      const requests = mockApi({ [GET_BATCH]: () => reply, [RETRY]: { status: 503 } })
+      await renderPanel()
+      const button = screen.getByRole('button', { name: 'Retry long.pdf' })
+      fireEvent.click(button)
+      fireEvent.click(button)
+      await advance(0)
+      expect(requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+    })
+
+    it('says when the queue is not available', async () => {
+      mockApi({ [GET_BATCH]: () => reply, [RETRY]: { status: 503 } })
+      await renderPanel()
+      fireEvent.click(screen.getByRole('button', { name: 'Retry long.pdf' }))
+      await advance(0)
+      expect(within(row('long.pdf')).getByRole('alert')).toHaveTextContent(
+        'The processing queue is not available right now'
+      )
+      expect(screen.getByRole('button', { name: 'Retry long.pdf' })).toBeInTheDocument()
+    })
+
+    it('shows the real state when the file was not failed any more', async () => {
+      mockApi({
+        [GET_BATCH]: () => reply,
+        [RETRY]: () => {
+          const done = job({ filename: 'long.pdf', status: 'completed' })
+          reply = { body: batch([done, other], { status: 'completed' }) }
+          return { status: 409 }
+        },
+      })
+      await renderPanel()
+      fireEvent.click(screen.getByRole('button', { name: 'Retry long.pdf' }))
+      await advance(0)
+      expect(row('long.pdf')).toHaveTextContent('Completed')
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    })
+  })
+})

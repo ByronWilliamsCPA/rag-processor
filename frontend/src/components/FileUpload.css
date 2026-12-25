@@ -55,7 +55,7 @@
 }
 
 .dropzone-hint {
-  color: #94a3b8;
+  color: #64748b;
   font-size: 0.875rem;
 }
 
@@ -86,6 +86,8 @@
 
 .error-message {
   line-height: 1.4;
+  overflow-wrap: anywhere;
+  white-space: pre-line; /* One line for each problem */
 }
 
 .error-dismiss {
@@ -196,7 +198,7 @@
   background: none;
   border: none;
   font-size: 1.25rem;
-  color: #94a3b8;
+  color: #64748b;
   cursor: pointer;
   padding: 0.25rem;
   border-radius: 4px;
@@ -276,8 +278,30 @@
 
 .success-content p {
   margin: 0 0 0.5rem;
+  overflow-wrap: anywhere;
   font-size: 0.875rem;
   color: #15803d;
+}
+
+.upload-result + .upload-result {
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid #bbf7d0;
+}
+
+.rejected-files {
+  margin-top: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  background-color: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 4px;
+  color: #92400e;
+}
+
+.success-content .rejected-files p {
+  margin: 0;
+  font-weight: 500;
+  color: inherit;
 }
 
 .job-list {
@@ -289,6 +313,7 @@
 
 .job-list li {
   padding: 0.25rem 0;
+  overflow-wrap: anywhere;
 }
 
 /* Button Styles */
@@ -302,18 +327,19 @@
   border: 1px solid transparent;
 }
 
-.btn:disabled {
+.btn:disabled,
+.btn[aria-disabled='true'] {
   opacity: 0.5;
   cursor: not-allowed;
 }
 
 .btn-primary {
-  background-color: #3b82f6;
+  background-color: #2563eb;
   color: #fff;
 }
 
 .btn-primary:hover:not(:disabled) {
-  background-color: #2563eb;
+  background-color: #1d4ed8;
 }
 
 .btn-secondary {
@@ -322,7 +348,7 @@
   border-color: #e2e8f0;
 }
 
-.btn-secondary:hover:not(:disabled) {
+.btn-secondary:hover:not(:disabled, [aria-disabled='true']) {
   background-color: #f1f5f9;
 }
 

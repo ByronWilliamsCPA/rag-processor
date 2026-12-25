@@ -3,15 +3,3 @@
 #
 # Generated API client
 src/client/
-
-# Not formatted yet: open work on the upload flow changes these files, and a
-# whole-file reformat would bury it in conflicts. Remove each line, and run
-# `npm run format`, once that work has landed.
-src/components/FileUpload.tsx
-src/hooks/useAuth.ts
-src/hooks/useUpload.ts
-src/hooks/useWebSocket.ts
-src/store/uploadStore.ts
-src/test/FileUpload.test.tsx
-src/types/upload.ts
-src/types/websocket.ts

@@ -34,8 +34,9 @@ describe('useWebSocket', () => {
     }
     vi.stubGlobal('WebSocket', FakeWebSocket)
 
-    renderHook(() => useWebSocket({ batchId: 'b-1', token: 'a b' }))
+    renderHook(() => useWebSocket({ batchId: 'b-1' }))
 
-    expect(sockets).toEqual([`ws://${window.location.host}/ws/batch/b-1?token=a+b`])
+    // No credential in the URL: the browser sends the Access cookie with the handshake
+    expect(sockets).toEqual([`ws://${window.location.host}/ws/batch/b-1`])
   })
 })

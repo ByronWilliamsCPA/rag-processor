@@ -1,0 +1,155 @@
+/* BatchStatusPanel Component Styles */
+
+.batch-status {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.batch-status p {
+  margin: 0;
+}
+
+.batch-status__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+
+.batch-status__header h3 {
+  margin: 0;
+  font-size: 1.125rem;
+  font-weight: 600;
+  color: #1e293b;
+}
+
+.batch-status__download {
+  margin-left: auto;
+  text-align: right;
+}
+
+.batch-status__meta {
+  font-size: 0.875rem;
+  color: #64748b;
+}
+
+.batch-status__summary {
+  font-weight: 500;
+  color: #1e293b;
+}
+
+.batch-status__error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  background-color: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 6px;
+  color: #b91c1c;
+}
+
+.batch-status__action-error,
+.batch-job__action-error {
+  font-size: 0.875rem;
+  color: #b91c1c;
+}
+
+/* File rows */
+.batch-jobs {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+}
+
+.batch-jobs:empty {
+  display: none;
+}
+
+.batch-job {
+  display: grid;
+  /* Fixed widths, so that statuses and buttons line up between rows */
+  grid-template-columns: minmax(0, 1fr) 7.5rem 8.25rem;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  padding: 0.75rem 1rem;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.batch-job:last-child {
+  border-bottom: none;
+}
+
+.batch-job__info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  min-width: 0;
+}
+
+.batch-job__name {
+  font-weight: 500;
+  color: #1e293b;
+  overflow-wrap: anywhere;
+}
+
+.batch-job__meta {
+  font-size: 0.8125rem;
+  color: #64748b;
+}
+
+.batch-job__size {
+  white-space: nowrap;
+}
+
+.batch-job .status-badge {
+  justify-self: start;
+}
+
+.batch-job__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  grid-row: 1;
+  grid-column: 3;
+}
+
+.batch-job__problem,
+.batch-job__action-error {
+  grid-column: 1 / -1;
+}
+
+.batch-job__problem {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.5rem 0.75rem;
+  background-color: #fef2f2;
+  border-left: 3px solid #dc2626;
+  border-radius: 4px;
+  font-size: 0.875rem;
+  color: #1e293b;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  .batch-status__download {
+    margin-left: 0;
+    text-align: left;
+  }
+
+  .batch-job {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+  }
+
+  .batch-job__actions {
+    grid-row: auto;
+    grid-column: 1 / -1;
+  }
+}

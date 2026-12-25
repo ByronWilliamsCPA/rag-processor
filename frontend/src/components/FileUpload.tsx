@@ -2,44 +2,46 @@
  * FileUpload component with drag-and-drop support.
  */
 
-import { useCallback, useMemo } from 'react';
-import { useDropzone, type FileRejection } from 'react-dropzone';
-import { useUploadStore } from '@/store/uploadStore';
-import { useUpload } from '@/hooks/useUpload';
+import { useCallback, useId, useMemo, useState } from 'react'
+import { ErrorCode, useDropzone, type FileRejection } from 'react-dropzone'
+import { useUploadStore } from '@/store/uploadStore'
+import { useUpload } from '@/hooks/useUpload'
+import { formatFileSize } from '@/lib/format'
 import {
-  ALLOWED_MIME_TYPES,
+  ACCEPTED_FILE_TYPES,
   MAX_FILE_SIZE_BYTES,
   MAX_FILE_SIZE_MB,
-  type FileWithPreview,
-} from '@/types/upload';
-import './FileUpload.css';
+  type IngestResponse,
+} from '@/types/upload'
+import './FileUpload.css'
 
 /**
- * Format file size to human-readable string.
+ * Say why a file was refused. The library's own text lists every accepted type.
  */
-function formatFileSize(bytes: number): string {
-  if (bytes <= 0) return '0 Bytes';
-
-  const k = 1024;
-  const sizes = ['Bytes', 'KB', 'MB', 'GB'];
-  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
-
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+function describeRejection({ file, errors }: FileRejection): string {
+  switch (errors[0]?.code) {
+    case ErrorCode.FileInvalidType:
+      return `${file.name}: this file type is not supported`
+    case ErrorCode.FileTooLarge:
+      return `${file.name}: this file is ${formatFileSize(file.size)}. Files over ${MAX_FILE_SIZE_MB} MB cannot be uploaded.`
+    default:
+      return `${file.name}: ${errors[0]?.message || 'Invalid file'}`
+  }
 }
 
 /**
  * Get file type icon based on MIME type.
  */
 function getFileIcon(mimeType: string): string {
-  if (mimeType.startsWith('image/')) return '🖼️';
-  if (mimeType.startsWith('audio/')) return '🎵';
-  if (mimeType.startsWith('video/')) return '🎬';
-  if (mimeType === 'application/pdf') return '📄';
-  if (mimeType.includes('word') || mimeType.includes('document')) return '📝';
-  if (mimeType.includes('excel') || mimeType.includes('spreadsheet')) return '📊';
-  if (mimeType.includes('powerpoint') || mimeType.includes('presentation')) return '📽️';
-  if (mimeType.startsWith('text/')) return '📃';
-  return '📁';
+  if (mimeType.startsWith('image/')) return '🖼️'
+  if (mimeType.startsWith('audio/')) return '🎵'
+  if (mimeType.startsWith('video/')) return '🎬'
+  if (mimeType === 'application/pdf') return '📄'
+  if (mimeType.includes('word') || mimeType.includes('document')) return '📝'
+  if (mimeType.includes('excel') || mimeType.includes('spreadsheet')) return '📊'
+  if (mimeType.includes('powerpoint') || mimeType.includes('presentation')) return '📽️'
+  if (mimeType.startsWith('text/')) return '📃'
+  return '📁'
 }
 
 export function FileUpload() {
@@ -48,61 +50,48 @@ export function FileUpload() {
     isUploading,
     uploadProgress,
     error,
-    response,
+    responses,
     addFiles,
     removeFile,
     clearFiles,
     setError,
-  } = useUploadStore();
+  } = useUploadStore()
 
-  const { upload } = useUpload();
+  const { upload } = useUpload()
+
+  // Why files of the last choice were left out, one line for each
+  const [refusal, setRefusal] = useState<string | null>(null)
 
   const handleRetry = useCallback(() => {
     // Clear the error and retry the upload
-    setError(null);
-    upload();
-  }, [setError, upload]);
+    setError(null)
+    upload()
+  }, [setError, upload])
 
   const onDrop = useCallback(
     (acceptedFiles: File[], fileRejections: FileRejection[]) => {
-      // Handle rejected files
-      if (fileRejections.length > 0) {
-        const errors = fileRejections.map((r) => `${r.file.name}: ${r.errors[0]?.message || 'Invalid file'}`);
-        setError(errors.join('; '));
-        return;
-      }
-
-      // Add previews for images
-      const filesWithPreview: FileWithPreview[] = acceptedFiles.map((file) =>
-        Object.assign(file, {
-          preview: file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined,
-        }),
-      );
-
-      addFiles(filesWithPreview);
+      setRefusal(fileRejections.map(describeRejection).join('\n') || null)
+      if (acceptedFiles.length > 0) addFiles(acceptedFiles)
     },
-    [addFiles, setError],
-  );
+    [addFiles]
+  )
 
   const { getRootProps, getInputProps, isDragActive, isDragReject } = useDropzone({
     onDrop,
-    accept: ALLOWED_MIME_TYPES.reduce(
-      (acc, type) => ({ ...acc, [type]: [] }),
-      {} as Record<string, string[]>,
-    ),
+    accept: ACCEPTED_FILE_TYPES,
     maxSize: MAX_FILE_SIZE_BYTES,
     disabled: isUploading,
-  });
+  })
 
-  const totalSize = useMemo(() => files.reduce((acc, f) => acc + f.size, 0), [files]);
+  const totalSize = useMemo(() => files.reduce((acc, f) => acc + f.size, 0), [files])
 
   const dropzoneClassName = useMemo(() => {
-    const classes = ['dropzone'];
-    if (isDragActive) classes.push('dropzone--active');
-    if (isDragReject) classes.push('dropzone--reject');
-    if (isUploading) classes.push('dropzone--disabled');
-    return classes.join(' ');
-  }, [isDragActive, isDragReject, isUploading]);
+    const classes = ['dropzone']
+    if (isDragActive) classes.push('dropzone--active')
+    if (isDragReject) classes.push('dropzone--reject')
+    if (isUploading) classes.push('dropzone--disabled')
+    return classes.join(' ')
+  }, [isDragActive, isDragReject, isUploading])
 
   return (
     <div className="file-upload">
@@ -123,31 +112,13 @@ export function FileUpload() {
         </div>
       </div>
 
+      {refusal && <ProblemAlert message={refusal} onDismiss={() => setRefusal(null)} />}
       {error && (
-        <div className="upload-error" role="alert">
-          <span className="error-icon">⚠️</span>
-          <div className="error-content">
-            <span className="error-message">{error}</span>
-            {files.length > 0 && (
-              <button
-                type="button"
-                className="btn btn-retry"
-                onClick={handleRetry}
-                aria-label="Retry upload"
-              >
-                Retry
-              </button>
-            )}
-          </div>
-          <button
-            type="button"
-            className="error-dismiss"
-            onClick={() => setError(null)}
-            aria-label="Dismiss error"
-          >
-            ×
-          </button>
-        </div>
+        <ProblemAlert
+          message={error}
+          onDismiss={() => setError(null)}
+          onRetry={files.length > 0 ? handleRetry : undefined}
+        />
       )}
 
       {files.length > 0 && (
@@ -167,7 +138,7 @@ export function FileUpload() {
 
           <ul className="file-items">
             {files.map((file) => (
-              <li key={file.name} className="file-item">
+              <li key={file.id} className="file-item">
                 <span className="file-icon">{getFileIcon(file.type)}</span>
                 <div className="file-info">
                   <span className="file-name" title={file.name}>
@@ -180,7 +151,7 @@ export function FileUpload() {
                 <button
                   type="button"
                   className="file-remove"
-                  onClick={() => removeFile(file.name)}
+                  onClick={() => removeFile(file.id)}
                   disabled={isUploading}
                   aria-label={`Remove ${file.name}`}
                 >
@@ -201,22 +172,98 @@ export function FileUpload() {
         </div>
       )}
 
-      {response && (
+      {responses.length > 0 && (
         <div className="upload-success" role="status">
           <span className="success-icon">✓</span>
           <div className="success-content">
-            <strong>{response.message}</strong>
-            <p>Batch ID: {response.batch_id}</p>
-            <ul className="job-list">
-              {response.jobs.map((job) => (
-                <li key={job.job_id}>
-                  {job.filename} - {job.status}
-                </li>
-              ))}
-            </ul>
+            {responses.length > 1 && (
+              <p>
+                The files were sent in {responses.length} parts because of their size. Each part is
+                a batch of its own.
+              </p>
+            )}
+            {responses.map((response) => (
+              <UploadResult key={response.batch_id} response={response} />
+            ))}
           </div>
         </div>
       )}
     </div>
-  );
+  )
+}
+
+interface ProblemAlertProps {
+  message: string
+  onDismiss: () => void
+  /** Leave out when there is nothing to repeat */
+  onRetry?: () => void
+}
+
+function ProblemAlert({ message, onDismiss, onRetry }: ProblemAlertProps) {
+  return (
+    <div className="upload-error" role="alert">
+      <span className="error-icon">⚠️</span>
+      <div className="error-content">
+        <span className="error-message">{message}</span>
+        {onRetry && (
+          <button
+            type="button"
+            className="btn btn-retry"
+            onClick={onRetry}
+            aria-label="Retry upload"
+          >
+            Retry
+          </button>
+        )}
+      </div>
+      <button
+        type="button"
+        className="error-dismiss"
+        onClick={onDismiss}
+        aria-label="Dismiss error"
+      >
+        ×
+      </button>
+    </div>
+  )
+}
+
+function UploadResult({ response }: { response: IngestResponse }) {
+  const rejectedTitleId = useId()
+
+  return (
+    <div className="upload-result">
+      <strong>{response.message}</strong>
+      <p>Batch ID: {response.batch_id}</p>
+      {response.tracked === false && (
+        <p>
+          The files were stored, but background processing is turned off on this server. They will
+          not be processed now.
+        </p>
+      )}
+      {response.rejected && response.rejected.length > 0 && (
+        <div className="rejected-files">
+          <p id={rejectedTitleId}>Files not accepted</p>
+          <ul className="job-list" aria-labelledby={rejectedTitleId}>
+            {response.rejected.map((file, index) => (
+              // Names can repeat and the list never changes
+              <li key={index}>
+                {file.filename}: {file.reason}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {/* For a tracked batch, the status panel lists the files */}
+      {!response.tracked && (
+        <ul className="job-list">
+          {response.jobs.map((job) => (
+            <li key={job.job_id}>
+              {job.filename} - {response.tracked === false ? 'stored' : job.status}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
 }
