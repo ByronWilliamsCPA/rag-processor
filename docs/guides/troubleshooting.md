@@ -381,9 +381,10 @@ The status panel is below the upload box after an upload. Each batch also has a 
 
   Wait a moment.
 
-- **"Updating live."** and **"Checking for updates every 5 seconds."**
+- **"Updating live."** and **"Checking for updates regularly."**
 
-  Both are normal. The second means the live connection is not in use.
+  Both are normal. The second means the live connection is not in use. With several batches
+  open, the panels take turns and each is updated less often.
 
 - **"This batch was not found. It may have been removed, or it may belong to someone else."**
 
@@ -391,10 +392,16 @@ The status panel is below the upload box after an upload. Each batch also has a 
   complete. Batches are removed 7 days after their last change, unless your operator set
   another period.
 
-- **"Could not get the latest status. Trying again every 5 seconds."**
+- **"Could not get the latest status. Trying again shortly."**
 
   The page cannot get an answer from the server. What you see may be out of date. Check your
   connection, or wait and click **Try again**.
+
+- **"Too many requests. Waiting before trying again."**
+
+  The server is receiving too many requests from your address, which you may share with other
+  people or tabs. The page waits as long as the server asks, usually a minute, and then carries
+  on by itself. Close tabs you do not need.
 
 - **"Some files are no longer stored here, so they are not listed. Upload them again if you
   still need their results."**
