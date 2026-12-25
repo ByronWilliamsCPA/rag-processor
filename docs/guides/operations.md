@@ -156,7 +156,7 @@ gateway's port to a network, and do not point the tunnel at the gateway itself. 
 | `rag_processor_queue_workers` | `queue` | Of those, the ones serving each queue |
 | `rag_processor_workers_lost` | `queues` | Workers that went silent without being told to stop, by the queues they served |
 | `rag_processor_redis_up` | | 1 if the gateway could read Redis |
-| `rag_processor_disk_size_bytes` | `directory` | Size of the disk that holds `uploads` or `results` |
+| `rag_processor_disk_size_bytes` | `directory` | Used plus writable space on the disk of `uploads` or `results` |
 | `rag_processor_disk_free_bytes` | `directory` | Space the service can still write on that disk |
 | `rag_processor_build_info` | `version` | The running release |
 
@@ -167,9 +167,10 @@ HTTP figures belong to one gateway replica, so add them across replicas (`sum`).
 from Redis and are the same on every replica, so use `max`. They are absent when `RAG_PROCESSOR_ENQUEUE_ENABLED` is
 off.
 
-The disk figures are measured by the gateway at each scrape and do not need Redis. With the Compose volumes, both
-directories are usually on the same disk as Redis's data and Docker's images, so both report the same numbers. A
-directory the gateway cannot read is left out, and a warning in its log names it. Inodes are not measured.
+The disk figures are measured by the gateway at each scrape and do not need Redis. Free divided by size is what `df`
+shows as not used, so blocks reserved for the system count as neither. With the Compose volumes, both directories are
+usually on the same disk as Redis's data and Docker's images, so both report the same numbers. A directory the gateway
+cannot read is left out, and a warning in its log names it. Inodes are not measured.
 
 ### Prometheus and Grafana
 

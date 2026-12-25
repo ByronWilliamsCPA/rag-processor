@@ -193,7 +193,7 @@ def _disk_families() -> Iterator[Metric]:
     """
     size = GaugeMetricFamily(
         "rag_processor_disk_size_bytes",
-        "Size of the disk that holds a data directory.",
+        "Used plus writable space on the disk of a data directory.",
         labels=["directory"],
     )
     free = GaugeMetricFamily(
@@ -214,7 +214,9 @@ def _disk_families() -> Iterator[Metric]:
                 error=type(exc).__name__,
             )
             continue
-        size.add_metric([name], usage.total)
+        # As df counts it, without the blocks reserved for the system. Against
+        # the whole disk, a large reservation makes a nearly empty one look full.
+        size.add_metric([name], usage.used + usage.free)
         free.add_metric([name], usage.free)
     yield size
     yield free

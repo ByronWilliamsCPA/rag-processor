@@ -195,8 +195,8 @@ class TestDiskSpace:
         self, directories: dict[str, Path], client: TestClient
     ) -> None:
         disks = {
-            str(directories["uploads"]): SimpleNamespace(total=1000, free=30),
-            str(directories["results"]): SimpleNamespace(total=5000, free=4900),
+            str(directories["uploads"]): SimpleNamespace(used=970, free=30),
+            str(directories["results"]): SimpleNamespace(used=100, free=4900),
         }
 
         with patch.object(metrics.shutil, "disk_usage", side_effect=disks.__getitem__):
@@ -207,14 +207,26 @@ class TestDiskSpace:
         assert _value(samples, self.SIZE, directory="results") == 5000
         assert _value(samples, self.FREE, directory="results") == 4900
 
+    def test_reserved_blocks_do_not_make_a_disk_look_full(
+        self, directories: dict[str, Path], client: TestClient
+    ) -> None:
+        """Most of this one is kept for the system: df shows 10 percent used."""
+        disk = SimpleNamespace(total=1000, used=10, free=90)
+
+        with patch.object(metrics.shutil, "disk_usage", return_value=disk):
+            samples = _scrape(client)
+
+        size = _value(samples, self.SIZE, directory="uploads")
+        assert _value(samples, self.FREE, directory="uploads") / size == 0.9
+
     def test_the_figures_are_those_of_the_disk(
         self, directories: dict[str, Path], client: TestClient
     ) -> None:
         samples = _scrape(client)
 
-        size = shutil.disk_usage(directories["uploads"]).total
-        assert _value(samples, self.SIZE, directory="uploads") == size
-        assert 0 < _value(samples, self.FREE, directory="uploads") <= size
+        total = shutil.disk_usage(directories["uploads"]).total
+        size = _value(samples, self.SIZE, directory="uploads")
+        assert 0 < _value(samples, self.FREE, directory="uploads") <= size <= total
 
     @pytest.mark.parametrize("enqueue", [True, False])
     def test_reported_when_redis_cannot_be_read_and_without_a_queue(
