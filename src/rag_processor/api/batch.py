@@ -1,18 +1,34 @@
-"""Batch and job status API endpoints.
+"""Batch and job API endpoints.
 
-Provides endpoints for querying batch and job status.
+Lists a user's batches, reports batch and job status, serves results and
+retries failed jobs.
 """
 
 from __future__ import annotations
 
-from typing import Annotated
+import asyncio
+from typing import TYPE_CHECKING, Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from redis.exceptions import RedisError
+from starlette.background import BackgroundTask
 
-from rag_processor.auth.dependencies import ensure_batch_owned, get_current_user
+from rag_processor.api.results import (
+    has_result,
+    result_files,
+    safe_stem,
+    write_zip,
+)
+from rag_processor.auth.dependencies import (
+    batch_is_owned_by,
+    ensure_batch_owned,
+    get_current_user,
+)
 from rag_processor.auth.models import CloudflareUser
+from rag_processor.core.config import settings
 from rag_processor.models.batch import (
     BatchStatus,
 )
@@ -23,7 +39,15 @@ from rag_processor.models.job import (
     Pipeline,
 )
 from rag_processor.models.job_errors import suggested_action_for
-from rag_processor.queue.jobs import get_batch_status_async, get_job_status_async
+from rag_processor.queue.jobs import (
+    get_batch_status_async,
+    get_job_status_async,
+    retry_failed_job,
+)
+from rag_processor.queue.redis_store import get_redis_store
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 router = APIRouter(prefix="/batch", tags=["batch"])
 
@@ -44,6 +68,7 @@ class JobDetailResponse(BaseModel):
         error_code (str | None): Machine-readable failure reason.
         error_message (str | None): Error message if failed.
         suggested_action (str | None): What the user can do about the failure.
+        has_result (bool): Whether there is a result to download.
         retry_count (int): Number of retry attempts.
         created_at (str): When the job was created.
         started_at (str | None): When processing started.
@@ -62,6 +87,7 @@ class JobDetailResponse(BaseModel):
     error_code: str | None = None
     error_message: str | None = None
     suggested_action: str | None = None
+    has_result: bool = False
     retry_count: int = 0
     created_at: str
     started_at: str | None = None
@@ -90,6 +116,7 @@ class JobDetailResponse(BaseModel):
             error_code=job.error_code,
             error_message=job.error_message,
             suggested_action=suggested_action_for(job.error_code),
+            has_result=has_result(job),
             retry_count=job.retry_count,
             created_at=job.created_at.isoformat(),
             started_at=job.started_at.isoformat() if job.started_at else None,
@@ -119,6 +146,299 @@ class BatchDetailResponse(BaseModel):
     failed_files: int = 0
     created_at: str
     jobs: list[JobDetailResponse] = Field(default_factory=list)
+
+
+class BatchSummaryResponse(BaseModel):
+    """One batch in the list.
+
+    Attributes:
+        batch_id (UUID): Unique batch identifier.
+        status (BatchStatus): Current batch status.
+        total_files (int): Total number of files in the batch.
+        completed_files (int): Number of completed files.
+        failed_files (int): Number of failed files.
+        created_at (str): When the batch was created.
+        updated_at (str): When the batch last changed.
+    """
+
+    batch_id: UUID
+    status: BatchStatus
+    total_files: int
+    completed_files: int
+    failed_files: int
+    created_at: str
+    updated_at: str
+
+
+class BatchListResponse(BaseModel):
+    """A page of the user's batches.
+
+    Attributes:
+        batches (list[BatchSummaryResponse]): Batches on this page, newest first.
+        total (int): Number of batches that match, on all pages.
+        limit (int): Page size that was applied.
+        offset (int): Number of batches skipped.
+    """
+
+    batches: list[BatchSummaryResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+@router.get(
+    "",
+    response_model=BatchListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="List batches",
+    description=(
+        "List the signed-in user's batches, newest first. Batches expire after "
+        "the job retention period."
+    ),
+)
+async def list_batches(
+    user: Annotated[CloudflareUser, Depends(get_current_user)],
+    status_filter: Annotated[BatchStatus | None, Query(alias="status")] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> BatchListResponse:
+    """List the user's batches.
+
+    Args:
+        user (Annotated[CloudflareUser, Depends(get_current_user)]): Authenticated user.
+        status_filter (Annotated[BatchStatus | None, Query(alias='status')]): Only
+            batches with this status.
+        limit (Annotated[int, Query(ge=1, le=100)]): Page size.
+        offset (Annotated[int, Query(ge=0)]): Batches to skip.
+
+    Returns:
+        BatchListResponse: One page of batches.
+    """
+    batches = await asyncio.to_thread(
+        get_redis_store().get_batches_by_email, user.email
+    )
+    matching = [
+        batch
+        for batch in batches
+        if batch_is_owned_by(
+            batch, requester_user_id=user.user_id, requester_email=user.email
+        )
+        and status_filter in (None, batch.status)
+    ]
+    return BatchListResponse(
+        batches=[
+            BatchSummaryResponse(
+                batch_id=batch.batch_id,
+                status=batch.status,
+                total_files=batch.total_files,
+                completed_files=batch.completed_files,
+                failed_files=batch.failed_files,
+                created_at=batch.created_at.isoformat(),
+                updated_at=batch.updated_at.isoformat(),
+            )
+            for batch in matching[offset : offset + limit]
+        ],
+        total=len(matching),
+        limit=limit,
+        offset=offset,
+    )
+
+
+async def _owned_job(job_id: UUID, user: CloudflareUser) -> Job:
+    """Load a job that belongs to the user.
+
+    Args:
+        job_id (UUID): Job identifier.
+        user (CloudflareUser): The caller.
+
+    Returns:
+        Job: The job.
+
+    Raises:
+        HTTPException: 404 if there is no such job or it is someone else's.
+    """
+    not_found = f"Job {job_id} not found"
+    job = await get_job_status_async(job_id)
+    if job is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=not_found)
+
+    # A job inherits ownership from its parent batch.
+    batch, _ = await get_batch_status_async(job.batch_id)
+    ensure_batch_owned(
+        batch, batch_id=job.batch_id, user=user, not_found_detail=not_found
+    )
+    return job
+
+
+def _attachment(path: Path, filename: str, media_type: str) -> FileResponse:
+    """Send a file as a download that browsers do not cache or render.
+
+    Args:
+        path (Path): File to send.
+        filename (str): Name to save it as.
+        media_type (str): Content type.
+
+    Returns:
+        FileResponse: The response.
+    """
+    return FileResponse(
+        path,
+        filename=filename,
+        media_type=media_type,
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+async def _zip_attachment(
+    entries: list[tuple[str, Path]], filename: str
+) -> FileResponse:
+    """Package files and send the archive, deleting it afterwards.
+
+    Args:
+        entries (list[tuple[str, Path]]): Name in the archive and source file.
+        filename (str): Name to save the archive as.
+
+    Returns:
+        FileResponse: The response.
+    """
+    archive = await asyncio.to_thread(write_zip, entries)
+    response = _attachment(archive, filename, "application/zip")
+    response.background = BackgroundTask(archive.unlink, missing_ok=True)
+    return response
+
+
+@router.get(
+    "/job/{job_id}/result",
+    response_class=FileResponse,
+    summary="Download a job result",
+    description=(
+        "Download what processing produced for one file. A single result file "
+        "is sent as it is, several are sent as a ZIP archive."
+    ),
+    responses={404: {"description": "Job or result not found"}},
+)
+async def get_job_result(
+    job_id: UUID,
+    user: Annotated[CloudflareUser, Depends(get_current_user)],
+) -> FileResponse:
+    """Download one job's result.
+
+    Args:
+        job_id (UUID): Job identifier.
+        user (Annotated[CloudflareUser, Depends(get_current_user)]): Authenticated user.
+
+    Returns:
+        FileResponse: The result file or a ZIP of the result files.
+
+    Raises:
+        HTTPException: 404 if the caller has no such job or it has no result.
+    """
+    job = await _owned_job(job_id, user)
+    files = await asyncio.to_thread(result_files, job)
+    if not files:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="This job has no result")
+
+    stem = safe_stem(job.filename)
+    if len(files) == 1:
+        (only,) = files
+        media_type = "application/json" if only.suffix == ".json" else "text/plain"
+        return _attachment(only, f"{stem}-result{only.suffix}", media_type)
+    return await _zip_attachment(
+        [(path.name, path) for path in files], f"{stem}-results.zip"
+    )
+
+
+@router.get(
+    "/{batch_id}/results",
+    response_class=FileResponse,
+    summary="Download batch results",
+    description="Download the results of every completed job as one ZIP archive.",
+    responses={404: {"description": "Batch or results not found"}},
+)
+async def get_batch_results(
+    batch_id: UUID,
+    user: Annotated[CloudflareUser, Depends(get_current_user)],
+) -> FileResponse:
+    """Download all results of a batch.
+
+    Args:
+        batch_id (UUID): Batch identifier.
+        user (Annotated[CloudflareUser, Depends(get_current_user)]): Authenticated user.
+
+    Returns:
+        FileResponse: ZIP with one folder per completed job.
+
+    Raises:
+        HTTPException: 404 if the caller has no such batch or it has no results.
+    """
+    batch, jobs = await get_batch_status_async(batch_id)
+    batch = ensure_batch_owned(
+        batch,
+        batch_id=batch_id,
+        user=user,
+        not_found_detail=f"Batch {batch_id} not found",
+    )
+
+    ordered = sorted(jobs, key=lambda job: (job.created_at, str(job.job_id)))
+    entries: list[tuple[str, Path]] = []
+    for number, job in enumerate(ordered, start=1):
+        # The number keeps folders apart when two uploads share a name.
+        folder = f"{number:03d}-{safe_stem(job.filename)}"
+        files = await asyncio.to_thread(result_files, job)
+        entries.extend((f"{folder}/{path.name}", path) for path in files)
+    if not entries:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, detail="This batch has no results"
+        )
+
+    return await _zip_attachment(entries, f"batch-{str(batch_id)[:8]}-results.zip")
+
+
+@router.post(
+    "/job/{job_id}/retry",
+    response_model=JobDetailResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Retry a failed job",
+    description="Queue a failed job again, using the file that was uploaded.",
+    responses={
+        404: {"description": "Job not found"},
+        409: {"description": "The job has not failed"},
+        503: {"description": "Background processing is not available"},
+    },
+)
+async def retry_job(
+    job_id: UUID,
+    user: Annotated[CloudflareUser, Depends(get_current_user)],
+) -> JobDetailResponse:
+    """Run a failed job again.
+
+    Args:
+        job_id (UUID): Job identifier.
+        user (Annotated[CloudflareUser, Depends(get_current_user)]): Authenticated user.
+
+    Returns:
+        JobDetailResponse: The queued job.
+
+    Raises:
+        HTTPException: 404 for an unknown job, 409 if it has not failed, 503 if
+            it cannot be queued.
+    """
+    await _owned_job(job_id, user)
+    unavailable = "Background processing is not available. Try again later."
+    if not settings.enqueue_enabled:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=unavailable)
+
+    try:
+        job = await asyncio.to_thread(retry_failed_job, job_id)
+    except (RedisError, OSError) as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, detail=unavailable
+        ) from exc
+    if job is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, detail="Only a failed job can be retried"
+        )
+    return JobDetailResponse.from_job(job)
 
 
 @router.get(
@@ -209,27 +529,7 @@ async def get_job(
 
     Returns:
         JobDetailResponse: JobDetailResponse with job metadata and processing state.
-
-    Raises:
-        HTTPException: 404 if job not found or caller does not own its batch.
     """
-    job = await get_job_status_async(job_id)
-
-    if job is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Job {job_id} not found",
-        )
-
-    # A job inherits ownership from its parent batch.
-    # Non-blocking Redis read (offloaded to a thread inside the wrapper).
-    batch, _ = await get_batch_status_async(job.batch_id)
-    # 404 (not 403) for missing or non-owned batches; see ensure_batch_owned.
-    ensure_batch_owned(
-        batch,
-        batch_id=job.batch_id,
-        user=user,
-        not_found_detail=f"Job {job_id} not found",
-    )
+    job = await _owned_job(job_id, user)
 
     return JobDetailResponse.from_job(job)

@@ -62,6 +62,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **api**: `GET /api/v1/batch` lists the user's batches, newest first, with `status`, `limit` and `offset`.
+- **api**: results can be downloaded per file (`GET /api/v1/batch/job/{job_id}/result`) or per batch as a ZIP
+  (`GET /api/v1/batch/{batch_id}/results`). Job responses include `has_result`. Batches uploaded before this release
+  do not appear in the list.
+- **api**: `POST /api/v1/batch/job/{job_id}/retry` queues a failed job again, without uploading the file a second time.
 - **pipelines**: hand-off to Prepare-Doc (`POST /process`) and Prepare-Audio (`POST /api/v1/process`, then status and
   results). Temporary failures are retried within the job's time limit. Results are written to
   `{result_dir}/{trace_id}/01-preprocessed/` or `02-transcribed/`. Job responses include `trace_id`, which is also

@@ -243,7 +243,12 @@ def create_app() -> FastAPI:
             "X-Request-ID",
             "Cf-Access-Jwt-Assertion",
         ],
-        expose_headers=["X-Correlation-ID", "X-Request-ID"],
+        expose_headers=[
+            "X-Correlation-ID",
+            "X-Request-ID",
+            # The name of a downloaded result file.
+            "Content-Disposition",
+        ],
     )
 
     # Correlation ID middleware for distributed tracing.

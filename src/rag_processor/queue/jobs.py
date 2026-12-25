@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from redis.exceptions import RedisError
 from rq.timeouts import JobTimeoutException
@@ -533,6 +533,55 @@ def _fail_job(store: RedisStore, job: Job, code: JobErrorCode) -> bool:
     update_batch_progress(job.batch_id)
     store.clear_active(job.job_id)
     return failed
+
+
+def retry_failed_job(job_id: UUID | str) -> Job | None:
+    """Put a failed job back in its queue.
+
+    Args:
+        job_id (UUID | str): Job identifier.
+
+    Returns:
+        Job | None: The queued job, or None if it is not failed or no longer
+            exists.
+
+    Raises:
+        Exception: If the queue does not accept the job. The job stays failed.
+    """
+    store = get_redis_store()
+    if not store.requeue_failed_job(job_id, uuid4()):
+        return None
+    job = store.get_job(job_id)
+    if job is None:
+        return None
+
+    # Announced before it is queued, so it cannot arrive after "processing".
+    _publish(
+        create_job_event(
+            EventType.JOB_QUEUED,
+            job.batch_id,
+            job.job_id,
+            job.status.value,
+            f"{job.filename} is waiting to be processed",
+            filename=job.filename,
+        )
+    )
+    update_batch_progress(job.batch_id)
+
+    try:
+        get_queue_client().enqueue(
+            process_job_task,
+            str(job.job_id),
+            priority=job.priority,
+            job_timeout=_job_timeout(job),
+        )
+    except Exception:
+        logger.exception("Failed to enqueue a retried job", job_id=str(job_id))
+        _fail_job(store, job, JobErrorCode.SERVICE_UNAVAILABLE)
+        raise
+
+    logger.info("Job queued again", job_id=str(job_id), batch_id=str(job.batch_id))
+    return job
 
 
 def fail_stale_jobs() -> int:

@@ -185,6 +185,232 @@
         ]
       }
     },
+    "/api/v1/batch": {
+      "get": {
+        "tags": [
+          "batch"
+        ],
+        "summary": "List batches",
+        "description": "List the signed-in user's batches, newest first. Batches expire after the job retention period.",
+        "operationId": "list_batches_api_v1_batch_get",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/BatchStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 20,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchListResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CloudflareAccessJwt": []
+          }
+        ]
+      }
+    },
+    "/api/v1/batch/job/{job_id}/result": {
+      "get": {
+        "tags": [
+          "batch"
+        ],
+        "summary": "Download a job result",
+        "description": "Download what processing produced for one file. A single result file is sent as it is, several are sent as a ZIP archive.",
+        "operationId": "get_job_result_api_v1_batch_job__job_id__result_get",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "Job or result not found"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CloudflareAccessJwt": []
+          }
+        ]
+      }
+    },
+    "/api/v1/batch/{batch_id}/results": {
+      "get": {
+        "tags": [
+          "batch"
+        ],
+        "summary": "Download batch results",
+        "description": "Download the results of every completed job as one ZIP archive.",
+        "operationId": "get_batch_results_api_v1_batch__batch_id__results_get",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Batch Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "Batch or results not found"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CloudflareAccessJwt": []
+          }
+        ]
+      }
+    },
+    "/api/v1/batch/job/{job_id}/retry": {
+      "post": {
+        "tags": [
+          "batch"
+        ],
+        "summary": "Retry a failed job",
+        "description": "Queue a failed job again, using the file that was uploaded.",
+        "operationId": "retry_job_api_v1_batch_job__job_id__retry_post",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobDetailResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Job not found"
+          },
+          "409": {
+            "description": "The job has not failed"
+          },
+          "503": {
+            "description": "Background processing is not available"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CloudflareAccessJwt": []
+          }
+        ]
+      }
+    },
     "/api/v1/batch/{batch_id}": {
       "get": {
         "tags": [
@@ -370,6 +596,38 @@
         "title": "BatchDetailResponse",
         "description": "Response model for batch details.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    created_by_email (str): Email of the user who created the batch.\n    status (BatchStatus): Current batch status.\n    total_files (int): Total number of files in the batch.\n    completed_files (int): Number of completed files.\n    failed_files (int): Number of failed files.\n    created_at (str): When the batch was created.\n    jobs (list[JobDetailResponse]): List of jobs in the batch."
       },
+      "BatchListResponse": {
+        "properties": {
+          "batches": {
+            "items": {
+              "$ref": "#/components/schemas/BatchSummaryResponse"
+            },
+            "type": "array",
+            "title": "Batches"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "limit": {
+            "type": "integer",
+            "title": "Limit"
+          },
+          "offset": {
+            "type": "integer",
+            "title": "Offset"
+          }
+        },
+        "type": "object",
+        "required": [
+          "batches",
+          "total",
+          "limit",
+          "offset"
+        ],
+        "title": "BatchListResponse",
+        "description": "A page of the user's batches.\n\nAttributes:\n    batches (list[BatchSummaryResponse]): Batches on this page, newest first.\n    total (int): Number of batches that match, on all pages.\n    limit (int): Page size that was applied.\n    offset (int): Number of batches skipped."
+      },
       "BatchStatus": {
         "type": "string",
         "enum": [
@@ -381,6 +639,50 @@
         ],
         "title": "BatchStatus",
         "description": "Status of a batch of uploaded files.\n\nAttributes:\n    QUEUED: Batch is queued for processing.\n    PROCESSING: At least one job is being processed.\n    COMPLETED: All jobs completed successfully.\n    PARTIAL: Some jobs completed, some failed.\n    FAILED: All jobs failed."
+      },
+      "BatchSummaryResponse": {
+        "properties": {
+          "batch_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Batch Id"
+          },
+          "status": {
+            "$ref": "#/components/schemas/BatchStatus"
+          },
+          "total_files": {
+            "type": "integer",
+            "title": "Total Files"
+          },
+          "completed_files": {
+            "type": "integer",
+            "title": "Completed Files"
+          },
+          "failed_files": {
+            "type": "integer",
+            "title": "Failed Files"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "batch_id",
+          "status",
+          "total_files",
+          "completed_files",
+          "failed_files",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "BatchSummaryResponse",
+        "description": "One batch in the list.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    status (BatchStatus): Current batch status.\n    total_files (int): Total number of files in the batch.\n    completed_files (int): Number of completed files.\n    failed_files (int): Number of failed files.\n    created_at (str): When the batch was created.\n    updated_at (str): When the batch last changed."
       },
       "Body_ingest_files_api_v1_ingest_post": {
         "properties": {
@@ -581,6 +883,11 @@
             ],
             "title": "Suggested Action"
           },
+          "has_result": {
+            "type": "boolean",
+            "title": "Has Result",
+            "default": false
+          },
           "retry_count": {
             "type": "integer",
             "title": "Retry Count",
@@ -627,7 +934,7 @@
           "created_at"
         ],
         "title": "JobDetailResponse",
-        "description": "Response model for job details.\n\nAttributes:\n    job_id (UUID): Unique job identifier.\n    batch_id (UUID): Parent batch identifier.\n    trace_id (UUID): Identifies the processing run in the logs of every service.\n    filename (str): Original filename.\n    file_type (str): MIME type of the file.\n    file_size_bytes (int): Size in bytes.\n    classification (FileClassification): File classification.\n    pipeline (Pipeline): Target processing pipeline.\n    status (JobStatus): Current job status.\n    error_code (str | None): Machine-readable failure reason.\n    error_message (str | None): Error message if failed.\n    suggested_action (str | None): What the user can do about the failure.\n    retry_count (int): Number of retry attempts.\n    created_at (str): When the job was created.\n    started_at (str | None): When processing started.\n    completed_at (str | None): When processing completed."
+        "description": "Response model for job details.\n\nAttributes:\n    job_id (UUID): Unique job identifier.\n    batch_id (UUID): Parent batch identifier.\n    trace_id (UUID): Identifies the processing run in the logs of every service.\n    filename (str): Original filename.\n    file_type (str): MIME type of the file.\n    file_size_bytes (int): Size in bytes.\n    classification (FileClassification): File classification.\n    pipeline (Pipeline): Target processing pipeline.\n    status (JobStatus): Current job status.\n    error_code (str | None): Machine-readable failure reason.\n    error_message (str | None): Error message if failed.\n    suggested_action (str | None): What the user can do about the failure.\n    has_result (bool): Whether there is a result to download.\n    retry_count (int): Number of retry attempts.\n    created_at (str): When the job was created.\n    started_at (str | None): When processing started.\n    completed_at (str | None): When processing completed."
       },
       "JobResponse": {
         "properties": {
