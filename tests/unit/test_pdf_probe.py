@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import multiprocessing
+import os
+import subprocess
 import sys
 import time
 import tracemalloc
@@ -115,6 +117,23 @@ class TestUnreadable:
         assert result.sampled_chars == len(LINE)
 
 
+# The uvicorn command, reduced to what matters here: it imports the server, and a
+# probe process runs it again before doing its work.
+_LAUNCHER = """
+import multiprocessing, os, sys
+from pathlib import Path
+
+if multiprocessing.current_process().name != "MainProcess":
+    Path(os.environ["SEEN"]).write_text(str("uvicorn.main" in sys.modules))
+
+import uvicorn.main
+from rag_processor.routing.pdf_probe import probe_pdf
+
+if __name__ == "__main__":
+    probe_pdf(Path(sys.argv[1]), max_pages=1, timeout_seconds=30, memory_mb=1024)
+"""
+
+
 class TestChildProcess:
     """The probe runs where it can be stopped."""
 
@@ -132,6 +151,25 @@ class TestChildProcess:
         result = probe_pdf(path, max_pages=3, timeout_seconds=30, memory_mb=1024)
 
         assert result == measure_text(io.BytesIO(content), max_pages=3)
+
+    def test_server_is_not_imported_again_for_every_file(self, tmp_path: Path) -> None:
+        """Each child runs the launching script, which must find its imports."""
+        pytest.importorskip("uvicorn")
+        launcher = tmp_path / "launcher.py"
+        launcher.write_text(_LAUNCHER)
+        path = self._store(tmp_path, samples.text_pdf())
+        seen = tmp_path / "seen"
+
+        subprocess.run(  # noqa: S603 - fixed command, no user input
+            [sys.executable, str(launcher), str(path)],
+            env={**os.environ, "SEEN": str(seen)},
+            check=True,
+            timeout=60,
+        )
+
+        # From Python 3.13 the child does not run the script again at all.
+        assert seen.exists() or sys.version_info >= (3, 13)
+        assert not seen.exists() or seen.read_text() == "True"
 
     def test_reason_comes_back(self, tmp_path: Path) -> None:
         """A rejection crosses the process boundary."""

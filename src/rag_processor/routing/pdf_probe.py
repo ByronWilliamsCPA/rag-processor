@@ -316,11 +316,18 @@ def _process_context() -> ForkServerContext:
     is safe while this process runs threads, and it imports the PDF libraries
     once instead of once per file.
 
+    Each child also runs the script that started this process, here the
+    ``uvicorn`` command, before it starts work. Preloading ``__main__`` is meant
+    to spare it that, but Python before 3.13 never tells the fork server where
+    the script is, so what the script imports is named as well. Without it,
+    every PDF paid for importing the server again.
+
     Returns:
         ForkServerContext: Context whose server has this module loaded.
     """
     context = multiprocessing.get_context("forkserver")
-    context.set_forkserver_preload(["__main__", __name__])
+    # A module that is not installed is passed over in silence.
+    context.set_forkserver_preload(["__main__", __name__, "uvicorn.main"])
     return context
 
 
