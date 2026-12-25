@@ -267,6 +267,17 @@ class RedisStore:
         for key in keys:
             self._redis.expire(key, ttl)
 
+    def _members(self, key: str) -> set[str]:
+        """Read a set of strings.
+
+        Args:
+            key (str): Redis set key.
+
+        Returns:
+            set[str]: Its members, empty if there is no such set.
+        """
+        return cast("set[str]", self._redis.smembers(key))
+
     def _transact(self, func: Callable[[Any], _T], *keys: str) -> _T:
         """Run a read-then-write that is retried if a watched key changes.
 
@@ -578,7 +589,7 @@ class RedisStore:
             list[Job]: Jobs in the batch, in upload order.
         """
         batch_jobs_key = f"{BATCH_JOBS_KEY_PREFIX}{batch_id}"
-        job_ids = cast("set[str]", self._redis.smembers(batch_jobs_key))
+        job_ids = self._members(batch_jobs_key)
 
         pipe = self._redis.pipeline(transaction=False)
         for job_id in job_ids:
@@ -650,7 +661,7 @@ class RedisStore:
         Returns:
             set[str]: Folder names.
         """
-        return set(cast("set[str]", self._redis.smembers(FINISHED_FOLDERS_KEY)))
+        return self._members(FINISHED_FOLDERS_KEY)
 
     def forget_folder(self, name: str) -> None:
         """Drop a deleted folder from the finished ones.
@@ -751,7 +762,7 @@ class RedisStore:
         """
         # Get all job IDs
         batch_jobs_key = f"{BATCH_JOBS_KEY_PREFIX}{batch_id}"
-        job_ids = cast("set[str]", self._redis.smembers(batch_jobs_key))
+        job_ids = self._members(batch_jobs_key)
 
         # Delete jobs
         for job_id in job_ids:
