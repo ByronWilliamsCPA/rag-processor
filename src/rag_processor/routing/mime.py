@@ -31,6 +31,9 @@ _ALIASES: dict[str, str] = {
 _ZIP = "application/zip"
 _PDF = "application/pdf"
 _UNKNOWN = "application/octet-stream"
+_PDF_HEADER = b"%PDF-"
+# How far into a file PDF readers look for the header.
+_PDF_HEADER_WINDOW = 1024
 
 # Folder that holds the main part of each Office Open XML package type.
 _OFFICE_TYPES: dict[bytes, str] = {
@@ -131,6 +134,12 @@ def _canonical_type(answer: str, stream: BinaryIO, filename: str | None) -> str:
     if mime_type == _UNKNOWN and _starts_like_zip(stream):
         mime_type = _ZIP
 
+    # libmagic wants the header at the start, or after one line feed. PDF readers
+    # also open a file with other white space in front, as some web applications
+    # write it.
+    if mime_type == _UNKNOWN and _starts_like_pdf(stream):
+        mime_type = _PDF
+
     # #CRITICAL: Security: a ZIP archive is only an Office document if its own
     # member list says so. The filename is never evidence, and neither is
     # libmagic, which accepts any archive that starts with a "word/" member.
@@ -161,6 +170,19 @@ def _starts_like_zip(stream: BinaryIO) -> bool:
     """
     stream.seek(0)
     return stream.read(len(_ZIP_FILE_SIGNATURE)) == _ZIP_FILE_SIGNATURE
+
+
+def _starts_like_pdf(stream: BinaryIO) -> bool:
+    """Check for a PDF header with nothing but white space before it.
+
+    Args:
+        stream (BinaryIO): The file content, seekable.
+
+    Returns:
+        bool: True if the first other bytes of the file are a PDF header.
+    """
+    stream.seek(0)
+    return stream.read(_PDF_HEADER_WINDOW).lstrip().startswith(_PDF_HEADER)
 
 
 def _is_text(stream: BinaryIO, charset: str) -> bool:
