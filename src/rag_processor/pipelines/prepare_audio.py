@@ -19,6 +19,8 @@ from rag_processor.utils.logging import get_logger
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    import httpx
+
     from rag_processor.models.job import Job
     from rag_processor.pipelines.client import ServiceClient
 
@@ -61,7 +63,7 @@ def run(
 
     # The full result is required. The other formats are generated from it, and
     # the service may finish without some of them.
-    results = client.get(f"/api/v1/results/{remote_id}")
+    results = _get_accepted_job(client, f"/api/v1/results/{remote_id}")
     _require_transcript(json_object(results))
     files = {"result.json": results.content}
     for name in ARTIFACTS:
@@ -73,6 +75,33 @@ def run(
                 raise
             logger.warning("Artifact not available", artifact=name, problem=exc.detail)
     return files
+
+
+def _get_accepted_job(client: ServiceClient, path: str) -> httpx.Response:
+    """Ask about a job that the service has just accepted.
+
+    Elsewhere a 404 means that the URL is wrong. Here the submit has just worked,
+    so it means that the service no longer has the job: it expired, or an
+    in-memory job store was restarted.
+
+    Args:
+        client (ServiceClient): Client for the service.
+        path (str): Status or results path of the job.
+
+    Returns:
+        httpx.Response: The successful response.
+
+    Raises:
+        PipelineError: If the request failed.
+    """
+    try:
+        return client.get(path)
+    except PipelineError as exc:
+        if exc.status != 404:
+            raise
+        raise PipelineError(
+            JobErrorCode.SERVICE_UNAVAILABLE, exc.detail, status=exc.status
+        ) from exc
 
 
 def _remote_job_id(body: dict[str, Any]) -> str:
@@ -129,7 +158,7 @@ def _wait_until_done(client: ServiceClient, remote_id: str) -> None:
     delay = FIRST_POLL_SECONDS
     while True:
         client.sleep(delay)
-        body = json_object(client.get(f"/api/v1/status/{remote_id}"))
+        body = json_object(_get_accepted_job(client, f"/api/v1/status/{remote_id}"))
         status = body.get("status")
         if status == "completed":
             return
