@@ -776,7 +776,10 @@ default = true
 # Packages: https://cloud.google.com/assured-open-source-software/docs/supported-packages
 
 # Semantic Release Configuration
-# Automates versioning and changelog generation based on conventional commits
+# The release workflow runs `semantic-release version --no-commit
+# --no-vcs-release`: it decides the next version from the commits since the last
+# tag, writes it into the file below for the build, and pushes the tag. Nothing is
+# committed, and the GitHub release and its notes are made by the workflow.
 # Reference: https://python-semantic-release.readthedocs.io/
 [tool.semantic_release]
 # Version location in this file
@@ -795,46 +798,11 @@ allow_zero_version = true  # Allow 0.x.x versions
 match = "(main|master)"
 prerelease = false
 
-[tool.semantic_release.branches.develop]
-match = "develop"
-prerelease = true
-prerelease_token = "dev"
-
-[tool.semantic_release.branches.release]
-match = "release/*"
-prerelease = true
-prerelease_token = "rc"
-
-# Changelog configuration
 [tool.semantic_release.changelog]
-template_dir = "templates"
-changelog_file = "CHANGELOG.md"
-exclude_commit_patterns = [
-    "^chore\\(release\\):",
-    "^ci:",
-    "^build:",
-]
-
-[tool.semantic_release.changelog.environment]
-block_start_string = "{%"
-block_end_string = "%}"
-variable_start_string = "{{"
-variable_end_string = "}}"
-comment_start_string = "{#"
-comment_end_string = "#}"
-trim_blocks = true
-lstrip_blocks = true
-keep_trailing_newline = true
-
-# Remote configuration
-[tool.semantic_release.remote]
-type = "github"
-token = { env = "GH_TOKEN" }
-
-# Publishing configuration
-[tool.semantic_release.publish]
-dist_glob_patterns = ["dist/*"]
-upload_to_vcs_release = true
+# CHANGELOG.md is written by hand. In "update" mode it is only added to where an
+# insertion flag stands, and the file has none, so it stays as it is. Do not
+# change to "init", which replaces the file.
+mode = "update"
 
 # pip-audit configuration
 # See docs/known-vulnerabilities.md for documented rationale on each ignored CVE.
