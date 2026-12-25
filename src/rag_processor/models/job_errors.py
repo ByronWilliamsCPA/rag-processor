@@ -60,7 +60,8 @@ _CATALOG: dict[JobErrorCode, JobErrorInfo] = {
     JobErrorCode.INTERNAL_ERROR: JobErrorInfo(
         message="Something went wrong while processing this file.",
         suggested_action=(
-            "Try again. If it keeps failing, contact support and give them the job ID."
+            "Try again. If it keeps failing, contact support and give them the Batch"
+            " ID and the file name."
         ),
     ),
     JobErrorCode.TIMEOUT: JobErrorInfo(

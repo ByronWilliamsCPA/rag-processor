@@ -52,9 +52,12 @@ function BatchStatus({ batchId }: { batchId: string }) {
       </div>
 
       {batch && (
-        <p className="batch-status__meta">
-          Uploaded <time dateTime={batch.created_at}>{formatDateTime(batch.created_at)}</time>
-        </p>
+        <>
+          <p className="batch-status__meta">
+            Uploaded <time dateTime={batch.created_at}>{formatDateTime(batch.created_at)}</time>
+          </p>
+          <p className="batch-status__meta batch-status__id">Batch ID: {batchId}</p>
+        </>
       )}
 
       {/* Always present, so that screen readers announce changes to it */}

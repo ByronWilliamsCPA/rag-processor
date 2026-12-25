@@ -34,6 +34,10 @@
   color: #64748b;
 }
 
+.batch-status__id {
+  overflow-wrap: anywhere;
+}
+
 .batch-status__summary {
   font-weight: 500;
   color: #1e293b;

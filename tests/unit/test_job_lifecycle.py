@@ -496,6 +496,15 @@ class TestErrorCatalog:
         assert info.message
         assert suggested_action_for(code.value) == info.suggested_action
 
+    @pytest.mark.parametrize("code", list(JobErrorCode))
+    def test_nothing_asks_for_an_id_the_user_cannot_see(
+        self, code: JobErrorCode
+    ) -> None:
+        """The web page shows the Batch ID and file names, never a job ID."""
+        info = describe_job_error(code)
+
+        assert "job id" not in f"{info.message} {info.suggested_action}".lower()
+
     @pytest.mark.parametrize("code", [None, "", "code-from-a-newer-version"])
     def test_unknown_code_has_no_action(self, code: str | None) -> None:
         assert suggested_action_for(code) is None

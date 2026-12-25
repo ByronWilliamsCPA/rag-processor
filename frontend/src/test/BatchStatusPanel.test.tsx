@@ -51,6 +51,13 @@ describe('BatchStatusPanel', () => {
   })
 
   describe('contents', () => {
+    it('shows the Batch ID in full, to be copied into a support request', async () => {
+      mockApi({ [GET_BATCH]: { body: batch([job()]) } })
+      await renderPanel()
+
+      expect(screen.getByText('Batch ID: batch-1')).toBeInTheDocument()
+    })
+
     it('shows progress and every file with its pipeline and status', async () => {
       const requests = mockApi({ [GET_BATCH]: () => reply })
       await renderPanel()
