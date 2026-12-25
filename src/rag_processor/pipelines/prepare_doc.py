@@ -49,12 +49,8 @@ def run(
     Raises:
         PipelineError: If the document could not be processed.
     """
-    extension = EXTENSION_BY_MIME_TYPE.get(job.file_type)
-    if extension is None:
-        raise PipelineError(
-            JobErrorCode.UNSUPPORTED_FILE_TYPE, f"no service accepts {job.file_type}"
-        )
-
+    # The runner only passes types listed above.
+    extension = EXTENSION_BY_MIME_TYPE[job.file_type]
     response = client.upload(
         "/process",
         Path(job.file_path),

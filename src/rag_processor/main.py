@@ -89,6 +89,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         cloudflare_enabled=settings.cloudflare_enabled,
     )
 
+    # Fail at startup, not on the first upload, if the file is missing or broken.
+    # Checked before anything is started, so there is nothing left to clean up.
+    if settings.enqueue_enabled:
+        get_pipeline_config()
+
     # Start the event bridge. It degrades gracefully if Redis is unavailable,
     # so a missing broker never blocks application startup.
     bridge = EventBridge()
@@ -98,8 +103,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Only a deployment that queues jobs can have jobs to recover.
     sweeper = StaleJobSweeper(settings.stale_job_sweep_interval_seconds)
     if settings.enqueue_enabled:
-        # Fail at startup, not on the first upload, if the file is missing or broken.
-        get_pipeline_config()
         sweeper.start()
 
     yield

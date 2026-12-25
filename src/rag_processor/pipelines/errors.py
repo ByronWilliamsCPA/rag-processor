@@ -14,9 +14,13 @@ class PipelineError(Exception):
     Args:
         code (JobErrorCode): Reason. Decides what the user is told.
         detail (str): Technical detail for the logs. Never shown to the user.
+        status (int | None): HTTP status, if the service answered with an error.
     """
 
-    def __init__(self, code: JobErrorCode, detail: str) -> None:
+    def __init__(
+        self, code: JobErrorCode, detail: str, *, status: int | None = None
+    ) -> None:
         super().__init__(f"{code.value}: {detail}")
         self.code = code
         self.detail = detail
+        self.status = status

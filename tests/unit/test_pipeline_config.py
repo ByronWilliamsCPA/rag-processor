@@ -107,12 +107,16 @@ class TestLoadPipelineConfig:
         ],
     )
     def test_invalid_file(self, tmp_path: Path, text: str, problem: str) -> None:
+        path = _write(tmp_path, text)
+
         with pytest.raises(ConfigurationError, match=problem):
-            load_pipeline_config(_write(tmp_path, text))
+            load_pipeline_config(path)
 
     def test_missing_file(self, tmp_path: Path) -> None:
+        path = tmp_path / "missing.yaml"
+
         with pytest.raises(ConfigurationError, match="Cannot load pipeline config"):
-            load_pipeline_config(tmp_path / "missing.yaml")
+            load_pipeline_config(path)
 
     def test_leftover_vector_stores_block_is_ignored(self, tmp_path: Path) -> None:
         config = load_pipeline_config(

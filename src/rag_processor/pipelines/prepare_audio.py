@@ -42,6 +42,9 @@ def run(
 
     Returns:
         dict[str, bytes]: Result files by name.
+
+    Raises:
+        PipelineError: If the recording could not be transcribed.
     """
     response = client.upload(
         "/api/v1/process",
@@ -49,6 +52,7 @@ def run(
         job.filename,
         job.file_type,
         data=options,
+        repeatable=False,
     )
     remote_id = _remote_job_id(json_object(response))
     logger.info("Transcription queued", remote_job_id=remote_id)
@@ -64,6 +68,9 @@ def run(
         try:
             files[name] = client.get(f"/api/v1/artifacts/{remote_id}/{name}").content
         except PipelineError as exc:
+            # Only an artifact the service does not have may be left out.
+            if exc.status != 404:
+                raise
             logger.warning("Artifact not available", artifact=name, problem=exc.detail)
     return files
 
@@ -89,7 +96,7 @@ def _remote_job_id(body: dict[str, Any]) -> str:
 
 
 def _require_transcript(body: dict[str, Any]) -> None:
-    """Reject a result that says there is no transcript.
+    """Reject a result that holds no transcript.
 
     Prepare-Audio reports a job as completed, with `result.transcription` set to
     null, when it has no speech-to-text key.
@@ -98,10 +105,11 @@ def _require_transcript(body: dict[str, Any]) -> None:
         body (dict[str, Any]): Parsed results response.
 
     Raises:
-        PipelineError: If the transcript is explicitly missing.
+        PipelineError: If there is no transcript.
     """
     result = body.get("result")
-    if isinstance(result, dict) and result.get("transcription", "") is None:
+    result = result if isinstance(result, dict) else {}
+    if not isinstance(result.get("transcription"), dict):
         raise PipelineError(
             JobErrorCode.PIPELINE_NOT_CONFIGURED,
             f"completed without a transcript: {result.get('warning')}",

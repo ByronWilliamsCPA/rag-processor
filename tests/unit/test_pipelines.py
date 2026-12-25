@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from rq.timeouts import JobTimeoutException
 
 from rag_processor.core.config import settings
 from rag_processor.core.pipeline_config import (
@@ -23,6 +24,7 @@ from rag_processor.core.pipeline_config import (
 from rag_processor.models.job import Job, Pipeline
 from rag_processor.models.job_errors import JobErrorCode
 from rag_processor.pipelines import PipelineError, run_pipeline
+from rag_processor.pipelines.client import ServiceClient
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -215,6 +217,7 @@ class TestRetries:
             httpx.Response(503),
             httpx.Response(429),
             httpx.Response(500),
+            httpx.Response(529),
             httpx.ConnectError("refused"),
             httpx.RemoteProtocolError("disconnected"),
         ],
@@ -244,8 +247,9 @@ class TestRetries:
         assert "HTTP 503: busy" in error.detail
         assert clock.sleeps == [1, 2]
 
+    # "45" is above max_delay (30): the service's wish is not cut short.
     @pytest.mark.parametrize(
-        ("header", "expected"), [("7", 7), ("999", 30), ("Fri, 25 Dec 2026", 1)]
+        ("header", "expected"), [("7", 7), ("45", 45), ("Fri, 25 Dec 2026", 1)]
     )
     def test_honours_retry_after(
         self, tmp_path: Path, clock: Clock, header: str, expected: float
@@ -256,6 +260,27 @@ class TestRetries:
         _run(_job(tmp_path), lambda _: next(answers))
 
         assert clock.sleeps == [expected]
+
+    def test_does_not_retry_sooner_than_asked(
+        self, tmp_path: Path, clock: Clock
+    ) -> None:
+        busy = httpx.Response(429, headers={"Retry-After": "999"})
+
+        error = _failure(_job(tmp_path), lambda _: busy)
+
+        assert error.code is JobErrorCode.SERVICE_UNAVAILABLE
+        assert clock.sleeps == []
+
+    def test_nothing_is_sent_once_time_is_up(self, clock: Clock) -> None:
+        transport = httpx.MockTransport(lambda _: pytest.fail("sent"))
+        config = PipelineConfig(name="x", url="http://doc", timeout=1)
+
+        with ServiceClient(config, "t", transport=transport) as client:
+            clock.now += 2
+            with pytest.raises(PipelineError) as caught:
+                client.get("/status")
+
+        assert caught.value.code is JobErrorCode.TIMEOUT
 
     def test_time_limit_covers_all_attempts(self, tmp_path: Path, clock: Clock) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -291,7 +316,10 @@ class TestPrepareAudio:
             if path == f"/api/v1/status/{self.remote_id}":
                 return httpx.Response(200, json=next(answers))
             if path == f"/api/v1/results/{self.remote_id}":
-                return httpx.Response(200, json={"text": "hola"})
+                transcription = {"transcript": "hola"}
+                return httpx.Response(
+                    200, json={"result": {"transcription": transcription}}
+                )
             if path.endswith("/transcript.txt"):
                 return httpx.Response(200, text="hola")
             return httpx.Response(404)
@@ -315,24 +343,84 @@ class TestPrepareAudio:
         assert calls.count(f"GET /api/v1/status/{self.remote_id}") == 3
         assert clock.sleeps == [2, 3, 4.5]
 
+    @pytest.mark.parametrize(
+        "body",
+        [{}, {"result": {}}, {"result": {"transcription": None, "warning": "w"}}],
+    )
     def test_completed_without_a_transcript_is_not_success(
-        self, tmp_path: Path
+        self, tmp_path: Path, body: dict[str, Any]
     ) -> None:
         handler, _ = self._service({"status": "completed"})
 
         def without_transcript(request: httpx.Request) -> httpx.Response:
             if request.url.path.startswith("/api/v1/results/"):
-                return httpx.Response(
-                    200,
-                    json={"result": {"transcription": None, "warning": "no key"}},
-                )
+                return httpx.Response(200, json=body)
             return handler(request)
 
         error = _failure(_audio_job(tmp_path), without_transcript)
 
         assert error.code is JobErrorCode.PIPELINE_NOT_CONFIGURED
-        assert "no key" in error.detail
         assert not (tmp_path / "results").exists()
+
+    def test_artifact_outage_is_not_success(self, tmp_path: Path) -> None:
+        handler, _ = self._service({"status": "completed"})
+
+        def artifacts_down(request: httpx.Request) -> httpx.Response:
+            if "/artifacts/" in request.url.path:
+                return httpx.Response(503)
+            return handler(request)
+
+        error = _failure(_audio_job(tmp_path), artifacts_down)
+
+        assert error.code is JobErrorCode.SERVICE_UNAVAILABLE
+        assert not (tmp_path / "results").exists()
+
+    @pytest.mark.parametrize(
+        "problem",
+        [
+            httpx.Response(500),
+            httpx.Response(502),
+            httpx.ReadTimeout("slow"),
+            httpx.RemoteProtocolError("disconnected"),
+        ],
+    )
+    def test_is_not_submitted_twice_after_an_unclear_failure(
+        self, tmp_path: Path, problem: httpx.Response | Exception
+    ) -> None:
+        calls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request.url.path)
+            if isinstance(problem, Exception):
+                raise problem
+            return problem
+
+        error = _failure(_audio_job(tmp_path), handler)
+
+        assert error.code is JobErrorCode.SERVICE_UNAVAILABLE
+        assert calls == ["/api/v1/process"]
+
+    @pytest.mark.parametrize(
+        "problem",
+        [httpx.Response(503), httpx.Response(429), httpx.ConnectError("refused")],
+    )
+    def test_is_submitted_again_if_it_was_not_taken(
+        self, tmp_path: Path, problem: httpx.Response | Exception
+    ) -> None:
+        handler, calls = self._service({"status": "completed"})
+        problems = [problem]
+
+        def flaky(request: httpx.Request) -> httpx.Response:
+            if problems:
+                first = problems.pop()
+                if isinstance(first, Exception):
+                    raise first
+                return first
+            return handler(request)
+
+        _run(_audio_job(tmp_path), flaky)
+
+        assert calls[0] == "POST /api/v1/process"
 
     def test_failed_transcription(self, tmp_path: Path) -> None:
         handler, _ = self._service({"status": "failed", "error": "no speech"})
@@ -376,6 +464,31 @@ class TestRunPipeline:
         error = _failure(_job(tmp_path, **overrides), lambda _: pytest.fail("sent"))
 
         assert error.code is code
+
+    def test_unsupported_type_is_reported_even_without_a_service(
+        self, tmp_path: Path
+    ) -> None:
+        config = PipelineConfiguration.model_validate({"pipelines": {}})
+        job = _job(tmp_path, file_type="image/gif")
+        with patch(
+            "rag_processor.pipelines.runner.get_pipeline_config", return_value=config
+        ):
+            error = _failure(job, lambda _: pytest.fail("sent"))
+
+        assert error.code is JobErrorCode.UNSUPPORTED_FILE_TYPE
+
+    def test_job_timeout_while_storing_leaves_nothing_behind(
+        self, tmp_path: Path
+    ) -> None:
+        job = _job(tmp_path)
+
+        with (
+            patch("pathlib.Path.rename", side_effect=JobTimeoutException("late")),
+            pytest.raises(JobTimeoutException),
+        ):
+            _run(job, lambda _: DOC_OK)
+
+        assert list((tmp_path / "results" / str(job.trace_id)).iterdir()) == []
 
     @pytest.mark.parametrize("pipelines", [{}, {"ocr": {"name": "Prepare-Doc"}}])
     def test_service_not_set_up(

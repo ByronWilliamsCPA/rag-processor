@@ -16,7 +16,7 @@ from rag_processor.pipelines.client import ServiceClient
 from rag_processor.pipelines.errors import PipelineError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Collection, Mapping
 
     import httpx
 
@@ -24,12 +24,14 @@ if TYPE_CHECKING:
 
     Adapter = Callable[[Job, ServiceClient, Mapping[str, str]], dict[str, bytes]]
 
-# Adapter and result folder for each pipeline. The folder names are the pipeline's
-# storage layout, see docs/architecture/pipeline-level-0.md.
-_ADAPTERS: dict[Pipeline, tuple[Adapter, str]] = {
-    Pipeline.OCR: (prepare_doc.run, "01-preprocessed"),
-    Pipeline.DOC_PROCESSING: (prepare_doc.run, "01-preprocessed"),
-    Pipeline.TRANSCRIPTION: (prepare_audio.run, "02-transcribed"),
+# Adapter, result folder and accepted MIME types (None for any) for each
+# pipeline. The folder names are the pipeline's storage layout, see
+# docs/architecture/pipeline-level-0.md.
+_DOCUMENTS = (prepare_doc.run, "01-preprocessed", prepare_doc.EXTENSION_BY_MIME_TYPE)
+_ADAPTERS: dict[Pipeline, tuple[Adapter, str, Collection[str] | None]] = {
+    Pipeline.OCR: _DOCUMENTS,
+    Pipeline.DOC_PROCESSING: _DOCUMENTS,
+    Pipeline.TRANSCRIPTION: (prepare_audio.run, "02-transcribed", None),
 }
 
 
@@ -46,12 +48,14 @@ def run_pipeline(job: Job, *, transport: httpx.BaseTransport | None = None) -> s
     Raises:
         PipelineError: If the file could not be processed.
     """
-    if job.routed_to not in _ADAPTERS:
+    adapter, folder, accepted = _ADAPTERS.get(job.routed_to, (None, "", None))
+    # Checked before the connection settings: setting up the service would not
+    # make a type it cannot read work.
+    if adapter is None or (accepted is not None and job.file_type not in accepted):
         raise PipelineError(
             JobErrorCode.UNSUPPORTED_FILE_TYPE,
-            f"no pipeline for {job.file_type} ({job.classification.value})",
+            f"no service for {job.file_type} ({job.classification.value})",
         )
-    adapter, folder = _ADAPTERS[job.routed_to]
     config = get_pipeline_config().pipelines.get(job.routed_to)
     if config is None or not config.url:
         raise PipelineError(
@@ -74,9 +78,6 @@ def _store(relative_dir: str, files: dict[str, bytes]) -> str:
 
     Returns:
         str: `relative_dir`.
-
-    Raises:
-        OSError: If the files cannot be written.
     """
     target = Path(settings.result_dir) / relative_dir
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -87,7 +88,7 @@ def _store(relative_dir: str, files: dict[str, bytes]) -> str:
         # Left over if the same run got this far before and was delivered again.
         shutil.rmtree(target, ignore_errors=True)
         staging.rename(target)
-    except OSError:
+    finally:
+        # Also on a job timeout, which is not an OSError. Gone after a rename.
         shutil.rmtree(staging, ignore_errors=True)
-        raise
     return relative_dir

@@ -22,7 +22,10 @@ logger = get_logger(__name__)
 CONNECT_TIMEOUT_SECONDS = 10.0
 _MAX_LOGGED_BODY = 500
 
-_RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
+# For a request that must not run twice: failures that show the service did not
+# take it.
+_NOT_ACCEPTED_STATUSES = frozenset({429, 503})
+_NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 # Any other error status means that something other than the expected service
 # answered, or that it does not know us: wrong URL, login redirect, bad key.
@@ -93,6 +96,7 @@ class ServiceClient:
         *,
         params: Mapping[str, str] | None = None,
         data: Mapping[str, str] | None = None,
+        repeatable: bool = True,
     ) -> httpx.Response:
         """Send a file as the multipart field `file`.
 
@@ -103,12 +107,19 @@ class ServiceClient:
             mime_type (str): MIME type of the file.
             params (Mapping[str, str] | None): Query parameters.
             data (Mapping[str, str] | None): Extra form fields.
+            repeatable (bool): False if processing the file twice would matter. It
+                is then sent again only when the service cannot have taken it.
 
         Returns:
             httpx.Response: The successful response.
         """
         return self._request(
-            "POST", path, (source, filename, mime_type), params=params, data=data
+            "POST",
+            path,
+            (source, filename, mime_type),
+            repeatable=repeatable,
+            params=params,
+            data=data,
         )
 
     def get(self, path: str) -> httpx.Response:
@@ -150,6 +161,8 @@ class ServiceClient:
         method: str,
         path: str,
         file: tuple[Path, str, str] | None = None,
+        *,
+        repeatable: bool = True,
         **kwargs: Any,
     ) -> httpx.Response:
         """Send a request, retrying temporary failures.
@@ -158,6 +171,7 @@ class ServiceClient:
             method (str): HTTP method.
             path (str): Request path.
             file (tuple[Path, str, str] | None): File to upload: path, name, type.
+            repeatable (bool): Whether the service may receive the request twice.
             **kwargs (Any): Further arguments for `httpx.Client.request`.
 
         Returns:
@@ -167,28 +181,41 @@ class ServiceClient:
             PipelineError: If the request failed for good.
         """
         retries = self._config.retries
-        delay = retries.initial_delay
+        backoff = retries.initial_delay
         attempt = 0
         while True:
             attempt += 1
-            # #ASSUME: Timing: sending a file twice is safe. A request that broke
-            # off may still be running in the service, which costs time only.
-            # #VERIFY: each attempt is a new, independent run on their side.
+            if self._remaining() <= 0:
+                raise PipelineError(
+                    JobErrorCode.TIMEOUT, f"{method} {path}: no time left"
+                )
+            wait = min(backoff, retries.max_delay)
+            # #ASSUME: Timing: a request that broke off may still be running in
+            # the service. Prepare-Doc only repeats the work; a second Prepare-Audio
+            # job would be transcribed, and billed, twice.
+            # #VERIFY: callers pass repeatable=False where that matters.
             try:
                 response = self._send(method, path, file, **kwargs)
             except httpx.TransportError as exc:
-                problem, wait = f"{type(exc).__name__}: {exc}", delay
+                problem = f"{type(exc).__name__}: {exc}"
+                may_retry = repeatable or isinstance(exc, _NOT_SENT_ERRORS)
             else:
-                if response.status_code not in _RETRYABLE_STATUSES:
+                status = response.status_code
+                if status != 429 and not response.is_server_error:
                     return self._check(response)
                 problem = _describe(response)
-                wait = max(delay, _retry_after(response))
+                may_retry = repeatable or status in _NOT_ACCEPTED_STATUSES
+                # Never sooner than the service asks, even beyond max_delay.
+                wait = max(wait, _retry_after(response))
 
             problem = f"{method} {path}: {problem}"
             if self._remaining() <= 0:
                 raise PipelineError(JobErrorCode.TIMEOUT, problem)
-            wait = min(wait, retries.max_delay)
-            if attempt == retries.max_attempts or wait >= self._remaining():
+            if (
+                not may_retry
+                or attempt >= retries.max_attempts
+                or wait >= self._remaining()
+            ):
                 raise PipelineError(JobErrorCode.SERVICE_UNAVAILABLE, problem)
             logger.warning(
                 "Service request failed; retrying",
@@ -198,7 +225,7 @@ class ServiceClient:
                 problem=problem,
             )
             time.sleep(wait)
-            delay *= retries.backoff_multiplier
+            backoff *= retries.backoff_multiplier
 
     def _send(
         self,
@@ -251,7 +278,7 @@ class ServiceClient:
         code = _ERROR_CODE_BY_STATUS.get(
             response.status_code, JobErrorCode.PIPELINE_NOT_CONFIGURED
         )
-        raise PipelineError(code, _describe(response))
+        raise PipelineError(code, _describe(response), status=response.status_code)
 
 
 def json_object(response: httpx.Response) -> dict[str, Any]:
