@@ -169,3 +169,14 @@ def test_coverage_floor_applies_to_the_full_run_only() -> None:
     assert not [option for option in addopts if "fail-under" in option]
     # pytest-cov falls back to this setting, so it would fail partial runs too.
     assert "fail_under" not in config["coverage"]["report"]
+
+
+def test_link_report_passes_no_flag_that_lychee_rejects() -> None:
+    """The report step cannot fail the job, so a usage error goes unnoticed."""
+    steps = _job("pr-validation.yml", "link-check")["steps"]
+    reports = [s["with"] for s in steps if "lychee" in s.get("uses", "")]
+
+    assert [r["fail"] for r in reports] == [True, False]
+    for report in reports:
+        # lychee leaves mail addresses out by default and dropped this flag.
+        assert "--exclude-mail" not in report["args"]
