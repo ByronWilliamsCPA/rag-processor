@@ -31,16 +31,17 @@ function busiest(times: number[], length: number): number {
 
 /**
  * Open a page with many panels. Returns when each status request went out, by
- * batch.
+ * batch. The job of a batch in `finished` is answered as completed.
  */
-function openPanels(count: number): Map<string, number[]> {
+function openPanels(count: number, finished = new Set<string>()): Map<string, number[]> {
   const asked = new Map<string, number[]>()
   const routes = Array.from({ length: count }, (_, index) => {
     const id = `batch-${index + 1}`
     asked.set(id, [])
     const answer = () => {
       asked.get(id)!.push(performance.now())
-      return { body: batch([job()], { batch_id: id }) }
+      const status = finished.has(id) ? 'completed' : 'processing'
+      return { body: batch([job({ status })], { batch_id: id }) }
     }
     return [`GET /api/v1/batch/${id}`, answer] as const
   })
@@ -77,6 +78,28 @@ describe('the pace of the status panels', { timeout: 30_000 }, () => {
 
     await advance(2 * SECOND)
     expect(screen.getAllByText('0 of 1 finished')).toHaveLength(12)
+  })
+
+  it('asks about a change before the panels that have no news', async () => {
+    const finished = new Set<string>()
+    openPanels(12, finished)
+    let accepted = 0
+    for (let time = 0; time < 10 * SECOND; time += SECOND / 2) {
+      act(() => {
+        for (const socket of FakeWebSocket.instances.slice(accepted)) socket.accept()
+        accepted = FakeWebSocket.instances.length
+      })
+      await advance(SECOND / 2)
+    }
+    // Others are still waiting to open their sockets, or to poll
+    expect(FakeWebSocket.instances.length).toBeLessThan(12)
+
+    finished.add('batch-1')
+    const first = FakeWebSocket.instances.find((socket) => socket.url.endsWith('/batch-1'))!
+    act(() => first.receive(batchEvent()))
+    await advance(2 * SECOND)
+
+    expect(screen.getByText('1 of 1 finished')).toBeInTheDocument()
   })
 
   it.each([

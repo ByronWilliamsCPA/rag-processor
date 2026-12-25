@@ -143,14 +143,14 @@ export function useBatchStatus(batchId: string): UseBatchStatusReturn {
       if (eventTimerRef.current) return
       eventTimerRef.current = setTimeout(() => {
         eventTimerRef.current = null
-        requestRef.current?.ask('paced')
+        requestRef.current?.ask('news')
       }, EVENT_DELAY_MS)
     },
     onStateChange: (state) => {
       // #ASSUME: Timing: the server only sends events that happen after the
       // connection opens, so anything between the last request and now is missed.
       // #VERIFY: ask for the status again on every (re)connect.
-      if (state === 'connected') requestRef.current?.ask('paced')
+      if (state === 'connected') requestRef.current?.ask('routine')
     },
   })
   const isLive = connectionState === 'connected'

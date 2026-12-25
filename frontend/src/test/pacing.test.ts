@@ -1,6 +1,6 @@
 import axios from 'axios'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { pacedTask, waitForTurn, type Urgency } from '@/lib/pacing'
+import { PACE_MS, pacedTask, waitForTurn, type Urgency } from '@/lib/pacing'
 import { mockApi, restoreApi, type MockReply } from './mockApi'
 
 const SECOND = 1000
@@ -10,7 +10,7 @@ function advance(ms: number) {
 }
 
 /** Ask for turns, and note when each one came. */
-function ask(count: number, urgency: Urgency = 'paced'): number[] {
+function ask(count: number, urgency: Urgency = 'routine'): number[] {
   const taken: number[] = []
   const start = performance.now()
   for (let i = 0; i < count; i += 1) {
@@ -60,12 +60,42 @@ describe('turns', () => {
 
   it('serves what a user waits for before what was asked earlier', async () => {
     ask(4)
-    const paced = ask(1)
+    const routine = ask(1)
     const urgent = ask(1, 'now')
     await advance(2 * SECOND)
 
     expect(urgent).toEqual([0])
-    expect(paced).toEqual([1500])
+    expect(routine).toEqual([1500])
+  })
+
+  it('serves news before the routine checks that were asked for earlier', async () => {
+    ask(4)
+    const routine = ask(2)
+    const news = ask(1, 'news')
+    await advance(10 * SECOND)
+
+    expect(news).toEqual([1500])
+    expect(routine).toEqual([3000, 4500])
+  })
+
+  it('lets news and routine checks take turns while both wait', async () => {
+    ask(4)
+    const routine = ask(2)
+    const news = ask(4, 'news')
+    await advance(20 * SECOND)
+
+    expect(news).toEqual([1500, 4500, 7500, 9000])
+    expect(routine).toEqual([3000, 6000])
+  })
+
+  it('leaves five turns of each minute for news and for users', async () => {
+    const routine = ask(60)
+    await advance(59 * SECOND)
+    expect(routine).toHaveLength(40)
+
+    expect(ask(1, 'news')).toEqual([0])
+    await advance(SECOND)
+    expect(routine.length).toBeGreaterThan(40)
   })
 
   it('gives up a turn that is no longer wanted', async () => {
@@ -104,17 +134,17 @@ describe('after a 429', () => {
   ])('hands out no turn for as long as %s', async (_, reply, seconds) => {
     await refuse(reply)
     const urgent = ask(1, 'now')
-    const paced = ask(2)
+    const routine = ask(2)
 
     await advance(seconds * SECOND - 1)
-    expect([...urgent, ...paced]).toEqual([])
+    expect([...urgent, ...routine]).toEqual([])
 
     await advance(1)
     expect(urgent).toHaveLength(1)
     // One at a time afterwards, not a burst
-    expect(paced).toHaveLength(0)
+    expect(routine).toHaveLength(0)
     await advance(3 * SECOND)
-    expect(paced).toHaveLength(2)
+    expect(routine).toHaveLength(2)
   })
 
   it('leaves other refusals alone', async () => {
@@ -143,9 +173,9 @@ describe('a paced task', () => {
 
   it('runs once more after a run during which it was asked again', async () => {
     const { task, finish, runs } = slowTask()
-    task.ask('paced')
-    task.ask('paced')
-    task.ask('paced')
+    task.ask('routine')
+    task.ask('routine')
+    task.ask('routine')
     expect(runs()).toBe(1)
 
     finish[0]()
@@ -169,8 +199,8 @@ describe('a paced task', () => {
   it('waits for one turn only, and no longer once a user waits for it', async () => {
     ask(4)
     const { task, runs } = slowTask()
-    task.ask('paced')
-    task.ask('paced')
+    task.ask('routine')
+    task.ask('routine')
     expect(runs()).toBe(0)
 
     task.ask('now')
@@ -179,15 +209,41 @@ describe('a paced task', () => {
     expect(runs()).toBe(1)
   })
 
+  it('moves up when there is news while it waits for a routine check', async () => {
+    ask(4)
+    const other = ask(2)
+    const { task, runs } = slowTask()
+    task.poll()
+    task.ask('news')
+    await advance(PACE_MS)
+
+    expect(runs()).toBe(1)
+    expect(other).toEqual([])
+  })
+
+  it('takes news in the order it came, not the order of the checks before it', async () => {
+    ask(4)
+    const order: string[] = []
+    const first = pacedTask(async () => void order.push('first'))
+    const second = pacedTask(async () => void order.push('second'))
+    first.poll()
+    second.poll()
+    second.ask('news')
+    first.ask('news')
+    await advance(10 * SECOND)
+
+    expect(order).toEqual(['second', 'first'])
+  })
+
   it('drops what is waiting when cancelled, and can be asked again', async () => {
     ask(4)
     const { task, runs } = slowTask()
-    task.ask('paced')
+    task.ask('routine')
     task.cancel()
     await advance(10 * SECOND)
     expect(runs()).toBe(0)
 
-    task.ask('paced')
+    task.ask('routine')
     expect(runs()).toBe(1)
   })
 })
