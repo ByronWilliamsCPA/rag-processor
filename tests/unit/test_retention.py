@@ -15,8 +15,8 @@ import pytest
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from rag_processor.core.config import settings
-from rag_processor.models.batch import Batch
-from rag_processor.models.job import Job
+from rag_processor.models.batch import Batch, BatchStatus
+from rag_processor.models.job import Job, JobStatus
 from rag_processor.queue import retention, sweeper
 from rag_processor.queue.redis_store import RedisStore
 
@@ -53,25 +53,40 @@ def _folder(root: Path, name: str | None = None, age_days: float = 40) -> Path:
     return folder
 
 
-def _batch(store: RedisStore) -> Batch:
+def _batch(store: RedisStore, status: BatchStatus = BatchStatus.COMPLETED) -> Batch:
     """Save a batch record."""
-    batch = Batch(created_by_email="user@example.com", created_by_user_id="u1")
+    batch = Batch(
+        created_by_email="user@example.com", created_by_user_id="u1", status=status
+    )
     store.save_batch(batch)
     return batch
 
 
-def _finished_job(store: RedisStore, trace_folder: str) -> Job:
-    """Save a job record that points at results in `trace_folder`."""
+def _job(
+    store: RedisStore,
+    batch: Batch,
+    status: JobStatus = JobStatus.COMPLETED,
+    result_path: str | None = None,
+) -> Job:
+    """Save a job record of `batch`."""
     job = Job(
-        batch_id=uuid4(),
+        batch_id=batch.batch_id,
         filename="scan.pdf",
         file_path="/nowhere",
         file_type="application/pdf",
         file_size_bytes=1,
-        result_path=f"{trace_folder}/prepare-doc",
+        status=status,
+        result_path=result_path,
     )
     store.save_job(job)
     return job
+
+
+def _expire_records(store: RedisStore) -> None:
+    """Do what Redis does once the retention of records has passed."""
+    for pattern in ("batch:*", "job:*"):
+        for key in list(store._redis.scan_iter(match=pattern)):
+            store._redis.delete(key)
 
 
 class TestRemoveExpiredFiles:
@@ -90,34 +105,129 @@ class TestRemoveExpiredFiles:
     def test_the_setting_is_off_unless_configured(self) -> None:
         assert type(settings).model_fields["file_retention_days"].default == 0
 
-    def test_old_folders_without_a_record_are_deleted(
+    def test_finished_work_is_deleted_once_its_records_have_expired(
         self, roots: tuple[Path, Path], store: RedisStore
     ) -> None:
         uploads, results = roots
-        upload, result = _folder(uploads), _folder(results)
+        batch = _batch(store)
+        job = _job(store, batch)
+        upload = _folder(uploads, str(batch.batch_id))
+        result = _folder(results, str(job.trace_id))
 
+        assert retention.remove_expired_files() == 0  # the records still live
+        _expire_records(store)
         assert retention.remove_expired_files() == 2
         assert not upload.exists()
         assert not result.exists()
+        assert store.finished_folders() == set()
+
+    def test_results_in_a_folder_the_job_names_are_deleted_too(
+        self, roots: tuple[Path, Path], store: RedisStore
+    ) -> None:
+        _, results = roots
+        folder = str(uuid4())
+        _job(store, _batch(store), result_path=f"{folder}/prepare-doc")
+        result = _folder(results, folder)
+
+        assert retention.remove_expired_files() == 0
+        _expire_records(store)
+        assert retention.remove_expired_files() == 1
+        assert not result.exists()
+
+    def test_folders_no_record_was_ever_seen_for_are_kept(
+        self, roots: tuple[Path, Path], store: RedisStore
+    ) -> None:
+        # Uploaded while queueing was off, or Redis is new, wiped or another one
+        uploads, results = roots
+        unknown = [_folder(uploads, age_days=4000), _folder(results, age_days=4000)]
+
+        assert retention.remove_expired_files() == 0
+        assert all(folder.is_dir() for folder in unknown)
+
+    @pytest.mark.parametrize("status", [JobStatus.QUEUED, JobStatus.PROCESSING])
+    def test_work_that_never_finished_is_kept(
+        self, roots: tuple[Path, Path], store: RedisStore, status: JobStatus
+    ) -> None:
+        uploads, results = roots
+        batch = _batch(store, BatchStatus.PROCESSING)
+        job = _job(store, batch, status)
+        kept = [
+            _folder(uploads, str(batch.batch_id)),
+            _folder(results, str(job.trace_id)),
+        ]
+
+        assert retention.remove_expired_files() == 0
+        _expire_records(store)
+        assert retention.remove_expired_files() == 0
+        assert all(folder.is_dir() for folder in kept)
+
+    def test_one_unfinished_job_keeps_the_uploads_of_its_batch(
+        self, roots: tuple[Path, Path], store: RedisStore
+    ) -> None:
+        uploads, _ = roots
+        # The batch record claims to be done; a job says otherwise
+        batch = _batch(store)
+        _job(store, batch)
+        _job(store, batch, JobStatus.QUEUED)
+        upload = _folder(uploads, str(batch.batch_id))
+
+        retention.remove_expired_files()
+        _expire_records(store)
+        assert retention.remove_expired_files() == 0
+        assert upload.is_dir()
+
+    def test_a_retried_batch_is_no_longer_counted_as_finished(
+        self, roots: tuple[Path, Path], store: RedisStore
+    ) -> None:
+        uploads, _ = roots
+        batch = _batch(store)
+        job = _job(store, batch, JobStatus.FAILED)
+        upload = _folder(uploads, str(batch.batch_id))
+        retention.remove_expired_files()
+
+        store.update_batch_status(batch.batch_id, status=BatchStatus.PROCESSING)
+        store.update_job_status(job.job_id, status=JobStatus.QUEUED)
+        retention.remove_expired_files()
+        _expire_records(store)
+
+        assert retention.remove_expired_files() == 0
+        assert upload.is_dir()
+
+    def test_a_record_that_expires_while_being_read_changes_nothing(
+        self, roots: tuple[Path, Path], store: RedisStore
+    ) -> None:
+        batch = _batch(store)
+        _job(store, batch)
+        retention.remove_expired_files()
+        marked = store.finished_folders()
+
+        with patch.object(store._redis, "hmget", lambda _key, keys: [None] * len(keys)):
+            store.mark_folders(store.recorded_folders())
+
+        assert str(batch.batch_id) in marked
+        assert store.finished_folders() == marked
 
     def test_folders_that_records_refer_to_are_kept(
         self, roots: tuple[Path, Path], store: RedisStore
     ) -> None:
         uploads, results = roots
-        upload = _folder(uploads, str(_batch(store).batch_id))
-        trace = str(uuid4())
-        _finished_job(store, trace)
-        result = _folder(results, trace)
+        batch = _batch(store)
+        job = _job(store, batch)
+        kept = [
+            _folder(uploads, str(batch.batch_id)),
+            _folder(results, str(job.trace_id)),
+        ]
 
         assert retention.remove_expired_files() == 0
-        assert upload.is_dir()
-        assert result.is_dir()
+        assert retention.remove_expired_files() == 0
+        assert all(folder.is_dir() for folder in kept)
 
     def test_recent_folders_are_kept(
         self, roots: tuple[Path, Path], store: RedisStore
     ) -> None:
         uploads, results = roots
         recent = [_folder(uploads, age_days=29), _folder(results, age_days=0)]
+        store._redis.sadd("files:finished", *(folder.name for folder in recent))
 
         assert retention.remove_expired_files() == 0
         assert all(folder.is_dir() for folder in recent)
@@ -137,6 +247,8 @@ class TestRemoveExpiredFiles:
         os.utime(stray, (old, old))
         link = uploads / str(uuid4())
         link.symlink_to(kept[2], target_is_directory=True)
+        names = [kept[0].name, kept[1].name, stray.name, link.name]
+        store._redis.sadd("files:finished", *names)
 
         assert retention.remove_expired_files() == 0
         assert all((folder / "file.bin").is_file() for folder in kept)
@@ -151,9 +263,8 @@ class TestRemoveExpiredFiles:
     ) -> None:
         uploads, _ = roots
         monkeypatch.setattr(settings, "result_dir", str(uploads))
-        trace = str(uuid4())
-        _finished_job(store, trace)
-        result = _folder(uploads, trace)
+        job = _job(store, _batch(store))
+        result = _folder(uploads, str(job.trace_id))
 
         assert retention.remove_expired_files() == 0
         assert result.is_dir()
@@ -163,22 +274,25 @@ class TestRemoveExpiredFiles:
     ) -> None:
         uploads, _ = roots
         upload = _folder(uploads)
+        store._redis.sadd("files:finished", upload.name)
 
         with (
-            patch.object(store, "result_folders", side_effect=RedisConnectionError),
+            patch.object(store, "recorded_folders", side_effect=RedisConnectionError),
             pytest.raises(RedisConnectionError),
         ):
             retention.remove_expired_files()
         assert upload.is_dir()
 
-    def test_a_folder_that_cannot_be_deleted_is_skipped(
+    def test_a_folder_that_cannot_be_deleted_is_tried_again_later(
         self, roots: tuple[Path, Path], store: RedisStore
     ) -> None:
         uploads, _ = roots
-        _folder(uploads)
+        upload = _folder(uploads)
+        store._redis.sadd("files:finished", upload.name)
 
         with patch.object(retention.shutil, "rmtree", side_effect=PermissionError):
             assert retention.remove_expired_files() == 0
+        assert retention.remove_expired_files() == 1
 
 
 class TestScheduledCleanup:

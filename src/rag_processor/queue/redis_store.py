@@ -15,11 +15,11 @@ import redis
 from rag_processor.core.config import settings
 from rag_processor.core.redis import get_redis_client
 from rag_processor.models.batch import TERMINAL_BATCH_STATUSES, Batch, BatchStatus
-from rag_processor.models.job import Job, JobStatus
+from rag_processor.models.job import TERMINAL_JOB_STATUSES, Job, JobStatus
 from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping
+    from collections.abc import Callable, Collection, Iterator, Mapping
 
     # redis-py's hset() takes Mapping[FieldT, EncodableT], a Mapping keyed by
     # a Union type. Mapping's key parameter is invariant, so a plain
@@ -46,6 +46,10 @@ ACTIVE_JOBS_KEY = "jobs:active"
 # Sorted set of one user's batch IDs, scored by creation time.
 USER_BATCHES_KEY_PREFIX = "user_batches:"
 
+# Set of file folders whose work was seen finished. It never expires: it is what
+# allows a folder to be deleted once its records are gone.
+FINISHED_FOLDERS_KEY = "files:finished"
+
 
 def batch_events_key(batch_id: UUID | str) -> str:
     """Build the key of a batch's replayable event history.
@@ -69,6 +73,21 @@ def batch_sequence_key(batch_id: UUID | str) -> str:
         str: Redis string key (written by `websocket.events.publish_event`).
     """
     return f"{BATCH_KEY_PREFIX}{batch_id}:event_sequence"
+
+
+@dataclass(frozen=True)
+class RecordedFolders:
+    """File folders that the live batch and job records refer to.
+
+    Attributes:
+        referenced (frozenset[str]): Every folder a record refers to.
+        finished (frozenset[str]): Those whose work has ended.
+        unfinished (frozenset[str]): Those with work still waiting or running.
+    """
+
+    referenced: frozenset[str]
+    finished: frozenset[str]
+    unfinished: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -496,32 +515,90 @@ class RedisStore:
         # that polls does not see rows jump around.
         return sorted(jobs, key=lambda job: (job.created_at, str(job.job_id)))
 
-    def batch_exists(self, batch_id: UUID | str) -> bool:
-        """Tell whether a batch still has a record.
+    def recorded_folders(self) -> RecordedFolders:
+        """Collect the file folders that batch and job records refer to.
+
+        A batch names the folder of its uploads. A job names that folder too, and
+        the folders of its results.
+
+        Returns:
+            RecordedFolders: Which folders are referred to, and in what state.
+        """
+        finished: set[str] = set()
+        unfinished: set[str] = set()
+        for batch_id, (status,) in self._scan_records(BATCH_KEY_PREFIX, ["status"]):
+            done = status in TERMINAL_BATCH_STATUSES
+            (finished if done else unfinished).add(batch_id)
+        referenced = finished | unfinished
+
+        fields = ["status", "batch_id", "trace_id", "result_path"]
+        for job_id, values in self._scan_records(JOB_KEY_PREFIX, fields):
+            status, batch_id, trace_id, result_path = values
+            results = {trace_id or job_id}
+            if result_path:
+                results.add(result_path.split("/", 1)[0])
+            referenced |= results | ({batch_id} if batch_id else set())
+            if status in TERMINAL_JOB_STATUSES:
+                # The batch decides about the uploads: it knows about all jobs.
+                finished |= results
+            else:
+                unfinished |= results | ({batch_id} if batch_id else set())
+
+        return RecordedFolders(
+            referenced=frozenset(referenced),
+            finished=frozenset(finished - unfinished),
+            unfinished=frozenset(unfinished),
+        )
+
+    def _scan_records(
+        self, prefix: str, fields: list[str]
+    ) -> Iterator[tuple[str, list[str | None]]]:
+        """Read some fields of every batch or job record.
 
         Args:
-            batch_id (UUID | str): Batch identifier.
+            prefix (str): Key prefix of the record type.
+            fields (list[str]): Hash fields to read.
 
-        Returns:
-            bool: False once the record has expired or been deleted.
+        Yields:
+            tuple[str, list[str | None]]: Record ID and the values of `fields`.
         """
-        return bool(self._redis.exists(f"{BATCH_KEY_PREFIX}{batch_id}"))
-
-    def result_folders(self) -> set[str]:
-        """Collect the result folders that job records still refer to.
-
-        Returns:
-            set[str]: Names of folders directly inside the result directory.
-        """
-        folders: set[str] = set()
-        for key in self._redis.scan_iter(match=f"{JOB_KEY_PREFIX}*", count=500):
-            # A job's own key has one colon; keys that hang off it have more.
+        for key in self._redis.scan_iter(match=f"{prefix}*", count=500):
+            # A record's own key has one colon; keys that hang off it have more.
             if str(key).count(":") != 1:
                 continue
-            result_path = _hget_optional(self._redis, str(key), "result_path")
-            if result_path:
-                folders.add(result_path.split("/", 1)[0])
-        return folders
+            values = cast("list[str | None]", self._redis.hmget(str(key), fields))
+            # Expired since it was listed: it says nothing about its folders
+            if not any(values):
+                continue
+            yield str(key).removeprefix(prefix), values
+
+    def mark_folders(self, folders: RecordedFolders) -> None:
+        """Remember which folders are finished, and forget those that are not.
+
+        Args:
+            folders (RecordedFolders): What the records currently say.
+        """
+        if folders.finished:
+            self._redis.sadd(FINISHED_FOLDERS_KEY, *folders.finished)
+        # A retry sets finished work running again
+        if folders.unfinished:
+            self._redis.srem(FINISHED_FOLDERS_KEY, *folders.unfinished)
+
+    def finished_folders(self) -> set[str]:
+        """List the folders that were seen finished.
+
+        Returns:
+            set[str]: Folder names.
+        """
+        return set(cast("set[str]", self._redis.smembers(FINISHED_FOLDERS_KEY)))
+
+    def forget_folder(self, name: str) -> None:
+        """Drop a deleted folder from the finished ones.
+
+        Args:
+            name (str): Folder name.
+        """
+        self._redis.srem(FINISHED_FOLDERS_KEY, name)
 
     def get_batches_by_email(self, email: str) -> list[Batch]:
         """List the batches that were uploaded under an email address.

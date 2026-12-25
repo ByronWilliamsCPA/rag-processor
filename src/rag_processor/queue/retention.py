@@ -34,10 +34,13 @@ def _named_by_us(folder: Path) -> bool:
 
 
 def remove_expired_files() -> int:
-    """Delete upload and result folders that no record refers to any more.
+    """Delete the folders of finished work whose records have expired.
 
     Does nothing unless `settings.file_retention_days` is set. Uploads are kept
-    in a folder per batch, results in a folder per run (`trace_id`). If Redis
+    in a folder per batch, results in a folder per run (`trace_id`). Each call
+    first notes which folders the records show as finished; only those are ever
+    deleted. So files of work that never ran, files this Redis never had records
+    for, and everything after Redis lost its data, are left alone. If Redis
     cannot be read the error is passed on and nothing further is deleted.
 
     Returns:
@@ -49,19 +52,21 @@ def remove_expired_files() -> int:
 
     cutoff = time.time() - days * _SECONDS_PER_DAY
     store = get_redis_store()
-    in_use = store.result_folders()
+    recorded = store.recorded_folders()
+    store.mark_folders(recorded)
+    expired = store.finished_folders() - recorded.referenced
     removed = 0
     for root in {Path(settings.upload_dir), Path(settings.result_dir)}:
         if not root.is_dir():
             continue
         for folder in root.iterdir():
             # #CRITICAL: Data integrity: this deletes users' files for good.
-            # #VERIFY: only a folder this service named, unchanged for the whole
-            # retention period, that no job's results and no batch refer to. Both
-            # are checked for either directory, in case one setting serves both.
-            if not _named_by_us(folder) or folder.stat().st_mtime > cutoff:
+            # #VERIFY: only a folder this service named, that was seen finished,
+            # that no record refers to now, and unchanged for the whole retention
+            # period. A missing record alone never counts.
+            if folder.name not in expired or not _named_by_us(folder):
                 continue
-            if folder.name in in_use or store.batch_exists(folder.name):
+            if folder.stat().st_mtime > cutoff:
                 continue
             try:
                 shutil.rmtree(folder)
@@ -72,5 +77,6 @@ def remove_expired_files() -> int:
                     error=str(exc),
                 )
                 continue
+            store.forget_folder(folder.name)
             removed += 1
     return removed

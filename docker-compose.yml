@@ -44,6 +44,8 @@ services:
       RAG_PROCESSOR_ENQUEUE_ENABLED: ${ENQUEUE_ENABLED:-true}
       # Off (0) unless set in .env. Deletes old files for good; see .env.example.
       RAG_PROCESSOR_FILE_RETENTION_DAYS: ${RAG_PROCESSOR_FILE_RETENTION_DAYS:-0}
+      # How long records live. The worker needs the same value.
+      RAG_PROCESSOR_JOB_RETENTION_DAYS: ${RAG_PROCESSOR_JOB_RETENTION_DAYS:-7}
 
       # Sentry (error tracking)
       # SENTRY_DSN: ${SENTRY_DSN:-}
@@ -182,6 +184,7 @@ services:
       RAG_PROCESSOR_REDIS_PORT: "6379"
       RAG_PROCESSOR_REDIS_PASSWORD: ${REDIS_PASSWORD:-redispassword}
       RAG_PROCESSOR_REDIS_DB: "0"
+      RAG_PROCESSOR_JOB_RETENTION_DAYS: ${RAG_PROCESSOR_JOB_RETENTION_DAYS:-7}
       RAG_PROCESSOR_ENQUEUE_ENABLED: ${ENQUEUE_ENABLED:-true}
       # Services that process the files (config/pipelines.yaml). Jobs for a
       # service with no URL fail with pipeline_not_configured.
