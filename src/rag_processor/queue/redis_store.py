@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import islice
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 from uuid import UUID  # noqa: TC003 - Used at runtime in function signatures
 
@@ -26,13 +27,21 @@ from rag_processor.models.job import (
 from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterator, Mapping
+    from collections.abc import (
+        Callable,
+        Collection,
+        Iterable,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
 
     # redis-py's hset() takes Mapping[FieldT, EncodableT], a Mapping keyed by
     # a Union type. Mapping's key parameter is invariant, so a plain
     # dict[str, str] is not directly assignable; cast() below tells the
     # checker the runtime-correct, upstream-defined type instead of
     # suppressing the check.
+    from redis.client import Pipeline
     from redis.typing import EncodableT, FieldT
 
 UTC = timezone.utc  # noqa: UP017
@@ -56,6 +65,9 @@ USER_BATCHES_KEY_PREFIX = "user_batches:"
 # Set of file folders whose work was seen finished. It never expires: it is what
 # allows a folder to be deleted once its records are gone.
 FINISHED_FOLDERS_KEY = "files:finished"
+
+# Most records that are read in one round trip by a scan of all of them.
+SCAN_CHUNK_SIZE = 500
 
 
 def batch_events_key(batch_id: UUID | str) -> str:
@@ -261,49 +273,66 @@ class RedisStore:
             # Decoded (str) client from the shared pool; see core/redis.py.
             self._redis = get_redis_client(decode_responses=True)
 
-    def _expire(self, *keys: str) -> None:
-        """(Re)start the retention period on keys that were just written.
-
-        In one transaction, so that all of them get the same expiry time.
+    def _batch_keys(
+        self, batch_id: UUID | str, job_ids: Iterable[str], email: str | None
+    ) -> list[str]:
+        """Name everything that is kept about a batch, the job records last.
 
         Args:
-            *keys (str): Redis keys to expire.
+            batch_id (UUID | str): Batch identifier.
+            job_ids (Iterable[str]): IDs of all of its jobs.
+            email (str | None): Uploader, in whose list the batch is.
+
+        Returns:
+            list[str]: Redis keys.
+        """
+        keys = [
+            f"{BATCH_KEY_PREFIX}{batch_id}",
+            f"{BATCH_JOBS_KEY_PREFIX}{batch_id}",
+            batch_events_key(batch_id),
+            # The counter must live as long as the batch: it must not start over.
+            batch_sequence_key(batch_id),
+        ]
+        if email:
+            keys.append(f"{USER_BATCHES_KEY_PREFIX}{email}")
+        keys.extend(f"{JOB_KEY_PREFIX}{job_id}" for job_id in job_ids)
+        return keys
+
+    def _queue_expiry(self, pipe: Pipeline, keys: list[str]) -> None:
+        """Add the (re)start of the retention period to a transaction.
+
+        In one transaction, so that all of the keys get the same expiry time.
+
+        Args:
+            pipe (Pipeline): Redis pipeline that is collecting a transaction.
+            keys (list[str]): Redis keys to expire.
         """
         ttl = settings.job_retention_seconds
         if ttl is None:
             return
-        pipe = self._redis.pipeline()
         for key in keys:
             pipe.expire(key, ttl)
-        pipe.execute()
 
     def _expire_batch(self, batch_id: UUID | str) -> None:
         """(Re)start the retention period of everything kept about a batch.
 
         # #CRITICAL: Data integrity: records that expire one by one leave a batch
         # that lists fewer files than it counts, with results nobody can download.
-        # #VERIFY: every write to a batch or job record ends here, never with an
-        # expiry of its own. See test_batch_expiry.py.
+        # #VERIFY: every write to a batch or job record ends here, or renews the
+        # same keys (`_batch_keys`) in its own transaction or script, never one
+        # record with an expiry of its own. See test_batch_expiry.py.
 
         Args:
             batch_id (UUID | str): Batch identifier.
         """
         if settings.job_retention_seconds is None:
             return
+        job_ids = self._members(f"{BATCH_JOBS_KEY_PREFIX}{batch_id}")
         batch_key = f"{BATCH_KEY_PREFIX}{batch_id}"
-        jobs_key = f"{BATCH_JOBS_KEY_PREFIX}{batch_id}"
-        keys = [
-            batch_key,
-            jobs_key,
-            batch_events_key(batch_id),
-            # The counter must live as long as the batch: it must not start over.
-            batch_sequence_key(batch_id),
-            *(f"{JOB_KEY_PREFIX}{job_id}" for job_id in self._members(jobs_key)),
-        ]
         email = _hget_optional(self._redis, batch_key, "created_by_email")
-        if email:
-            keys.append(f"{USER_BATCHES_KEY_PREFIX}{email}")
-        self._expire(*keys)
+        pipe = self._redis.pipeline()
+        self._queue_expiry(pipe, self._batch_keys(batch_id, job_ids, email))
+        pipe.execute()
 
     def _check_records(self, batches: list[Batch]) -> list[Batch]:
         """Stop a batch from reading "completed" while records of its files are gone.
@@ -380,6 +409,43 @@ class RedisStore:
             self._redis.zadd(index, {str(batch.batch_id): batch.created_at.timestamp()})
         self._expire_batch(batch.batch_id)
         logger.debug("Batch saved to Redis", batch_id=str(batch.batch_id))
+
+    def create_batch(self, batch: Batch, jobs: Sequence[Job]) -> None:
+        """Save a new batch and all of its jobs in one transaction.
+
+        Either all of it is stored, with one expiry time, or nothing is. Saving
+        the jobs one at a time would renew the expiry of all earlier ones each
+        time, which grows with the square of the number of files.
+
+        Args:
+            batch (Batch): A batch that is not stored yet.
+            jobs (Sequence[Job]): Its jobs.
+        """
+        job_ids = [str(job.job_id) for job in jobs]
+        pipe = self._redis.pipeline()
+        pipe.hset(
+            f"{BATCH_KEY_PREFIX}{batch.batch_id}",
+            mapping=cast("Mapping[FieldT, EncodableT]", batch.to_redis_dict()),
+        )
+        if batch.created_by_email:
+            index = f"{USER_BATCHES_KEY_PREFIX}{batch.created_by_email}"
+            pipe.zadd(index, {str(batch.batch_id): batch.created_at.timestamp()})
+        for job in jobs:
+            pipe.hset(
+                f"{JOB_KEY_PREFIX}{job.job_id}",
+                mapping=cast("Mapping[FieldT, EncodableT]", job.to_redis_dict()),
+            )
+        if job_ids:
+            pipe.sadd(f"{BATCH_JOBS_KEY_PREFIX}{batch.batch_id}", *job_ids)
+        self._queue_expiry(
+            pipe, self._batch_keys(batch.batch_id, job_ids, batch.created_by_email)
+        )
+        pipe.execute()
+        logger.debug(
+            "Batch and jobs saved to Redis",
+            batch_id=str(batch.batch_id),
+            jobs=len(job_ids),
+        )
 
     def get_batch(self, batch_id: UUID | str) -> Batch | None:
         """Load a batch from Redis.
@@ -712,15 +778,18 @@ class RedisStore:
         Yields:
             tuple[str, list[str | None]]: Record ID and the values of `fields`.
         """
-        for key in self._redis.scan_iter(match=f"{prefix}*", count=500):
-            # A record's own key has one colon; keys that hang off it have more.
-            if str(key).count(":") != 1:
-                continue
-            values = cast("list[str | None]", self._redis.hmget(str(key), fields))
-            # Expired since it was listed: it says nothing about its folders
-            if not any(values):
-                continue
-            yield str(key).removeprefix(prefix), values
+        listed = self._redis.scan_iter(match=f"{prefix}*", count=SCAN_CHUNK_SIZE)
+        # A record's own key has one colon; keys that hang off it have more.
+        keys = (str(key) for key in listed if str(key).count(":") == 1)
+        while chunk := list(islice(keys, SCAN_CHUNK_SIZE)):
+            pipe = self._redis.pipeline(transaction=False)
+            for key in chunk:
+                pipe.hmget(key, fields)
+            rows = cast("list[list[str | None]]", pipe.execute())
+            for key, values in zip(chunk, rows, strict=True):
+                # Expired since it was listed: it says nothing about its folders
+                if any(values):
+                    yield key.removeprefix(prefix), values
 
     def mark_folders(self, folders: RecordedFolders) -> None:
         """Remember which folders are finished, and forget those that are not.
@@ -887,26 +956,24 @@ class RedisStore:
         Args:
             batch_id (UUID | str): Batch identifier.
         """
-        # Get all job IDs
         batch_jobs_key = f"{BATCH_JOBS_KEY_PREFIX}{batch_id}"
-        job_ids = self._members(batch_jobs_key)
-
-        # Delete jobs
-        for job_id in job_ids:
-            self._redis.delete(f"{JOB_KEY_PREFIX}{job_id}")
-            self.clear_active(job_id)
-
-        # Delete batch jobs set and what is kept for replaying events
-        self._redis.delete(
-            batch_jobs_key, batch_events_key(batch_id), batch_sequence_key(batch_id)
-        )
-
-        # Delete batch
         batch_key = f"{BATCH_KEY_PREFIX}{batch_id}"
+        job_ids = self._members(batch_jobs_key)
         email = _hget_optional(self._redis, batch_key, "created_by_email")
+
+        # #CRITICAL: External Resources: a failed upload is rolled back with this,
+        # also when Redis is out of memory. It then still deletes, but refuses
+        # every command of a transaction.
+        # #VERIFY: no MULTI here. One DEL takes all the records at once, so no
+        # reader sees a batch that is half deleted. See test_store_cost.py.
+        pipe = self._redis.pipeline(transaction=False)
+        # Without an email, which would name the user's whole list of batches
+        pipe.delete(*self._batch_keys(batch_id, job_ids, None))
+        if job_ids:
+            pipe.zrem(ACTIVE_JOBS_KEY, *job_ids)
         if email:
-            self._redis.zrem(f"{USER_BATCHES_KEY_PREFIX}{email}", str(batch_id))
-        self._redis.delete(batch_key)
+            pipe.zrem(f"{USER_BATCHES_KEY_PREFIX}{email}", str(batch_id))
+        pipe.execute()
 
         logger.info("Batch deleted", batch_id=str(batch_id), jobs_deleted=len(job_ids))
 

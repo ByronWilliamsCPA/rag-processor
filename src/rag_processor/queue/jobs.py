@@ -141,25 +141,22 @@ def enqueue_batch_jobs(batch: Batch, jobs: list[Job]) -> list[str]:
     store = get_redis_store()
     client = get_queue_client()
 
-    # Save batch first
-    store.save_batch(batch)
-    _publish(
-        create_batch_event(
-            EventType.BATCH_CREATED,
-            batch.batch_id,
-            batch.status.value,
-            f"Batch created with {len(jobs)} file(s)",
-            total_files=len(jobs),
-        )
-    )
-
-    # Persist every job before enqueuing any. A fast worker could otherwise
-    # finish the first job while it is still the only one saved, and the batch
-    # would be reported as complete.
+    # Persist the batch and every job before enqueuing any. A fast worker could
+    # otherwise finish the first job while it is still the only one saved, and the
+    # batch would be reported as complete.
     enqueued_rq_jobs: list[Any] = []
     try:
+        store.create_batch(batch, jobs)
+        _publish(
+            create_batch_event(
+                EventType.BATCH_CREATED,
+                batch.batch_id,
+                batch.status.value,
+                f"Batch created with {len(jobs)} file(s)",
+                total_files=len(jobs),
+            )
+        )
         for job in jobs:
-            store.save_job(job)
             _publish(
                 create_job_event(
                     EventType.JOB_QUEUED,
