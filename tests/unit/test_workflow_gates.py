@@ -157,6 +157,24 @@ def test_gate_fails_when_any_needed_job_did_not_succeed(
             assert _run_step(script, tmp_path, **outcome) == 1, outcome
 
 
+def test_a_failing_sonarcloud_quality_gate_fails_the_job() -> None:
+    inputs = _job("sonarcloud.yml", "sonarcloud")["with"]
+
+    assert inputs["fail-on-quality-gate"] is True
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_license_step_fails_without_the_license_file(
+    tmp_path: Path, present: bool
+) -> None:
+    if present:
+        (tmp_path / "LICENSES").mkdir()
+        (tmp_path / "LICENSES/MIT.txt").write_text("MIT")
+    script = _script("reuse.yml", "validate-licenses", "Check primary license exists")
+
+    assert (_run_step(script, tmp_path) == 0) is present
+
+
 def test_coverage_floor_applies_to_the_full_run_only() -> None:
     """CI enforces 80 percent; running one test file must not fail on coverage."""
     config = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text())["tool"]

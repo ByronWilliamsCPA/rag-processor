@@ -64,8 +64,9 @@ jobs:
       - name: Check primary license exists
         run: |
           if [ ! -f "LICENSES/MIT.txt" ]; then
-            echo "Warning: MIT.txt not found in LICENSES/"
+            echo "Error: MIT.txt not found in LICENSES/"
             echo "You may need to download it from https://spdx.org/licenses/"
+            exit 1
           fi
 
       - name: Verify REUSE.toml exists
