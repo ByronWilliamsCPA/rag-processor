@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import multiprocessing
+import re
 import resource
 from collections import Counter
 from dataclasses import dataclass, replace
@@ -65,6 +66,9 @@ _PLACING_ONLY_BYTES = 1024
 _MAX_PAGES_SEARCHED = 1000
 # Text rendering modes that paint nothing (PDF 1.7, table 106).
 _UNPAINTED_MODES = frozenset({3, 7})
+# What pdfminer writes for a glyph when the font does not say which character it
+# is. Such text is on the page for a reader, but cannot be extracted.
+_UNMAPPED_GLYPH = re.compile(r"\(cid:\d+\)")
 
 
 @dataclass(frozen=True)
@@ -99,6 +103,9 @@ class PdfText:
         picture_pages (tuple[PicturePage, ...]): Pages with a picture, among the
             sampled ones and others that looked like they were only a picture.
         drawn_pages (int): Sampled pages drawn with a great many curves.
+        unmapped_pages (tuple[int, ...]): For each sampled page on which glyphs
+            with no known character outnumber the other characters, the number
+            of those glyphs. They are not counted in ``sampled_chars``.
     """
 
     total_pages: int
@@ -106,6 +113,7 @@ class PdfText:
     sampled_chars: int
     picture_pages: tuple[PicturePage, ...] = ()
     drawn_pages: int = 0
+    unmapped_pages: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -115,6 +123,7 @@ class _PageContent:
     chars: int
     pictures: tuple[tuple[int | None, float], ...]
     curves: int
+    unmapped: int = 0
 
 
 class UnreadablePdfError(ValidationError):
@@ -190,6 +199,9 @@ def measure_text(source: Path | io.BytesIO, max_pages: int) -> PdfText:
         sampled_chars=sum(content.chars for content in sampled),
         picture_pages=picture_pages,
         drawn_pages=sum(content.curves >= _DRAWN_PAGE_CURVES for content in sampled),
+        unmapped_pages=tuple(
+            content.unmapped for content in sampled if content.unmapped
+        ),
     )
 
 
@@ -335,12 +347,14 @@ def _read_page(page: Page) -> _PageContent | None:
         MemoryError: If the process runs out of memory.
     """
     try:
-        chars = len(page.extract_text() or "")
+        text, unmapped = _UNMAPPED_GLYPH.subn("", page.extract_text() or "")
         pictures = tuple(
             (image["stream"].objid, _share_of_page(image, _visible_box(page)))
             for image in page.images
         )
-        return _PageContent(chars, pictures, len(page.curves))
+        if unmapped <= len("".join(text.split())):
+            unmapped = 0  # a few stray glyphs, such as symbols in a formula
+        return _PageContent(len(text), pictures, len(page.curves), unmapped)
     except MemoryError:
         raise
     except Exception as exc:  # noqa: BLE001 - see the note in measure_text

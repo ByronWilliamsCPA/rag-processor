@@ -220,10 +220,11 @@ class FileClassifier:
     ) -> ClassificationResult:
         """Classify a PDF as scanned or born-digital.
 
-        It is scanned if a page is a picture whose text cannot be extracted, or
-        if the text is scarce and there is something else the text could be in:
-        no text at all, a picture, or a page drawn in curves. Scarce text alone,
-        as on slides and short letters, is still born-digital.
+        It is scanned if a page is a picture whose text cannot be extracted, or a
+        page of glyphs whose characters the file does not say, or if the text is
+        scarce and there is something else the text could be in: no text at all,
+        a picture, glyphs of that kind, or a page drawn in curves. Scarce text
+        alone, as on slides and short letters, is still born-digital.
 
         Args:
             measure_pdf (Callable[[], PdfText]): Reads the text density.
@@ -246,12 +247,26 @@ class FileClassifier:
         chars_per_page = text.sampled_chars / text.sampled_pages
         needs_ocr = self._pages_needing_ocr(text)
         scarce = chars_per_page < self._scanned_chars_threshold
+        # A page of glyphs without characters is lost like a scan. Fewer glyphs
+        # than the threshold may be decoration set in a symbol font.
+        unmapped = any(
+            count >= self._scanned_chars_threshold for count in text.unmapped_pages
+        )
         # #ASSUME: Data Integrity: sending a text document to OCR costs time, while
         # extracting text from a scan silently loses it, so doubt goes to OCR.
         # #VERIFY: tests/unit/test_routing_accuracy.py counts both kinds of error.
-        if needs_ocr or (
-            scarce
-            and (not text.sampled_chars or text.picture_pages or text.drawn_pages)
+        if (
+            needs_ocr
+            or unmapped
+            or (
+                scarce
+                and (
+                    not text.sampled_chars
+                    or text.picture_pages
+                    or text.drawn_pages
+                    or text.unmapped_pages
+                )
+            )
         ):
             classification = FileClassification.SCANNED_PDF
             is_clear_cut = chars_per_page < self._scanned_high_confidence_chars
