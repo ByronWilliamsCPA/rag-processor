@@ -418,6 +418,80 @@
           "legendFormat": "{{version}}"
         }
       ]
+    },
+    {
+      "id": 12,
+      "type": "stat",
+      "title": "Free disk space",
+      "description": "Share of each data directory's disk that can still be written.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 32
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "min by (directory) (rag_processor_disk_free_bytes / rag_processor_disk_size_bytes)",
+          "instant": true,
+          "range": false,
+          "legendFormat": "{{directory}}"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "stat",
+      "title": "Lost workers",
+      "description": "Workers that stopped without being told to.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 32
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (queues) (rag_processor_workers_lost)",
+          "instant": true,
+          "range": false,
+          "legendFormat": "{{queues}}"
+        }
+      ]
     }
   ]
 }

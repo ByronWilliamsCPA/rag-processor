@@ -177,14 +177,17 @@ Before the first real run (from reading the services' code, not from running the
 | O13 | P3 | Limit actions by Access group | An owner decision says which groups can do what | Needs owner |
 | O14 | P1 | Recover from worker and Redis failures | Jobs finish, or fail with a reason | Partly done: see S8 |
 | O15 | P2 | Back up and restore | A restored stack has the same batches and results | Done |
-| O16 | P2 | Alert on a nearly full data disk | A filling test disk raises an alert | Not started |
-| O17 | P3 | Notice a worker process that stops | The owner is told, even if other workers remain | Not started |
+| O16 | P2 | Alert on a nearly full data disk | A filling test disk raises an alert | Done |
+| O17 | P3 | Notice a worker process that stops | The owner is told, even if other workers remain | Partly done: see below |
 | O18 | P2 | `/metrics` has no sign-in | The owner accepts network isolation, or it needs a key | Needs owner |
 | O19 | P3 | Publish the documentation site | The GitHub Pages deploy passes (Pages is off) | Needs owner |
 | O20 | P3 | Scorecard workflow (red) | The workflow is green | Needs owner: see below |
 
-O5: Qlty runs no linters in its cloud check, and the SonarCloud job is set not to fail
-(`fail-on-quality-gate: false`).
+O5: Qlty runs no linters in its cloud check. Some checks only report (LLM tags, SBOM licences, medium security
+findings, Qlty smells). The SonarCloud scanner now waits for the quality gate, which has not yet been seen red.
+
+O16, O17: there is no Alertmanager, so an alert shows in Prometheus and nobody is sent it. A lost worker is also
+reported to Sentry when a key is set.
 
 O7: the provenance statement names the head of `main` when it ran, which is not the released commit if another
 merge landed in between.
@@ -267,6 +270,7 @@ Python test files are in `tests/unit/`.
 | O3 | CI: Frontend Checks; run: a planted type error fails the type check; `test_workflow_gates.py` |
 | O7 | CI: SLSA Provenance after the release |
 | O8 | Run: the Grafana dashboard on the stack; `test_monitoring.py` |
+| O16, O17 | `test_monitoring.py`, `tests/e2e/test_worker_roll.py`, `monitoring/alerts.test.yml`; run: a full test disk, killed workers |
 | O11 | CI: Pipeline End-to-End Test (`tests/e2e`) |
 | O15 | Run: backup, removal and restore as in the operations guide |
 

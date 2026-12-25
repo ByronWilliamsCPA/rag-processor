@@ -3,6 +3,8 @@
 #
 # HTTP figures are per gateway replica and are added up. Queue, job and worker
 # figures come from Redis and are the same on every replica, hence the max().
+# Disk figures are what each replica sees; the fullest view counts.
+# alerts.test.yml tests some of the rules.
 
 groups:
   - name: rag-processor
@@ -14,6 +16,18 @@ groups:
           severity: critical
         annotations:
           summary: No gateway answers the metrics scrape.
+
+      - alert: RagProcessorDiskNearlyFull
+        expr: >
+          min by (directory)
+          (rag_processor_disk_free_bytes / rag_processor_disk_size_bytes) < 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: >-
+            Only {{ $value | humanizePercentage }} of the disk for
+            {{ $labels.directory }} is free.
 
       - alert: RagProcessorRedisUnreadable
         expr: max(rag_processor_redis_up) == 0
@@ -30,6 +44,17 @@ groups:
           severity: critical
         annotations:
           summary: "No worker takes jobs from the {{ $labels.queue }} queue."
+
+      # A worker signs off when told to stop, so scaling down does not fire this.
+      - alert: RagProcessorWorkerLost
+        expr: max by (queues) (rag_processor_workers_lost) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: >-
+            {{ $value }} worker(s) for the queues {{ $labels.queues }} stopped
+            without being told to.
 
       - alert: RagProcessorQueueBacklog
         expr: max by (queue) (rag_processor_queue_oldest_job_age_seconds) > 900

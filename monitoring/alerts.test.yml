@@ -1,0 +1,63 @@
+# Unit tests for alerts.yml, run by Prometheus itself:
+#   docker run --rm --entrypoint promtool -v "$PWD/monitoring:/m:ro" -w /m prom/prometheus \
+#     test rules alerts.test.yml
+
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: A disk that fills up
+    interval: 1m
+    input_series:
+      # From 30% free down to 5% free at minute 5, where it stays.
+      - series: 'rag_processor_disk_size_bytes{directory="uploads", instance="a", job="rag-processor"}'
+        values: "1000x30"
+      - series: 'rag_processor_disk_free_bytes{directory="uploads", instance="a", job="rag-processor"}'
+        values: "300 250 200 150 100 50x25"
+      # A disk with room, on another replica of the same directory and on the other one.
+      - series: 'rag_processor_disk_size_bytes{directory="results", instance="a", job="rag-processor"}'
+        values: "1000x30"
+      - series: 'rag_processor_disk_free_bytes{directory="results", instance="a", job="rag-processor"}'
+        values: "100x30"
+    alert_rule_test:
+      # Exactly 10% is not yet nearly full, and below it must last five minutes.
+      - eval_time: 9m
+        alertname: RagProcessorDiskNearlyFull
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: RagProcessorDiskNearlyFull
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              directory: uploads
+            exp_annotations:
+              summary: "Only 5% of the disk for uploads is free."
+
+  - name: One of several workers stops
+    interval: 1m
+    input_series:
+      # The priority worker is gone from minute 3 on; general workers carry on.
+      - series: 'rag_processor_workers_lost{queues="high", instance="a", job="rag-processor"}'
+        values: "0x2 1x20"
+      - series: 'rag_processor_workers_lost{queues="high,default,low", instance="a", job="rag-processor"}'
+        values: "0x23"
+      - series: 'rag_processor_queue_workers{queue="high", instance="a", job="rag-processor"}'
+        values: "3x2 2x20"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: RagProcessorWorkerLost
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: RagProcessorWorkerLost
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              queues: high
+            exp_annotations:
+              summary: "1 worker(s) for the queues high stopped without being told to."
+      # The older alert stays quiet, because the queue still has workers.
+      - eval_time: 20m
+        alertname: RagProcessorQueueHasNoWorker
+        exp_alerts: []

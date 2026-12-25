@@ -41,7 +41,9 @@ jobs:
       sonar-organization: 'byronwilliamscpa'
       sonar-project-key: 'ByronWilliamsCPA_rag-processor'
       skip-if-no-token: true
-      fail-on-quality-gate: false
+      # A failing gate must not show green. sonar-project.properties also makes
+      # the scanner itself wait for the gate.
+      fail-on-quality-gate: true
       no-build: false
     secrets:
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

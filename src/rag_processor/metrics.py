@@ -1,12 +1,14 @@
 """Prometheus metrics: `GET /metrics` on the gateway.
 
-Two kinds of figures:
+Three kinds of figures:
 
 * HTTP requests, counted in this process. With several gateway replicas, scrape
   each one and add them up.
 * Queues, jobs and workers, read from Redis at each scrape, because workers run
   every job in a process of its own. Every replica reports the same values, so
   combine them with `max`, not `sum`.
+* Size and free space of the disks that hold uploads and results, read at each
+  scrape. Replicas that share a disk report the same values.
 
 Labels hold route templates and fixed words only: no IDs, file names or e-mail
 addresses, and a fixed number of values.
@@ -17,6 +19,7 @@ request that came through a proxy or a tunnel is refused.
 
 from __future__ import annotations
 
+import shutil
 import time
 from typing import TYPE_CHECKING, cast
 
@@ -45,6 +48,7 @@ from rag_processor.core.config import settings
 from rag_processor.job_outcomes import JOB_OUTCOMES_KEY, outcome_counts
 from rag_processor.queue.client import QUEUE_DEFAULT, QUEUE_HIGH, QUEUE_LOW
 from rag_processor.queue.redis_store import ACTIVE_JOBS_KEY
+from rag_processor.queue.roster import ROSTER_KEY, WORKER_ALIVE_SECONDS, count_lost
 from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -58,10 +62,6 @@ logger = get_logger(__name__)
 METRICS_PATH = "/metrics"
 
 QUEUES = (QUEUE_HIGH, QUEUE_DEFAULT, QUEUE_LOW)
-
-# An idle worker reports every 45 seconds and a busy one every 30, so one that
-# has been silent this long is gone.
-WORKER_ALIVE_SECONDS = 90
 
 _WORKER_STATES = ("busy", "idle", "other")
 
@@ -182,6 +182,46 @@ def _redis_client() -> redis.Redis:
     )
 
 
+def _disk_families() -> Iterator[Metric]:
+    """Measure the disks that hold the uploads and the results.
+
+    A directory that cannot be read is left out, and the other figures are
+    still served.
+
+    Yields:
+        Metric: Size by directory, then free space by directory.
+    """
+    size = GaugeMetricFamily(
+        "rag_processor_disk_size_bytes",
+        "Used plus writable space on the disk of a data directory.",
+        labels=["directory"],
+    )
+    free = GaugeMetricFamily(
+        "rag_processor_disk_free_bytes",
+        "Space the service can still write on the disk of a data directory.",
+        labels=["directory"],
+    )
+    for name, path in (
+        ("uploads", settings.upload_dir),
+        ("results", settings.result_dir),
+    ):
+        try:
+            usage = shutil.disk_usage(path)
+        except OSError as exc:
+            logger.warning(
+                "Metrics could not measure a disk",
+                directory=name,
+                error=type(exc).__name__,
+            )
+            continue
+        # As df counts it, without the blocks reserved for the system. Against
+        # the whole disk, a large reservation makes a nearly empty one look full.
+        size.add_metric([name], usage.used + usage.free)
+        free.add_metric([name], usage.free)
+    yield size
+    yield free
+
+
 class QueueCollector(Collector):
     """Queue, job and worker figures, read from Redis at each scrape.
 
@@ -211,6 +251,8 @@ class QueueCollector(Collector):
         )
         info.add_metric([__version__], 1)
         yield info
+        # Before anything that needs Redis: a full disk can stop Redis.
+        yield from _disk_families()
         if not settings.enqueue_enabled:
             return
         up = GaugeMetricFamily(
@@ -252,7 +294,9 @@ def _read_redis(client: redis.Redis) -> Iterator[Metric]:
         pipe.smembers(REDIS_WORKER_KEYS)
         for name in QUEUES:
             pipe.smembers(WORKERS_BY_QUEUE_KEY % name)
+        pipe.zrange(ROSTER_KEY, 0, -1, withscores=True)
         results = pipe.execute()
+    roll = cast("list[tuple[str, float]]", results.pop())
 
     queues = len(QUEUES)
     depths = cast("list[int]", results[0 : 2 * queues : 2])
@@ -304,6 +348,15 @@ def _read_redis(client: redis.Redis) -> Iterator[Metric]:
     yield from _worker_families(
         workers, cast("list[list[str | None]]", details[queues:]), by_queue
     )
+
+    lost = GaugeMetricFamily(
+        "rag_processor_workers_lost",
+        "Workers that stopped without being told to, by the queues they served.",
+        labels=["queues"],
+    )
+    for served, count in sorted(count_lost(roll, now).items()):
+        lost.add_metric([served], count)
+    yield lost
 
 
 def _worker_families(

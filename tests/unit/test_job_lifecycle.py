@@ -422,7 +422,9 @@ class TestStaleJobSweeper:
             loop.call_soon_threadsafe(third_run.set)
             return 1
 
-        sweeper = StaleJobSweeper(interval_seconds=0)
+        with patch("rag_processor.queue.sweeper.LostWorkerReporter") as reporter:
+            reporter.return_value.return_value = 0
+            sweeper = StaleJobSweeper(interval_seconds=0)
         with patch("rag_processor.queue.sweeper.fail_stale_jobs", side_effect=sweep):
             sweeper.start()
             await asyncio.wait_for(third_run.wait(), timeout=5)

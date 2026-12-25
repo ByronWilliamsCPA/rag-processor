@@ -188,6 +188,10 @@ services:
     # Takes from the high, default and low priority queues, in that order. It
     # connects with the RAG_PROCESSOR_REDIS_* settings below.
     command: python -m rag_processor.queue.worker
+    # Without an init the worker is process 1, which ignores a stop signal that
+    # arrives before its handlers are in place. It would then run until it is
+    # killed, and count as a lost worker.
+    init: true
 
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-development}

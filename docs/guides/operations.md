@@ -40,6 +40,34 @@ change either. A cleanup run while two workers held jobs left those jobs' files 
 
 `python -m rag_processor.queue.worker --queues high` starts a worker for chosen queues without Compose.
 
+### Noticing a worker that stops
+
+No number of workers is configured for monitoring. Each worker signs on to a roll in Redis with every heartbeat and
+signs off when it is told to stop: `docker compose stop`, `down`, `restart`, scaling down and replacing containers for
+a new image all do that, also for a worker that is in the middle of a job. A worker that crashes, is killed or hangs
+does not sign off. After 90 seconds of silence it counts as lost, however many others are running.
+
+```bash
+docker compose exec app python -m rag_processor.queue.roster                 # the workers, and which are lost
+docker compose exec app python -m rag_processor.queue.roster --forget-lost   # drop those that will not come back
+```
+
+A lost worker stays on the roll, and the alert stays on, until a worker starts again in the same container or you use
+`--forget-lost`. Workers are told apart by host name (in a container, its ID) and process ID, so do not give a scaled
+worker service a fixed `hostname:`.
+
+A worker can only sign off while it can reach Redis. One that is stopped while Redis is down counts as lost, unless
+Redis is back before the worker is killed.
+
+The Compose file runs the workers under an init (`init: true`). Without one, a worker that is told to stop while it is
+still starting ignores it, signs on, and is killed at the end of the grace period. Elsewhere, use `docker run --init`
+or the like.
+
+Not noticed this way:
+
+- A worker that crashes and is started again straight away, over and over. Look at its restart count.
+- A worker that never started, so never signed on, for example a new replica that fails at startup.
+
 ## Restarts and failures
 
 | What happens | Effect | What to do |
@@ -48,6 +76,7 @@ change either. A cleanup run while two workers held jobs left those jobs' files 
 | Redis restarts, or is briefly away (tried with 45 seconds) | Workers retry for about 90 seconds and running jobs finish. Uploads get `503` | Nothing |
 | Redis is away for longer (tried with 160 seconds) | Workers can exit; Docker starts them again. A job that was running fails with `worker_lost` about two minutes after Redis returns. Queued jobs are kept | Retry the failed jobs |
 | A worker container crashes or is killed | Its job fails with `worker_lost` after about three minutes, once an idle worker on that queue (usually the replacement) finds it | Retry the job |
+| A worker stops and does not come back (`docker kill`, a hang, a host that is gone), while others run | The others carry on. `RagProcessorWorkerLost` fires six to seven minutes later | See [Noticing a worker that stops](#noticing-a-worker-that-stops) |
 | The process running one job is killed, for example for lack of memory | The job fails with `worker_lost` at once | Retry, or give the worker more memory |
 | `docker compose stop` or `down`, later `up -d` | Queued jobs are kept and run. A running job gets 60 seconds to finish; else it fails with `worker_lost` about three minutes after the stack is back | Retry the failed jobs |
 
@@ -125,15 +154,23 @@ gateway's port to a network, and do not point the tunnel at the gateway itself. 
 | `rag_processor_jobs_finished_total` | `outcome`, `error_code` | Finished jobs since Redis was set up; a retried job counts each time |
 | `rag_processor_workers` | `state` | Workers heard from in the last 90 seconds |
 | `rag_processor_queue_workers` | `queue` | Of those, the ones serving each queue |
+| `rag_processor_workers_lost` | `queues` | Workers that went silent without being told to stop, by the queues they served |
 | `rag_processor_redis_up` | | 1 if the gateway could read Redis |
+| `rag_processor_disk_size_bytes` | `directory` | Used plus writable space on the disk of `uploads` or `results` |
+| `rag_processor_disk_free_bytes` | `directory` | Space the service can still write on that disk |
 | `rag_processor_build_info` | `version` | The running release |
 
 Labels are route templates and fixed words: no IDs, file names or addresses. A scrape reads a fixed number of Redis
 keys plus a few per worker and scans nothing.
 
-HTTP figures belong to one gateway replica, so add them across replicas (`sum`). All other figures come from Redis and
-are the same on every replica, so use `max`. The queue and worker figures are absent when
-`RAG_PROCESSOR_ENQUEUE_ENABLED` is off.
+HTTP figures belong to one gateway replica, so add them across replicas (`sum`). Queue, job and worker figures come
+from Redis and are the same on every replica, so use `max`. They are absent when `RAG_PROCESSOR_ENQUEUE_ENABLED` is
+off.
+
+The disk figures are measured by the gateway at each scrape and do not need Redis. Free divided by size is what `df`
+shows as not used, so blocks reserved for the system count as neither. With the Compose volumes, both directories are
+usually on the same disk as Redis's data and Docker's images, so both report the same numbers. A directory the gateway
+cannot read is left out, and a warning in its log names it. Inodes are not measured.
 
 ### Prometheus and Grafana
 
@@ -166,13 +203,35 @@ The example rules only raise alerts inside Prometheus. To be told about them, ad
 | Alert | Means | Check |
 |-------|-------|-------|
 | `RagProcessorGatewayDown` | No gateway has answered a scrape for 2 minutes | `docker compose ps`, `docker compose logs app` |
+| `RagProcessorDiskNearlyFull` | Under 10% of the disk for uploads or results has been free for 5 minutes | See [Disk space](#disk-space) |
 | `RagProcessorRedisUnreadable` | The gateway has not been able to read Redis for 2 minutes. Uploads fail | `docker compose logs redis`; disk space; Redis memory (it rejects writes when full) |
 | `RagProcessorQueueHasNoWorker` | No running worker has served a queue for 5 minutes | `docker compose ps`, `docker compose logs worker worker-priority` |
+| `RagProcessorWorkerLost` | A worker has been lost for 5 minutes. `queues="high"` is the priority worker | `docker compose ps -a`; the command under [Noticing a worker that stops](#noticing-a-worker-that-stops) |
 | `RagProcessorQueueBacklog` | A job has waited more than 15 minutes | Long recordings in progress; raise `WORKER_REPLICAS` |
 | `RagProcessorJobFailureRate` | Over a quarter of the jobs of the last 30 minutes failed (at least 4 jobs) | "Failures by reason" on the dashboard; the downstream services |
 | `RagProcessorJobLostWorker` | A job failed with `worker_lost` | Worker restarts and memory: `docker compose ps`, `docker inspect` for `OOMKilled` |
 | `RagProcessorPipelineNotConfigured` | A job needed a service that is not set up | `PREPARE_DOC_URL`, `PREPARE_AUDIO_URL` and the keys; see [Downstream services](configuration.md#downstream-services) |
 | `RagProcessorHttpErrors` | Over 5% of requests got a server error for 10 minutes | `docker compose logs app`, and the error reports |
+
+### Disk space
+
+When the disk is full, uploads and jobs fail, and Redis can stop accepting writes. See what takes the space:
+
+```bash
+docker compose exec app df -h /data/uploads /data/results
+docker compose exec app du -sh /data/uploads /data/results
+docker system df
+```
+
+Uploads and results are kept forever unless `RAG_PROCESSOR_FILE_RETENTION_DAYS` is set
+([Queue and Redis](configuration.md#queue-and-redis)). Old images and build cache go with `docker image prune` and
+`docker builder prune`. Do not use `docker volume prune` or `docker system prune --volumes`: the data is in volumes.
+
+The threshold is in `monitoring/alerts.yml`. To test a change to the rules:
+
+```bash
+docker run --rm --entrypoint promtool -v "$PWD/monitoring:/m:ro" -w /m prom/prometheus test rules alerts.test.yml
+```
 
 ## Error reports
 
@@ -183,6 +242,8 @@ With `SENTRY_DSN` set, the gateway and the workers report errors; see
 - A downstream service that rejects or cannot take a file is a job failure with an error code, not an error report.
   Watch the failure metrics for these.
 - A killed job process and an abandoned job are one report each.
-- A worker process that stops altogether is not reported. Look at its container's restart count and logs.
+- A worker that stops without being told to is one report from the gateway, once it has been silent for about seven
+  minutes. Its queues are in the report; the gateway's log line also names the host. This needs no Alertmanager. One
+  that is back sooner is not reported: look at its container's restart count and logs.
 - With authentication off (development), the gateway logs a warning at the highest level on every request, and each
   one is sent as a report.

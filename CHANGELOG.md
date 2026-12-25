@@ -272,6 +272,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **worker**: a `--queues` option.
 - **web**: the batch page shows the full Batch ID, and says when some files of a batch are no longer stored.
 - **health**: `/health/ready` reports `uploads_available` and `version`.
+- **monitoring**: alert `RagProcessorDiskNearlyFull` when under 10% of the uploads or results disk is free, and
+  alert `RagProcessorWorkerLost` when a worker stops without being told to, also while other workers run. Both have
+  Grafana panels.
+- **worker**: `python -m rag_processor.queue.roster [--forget-lost]` lists the workers and forgets those that will
+  not return.
 
 ### Changed
 
@@ -323,6 +328,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **pipelines**: when the transcription service answers a recording with an internal error, the job says that the
   file may be damaged or the service may have a problem (new `error_code` `service_error`), instead of that the
   service is unavailable.
+- **deploy**: the Compose workers run under Docker's init, so a worker stopped while still starting exits at once
+  instead of being killed after the grace period.
+- **ci**: the SonarCloud scanner waits for the quality gate and fails on a red one, and the REUSE workflow fails if
+  `LICENSES/MIT.txt` is missing.
 
 ### Removed
 
