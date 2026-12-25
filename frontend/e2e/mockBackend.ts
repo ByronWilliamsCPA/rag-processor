@@ -83,7 +83,7 @@ export class MockBackend {
   static async install(page: Page): Promise<MockBackend> {
     const backend = new MockBackend()
     await page.route(/\/api\/v1\/user\/me$/, (route) => route.fulfill({ json: USER }))
-    await page.route(/\/health\/live$/, (route) => route.fulfill({ json: { status: 'alive' } }))
+    await page.route(/\/health\/live$/, (route) => route.fulfill({ json: { status: 'ok' } }))
     await page.route(/\/api\/v1\/ingest$/, async (route) => {
       backend.uploads.push({
         idempotencyKey: await route.request().headerValue('idempotency-key'),

@@ -493,6 +493,21 @@ describe('uploading files', () => {
         expect(next).not.toBe(first)
       })
 
+      it('repeats a request with no answer unchanged after files are added', async () => {
+        replies = ['no answer', 'success']
+        renderUpload()
+        await selectFiles(largeFile('a.mp4', 60), largeFile('b.mp4', 60))
+        await upload()
+        await selectFiles(largeFile('c.mp4', 10))
+        await upload()
+
+        // a.mp4 may have been stored, so c.mp4 must not join it
+        expect(requests.map(sentFiles)).toEqual([['a.mp4'], ['b.mp4'], ['a.mp4'], ['c.mp4']])
+        const [first, second, again, added] = sentKeys()
+        expect(again).toBe(first)
+        expect([first, second]).not.toContain(added)
+      })
+
       it('keeps the keys of all failed requests, also with the upload button', async () => {
         replies = ['no answer', 'success', 'no answer']
         renderUpload()
@@ -518,7 +533,6 @@ describe('uploading files', () => {
       })
 
       it.each([
-        ['a file is added', () => selectFiles(largeFile('c.mp4', 10))],
         ['a file is removed', () => fireEvent.click(screen.getByLabelText('Remove b.mp4'))],
         [
           'the priority is changed',

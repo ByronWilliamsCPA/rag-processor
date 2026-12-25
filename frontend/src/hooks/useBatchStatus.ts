@@ -2,8 +2,9 @@
  * Hook for the current status of a batch.
  *
  * The REST API is the source of truth. WebSocket events only say that something
- * changed, which triggers a new request. While there is no WebSocket connection
- * the status is polled. Both stop once the batch is finished.
+ * changed, which triggers a new request. The status is also polled: often while
+ * there is no WebSocket connection, and now and then while there is one. All of
+ * this stops once the batch is finished.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -13,6 +14,12 @@ import { singleFlight } from '@/lib/singleFlight'
 import { isBatchFinished, type BatchDetail, type BatchJob } from '@/types/batch'
 
 const POLL_INTERVAL_MS = 5000
+
+/**
+ * Polling while connected. An open socket does not prove that every event
+ * arrived: those published while the server had lost Redis are not sent again.
+ */
+const LIVE_POLL_INTERVAL_MS = 30_000
 
 /** Events often arrive in bursts. Those within this time share one request. */
 const EVENT_DELAY_MS = 300
@@ -72,6 +79,8 @@ export function useBatchStatus(batchId: string): UseBatchStatusReturn {
   const refetchRef = useRef<() => void>(() => {})
   const eventTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const requestedAtRef = useRef(0)
+  // Counts retries, to tell apart answers that were asked for before the last one
+  const revisionRef = useRef(0)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -79,9 +88,13 @@ export function useBatchStatus(batchId: string): UseBatchStatusReturn {
     refetchRef.current = singleFlight(async () => {
       if (controller.signal.aborted) return
       requestedAtRef.current = Date.now()
+      const revision = revisionRef.current
       try {
         const latest = await getBatch(batchId, controller.signal)
-        if (controller.signal.aborted) return
+        // #EDGE: Timing: an answer asked for before a retry would undo it, and a
+        // finished batch is not asked for again. The retry has queued a request.
+        // #VERIFY: drop it.
+        if (controller.signal.aborted || revision !== revisionRef.current) return
         setBatch(latest)
         setError(null)
       } catch (err) {
@@ -108,14 +121,18 @@ export function useBatchStatus(batchId: string): UseBatchStatusReturn {
     onEvent: () => {
       // Do not restart a running timer, or a steady stream would delay it forever
       if (eventTimerRef.current) return
-      const gapLeft = requestedAtRef.current + EVENT_MIN_GAP_MS - Date.now()
-      eventTimerRef.current = setTimeout(
-        () => {
-          eventTimerRef.current = null
-          refetchRef.current()
-        },
-        Math.max(EVENT_DELAY_MS, gapLeft)
-      )
+      const gapLeft = () => requestedAtRef.current + EVENT_MIN_GAP_MS - Date.now()
+      const ask = () => {
+        // Something else, such as a reconnect, may have asked in the meantime
+        const wait = gapLeft()
+        if (wait > 0) {
+          eventTimerRef.current = setTimeout(ask, wait)
+          return
+        }
+        eventTimerRef.current = null
+        refetchRef.current()
+      }
+      eventTimerRef.current = setTimeout(ask, Math.max(EVENT_DELAY_MS, gapLeft()))
     },
     onStateChange: (state) => {
       // #ASSUME: Timing: the server only sends events that happen after the
@@ -126,18 +143,19 @@ export function useBatchStatus(batchId: string): UseBatchStatusReturn {
   })
   const isLive = connectionState === 'connected'
 
-  // A failed request must be repeated even when connected, because the event
-  // that caused it will not come again.
-  const shouldPoll = !isStopped && (!isLive || error !== null)
+  // A failed request must be repeated soon even when connected, because the
+  // event that caused it will not come again.
+  const pollInterval = !isLive || error !== null ? POLL_INTERVAL_MS : LIVE_POLL_INTERVAL_MS
   useEffect(() => {
-    if (!shouldPoll) return
-    const timer = setInterval(() => refetchRef.current(), POLL_INTERVAL_MS)
+    if (isStopped) return
+    const timer = setInterval(() => refetchRef.current(), pollInterval)
     return () => clearInterval(timer)
-  }, [shouldPoll])
+  }, [isStopped, pollInterval])
 
   const applyRetriedJob = useCallback((job: BatchJob) => {
     // Shown until the request below answers. It also resumes the updates, which
     // stopped when the batch finished.
+    revisionRef.current += 1
     setBatch(
       (current) =>
         current && {

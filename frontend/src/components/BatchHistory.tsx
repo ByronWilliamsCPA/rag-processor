@@ -87,13 +87,18 @@ export function BatchHistory({ status, page }: HistoryQuery) {
 
       {data && (pageCount > 1 || page > 1) && (
         <nav className="batch-history__pages" aria-label="Pages of batches">
-          <PageButton label="Previous" target={page > 1 ? page - 1 : null} onSelect={goToPage} />
+          {/* While loading, the page count is still that of the previous filter */}
+          <PageButton
+            label="Previous"
+            target={!isLoading && page > 1 ? page - 1 : null}
+            onSelect={goToPage}
+          />
           <span>
             Page {page} of {Math.max(pageCount, page)}
           </span>
           <PageButton
             label="Next"
-            target={page < pageCount ? page + 1 : null}
+            target={!isLoading && page < pageCount ? page + 1 : null}
             onSelect={goToPage}
           />
         </nav>

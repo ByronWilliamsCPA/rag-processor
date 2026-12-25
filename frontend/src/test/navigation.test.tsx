@@ -118,6 +118,23 @@ describe('navigation', () => {
       expect(next).toHaveAttribute('aria-disabled', 'true')
     })
 
+    it('does not change page while the next filter is loading', async () => {
+      mockApi({
+        [LIST]: ({ params }) =>
+          params.get('status') ? new Promise<never>(() => {}) : page([summary()], 45, 0),
+      })
+      open('#/history')
+      await screen.findByText('Page 1 of 3')
+
+      fireEvent.change(screen.getByLabelText('Status:'), { target: { value: 'failed' } })
+      await waitFor(() => expect(window.location.hash).toBe('#/history?status=failed'))
+      const next = screen.getByRole('button', { name: 'Next' })
+
+      expect(next).toHaveAttribute('aria-disabled', 'true')
+      fireEvent.click(next)
+      expect(window.location.hash).toBe('#/history?status=failed')
+    })
+
     it('invites to upload when there are no batches', async () => {
       mockApi({ [LIST]: page([]) })
       open('#/history')

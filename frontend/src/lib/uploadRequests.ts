@@ -32,18 +32,26 @@ export function totalSize(files: File[]): number {
 /**
  * Put each file in the first request with room for it, or in a new one.
  *
- * A request that failed before is used again when its files and priority are
- * still the same, so that it keeps its key. Files left over after a partly
- * failed upload always end up in the same requests, because each of them had no
- * room in the requests before its own.
+ * A request that failed is sent again as it was, with its key, as long as all of
+ * its files are still selected with the same priority. Files added since then go
+ * into requests of their own.
  */
 export function planRequests(
   files: SelectedFile[],
   priority: Priority,
   failedRequests: UploadRequest[]
 ): UploadRequest[] {
+  // #CRITICAL: Data integrity: a request that got no answer may have been stored.
+  // #VERIFY: never regroup its files, or they are stored a second time.
+  const selected = new Set(files.map((file) => file.id))
+  const repeated = failedRequests.filter(
+    (request) =>
+      request.priority === priority && request.files.every((file) => selected.has(file.id))
+  )
+  const repeatedIds = new Set(repeated.flatMap((request) => request.files.map((file) => file.id)))
+
   const groups: SelectedFile[][] = []
-  for (const file of files) {
+  for (const file of files.filter((file) => !repeatedIds.has(file.id))) {
     const group = groups.find(
       (group) =>
         group.length < MAX_FILES_PER_REQUEST &&
@@ -53,16 +61,10 @@ export function planRequests(
     else groups.push([file])
   }
 
-  return groups.map(
-    (group) =>
-      failedRequests.find(
-        (request) => request.priority === priority && hasSameFiles(request.files, group)
-      ) ?? { files: group, priority, idempotencyKey: randomUuid() }
-  )
-}
-
-function hasSameFiles(a: SelectedFile[], b: SelectedFile[]): boolean {
-  return a.length === b.length && a.every((file, index) => file.id === b[index].id)
+  return [
+    ...repeated,
+    ...groups.map((group) => ({ files: group, priority, idempotencyKey: randomUuid() })),
+  ]
 }
 
 /**

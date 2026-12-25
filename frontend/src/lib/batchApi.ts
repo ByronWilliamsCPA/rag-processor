@@ -23,6 +23,15 @@ const DOWNLOAD_OPTIONS = {
   responseType: 'blob',
 } as const
 
+/**
+ * A proxy or a sign-in page can answer 200 with something other than the API's
+ * answer. Fail the request then, instead of the page that renders it.
+ */
+function withList<T extends object>(data: T, key: keyof T): T {
+  if (!Array.isArray(data?.[key])) throw new Error('The answer did not come from the API')
+  return data
+}
+
 export interface ListBatchesQuery {
   status: BatchStatus | null
   limit: number
@@ -39,7 +48,7 @@ export async function listBatches(
     params: { status: status ?? undefined, limit, offset },
     signal,
   })
-  return response.data
+  return withList(response.data, 'batches')
 }
 
 /** Get one batch with its jobs. */
@@ -48,7 +57,7 @@ export async function getBatch(batchId: string, signal?: AbortSignal): Promise<B
     ...REQUEST_OPTIONS,
     signal,
   })
-  return response.data
+  return withList(response.data, 'jobs')
 }
 
 /** Put a failed job back in the queue. Returns the updated job. */

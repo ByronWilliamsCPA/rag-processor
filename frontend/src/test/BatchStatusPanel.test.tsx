@@ -183,6 +183,49 @@ describe('BatchStatusPanel', () => {
       expect(screen.getByRole('status')).toHaveTextContent('2 of 2 finished')
     })
 
+    it('checks now and then while connected, in case an event was lost', async () => {
+      const requests = mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+      act(() => FakeWebSocket.latest.accept())
+      await advance(0)
+      const before = requests.length
+
+      // Finished, and no event about it
+      reply = { body: batch([job({ status: 'completed' })], { status: 'completed' }) }
+      await advance(29 * SECOND)
+      expect(requests).toHaveLength(before)
+      await advance(SECOND)
+      expect(screen.getByRole('status')).toHaveTextContent('1 of 1 finished')
+      await advance(60 * SECOND)
+      expect(requests).toHaveLength(before + 1)
+    })
+
+    it('keeps its distance from a request made after an event arrived', async () => {
+      const requests = mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+      act(() => FakeWebSocket.latest.accept())
+      await advance(0)
+      act(() => FakeWebSocket.latest.receive(batchEvent())) // due at 3 seconds
+
+      act(() => FakeWebSocket.latest.drop())
+      await advance(0)
+      expect(FakeWebSocket.instances).toHaveLength(1)
+      await advance(1.5 * SECOND)
+      act(() => FakeWebSocket.latest.accept()) // asks again on reconnecting
+      await advance(0)
+      const before = requests.length
+      await advance(2.5 * SECOND) // past the time the event was due
+      expect(requests).toHaveLength(before)
+      await advance(0.5 * SECOND)
+      expect(requests).toHaveLength(before + 1)
+    })
+
+    it('does not show a page that is not from the API as a batch', async () => {
+      mockApi({ [GET_BATCH]: () => ({ body: '<!doctype html><title>Sign in</title>' }) })
+      await renderPanel()
+      expect(screen.getByRole('alert')).toHaveTextContent('Could not get the latest status')
+    })
+
     it('asks soon after a single event', async () => {
       const requests = mockApi({ [GET_BATCH]: () => reply })
       await renderPanel()
@@ -487,6 +530,28 @@ describe('BatchStatusPanel', () => {
       const before = requests.length
       await advance(5 * SECOND)
       expect(requests).toHaveLength(before + 1)
+    })
+
+    it('ignores an answer that was asked for before the retry', async () => {
+      const running = job({ job_id: 'job-2', filename: 'other.pdf', status: 'processing' })
+      const answers: Array<(answer: MockReply) => void> = []
+      mockApi({
+        [GET_BATCH]: () => new Promise<MockReply>((resolve) => answers.push(resolve)),
+        [RETRY]: () => ({ status: 202, body: job({ filename: 'long.pdf', retry_count: 1 }) }),
+      })
+      await renderPanel()
+      answers[0]({ body: batch([failedJob({ filename: 'long.pdf' }), running]) })
+      await advance(0)
+      act(() => FakeWebSocket.latest.accept()) // asks again, no answer yet
+      await advance(0)
+
+      fireEvent.click(screen.getByRole('button', { name: 'Retry long.pdf' }))
+      await advance(0)
+      answers[1]({ body: reply.body }) // the batch as it was before the retry
+      await advance(0)
+
+      expect(row('long.pdf')).toHaveTextContent('Queued')
+      expect(answers).toHaveLength(3)
     })
 
     it('sends only one retry for a double click', async () => {
