@@ -214,7 +214,7 @@ or in your shell:
 | `RATE_LIMIT_TRUSTED_PROXIES`, `FORWARDED_ALLOW_IPS` | Proxy networks in production; see [Rate limiting](#rate-limiting) | `172.16.0.0/12` |
 | `PREPARE_DOC_*`, `PREPARE_AUDIO_*` | Passed to the workers; see [Downstream services](#downstream-services) | see above |
 | `SENTRY_*` | Error reporting of the app and the workers; see [Error reporting](#error-reporting) | off |
-| `WORKER_REPLICAS`, `PRIORITY_WORKER_REPLICAS` | Workers for all priorities, and for high priority only; see [Operations](operations.md#workers) | `2`, `1` |
+| `WORKER_REPLICAS`, `PRIORITY_WORKER_REPLICAS`, `DOCUMENT_WORKER_REPLICAS` | Workers for every job, for high priority only, and for documents only; see [Operations](operations.md#workers) | `2`, `1`, `1` |
 | `APP_PORT`, `FRONTEND_PORT`, `REDIS_PORT` | Ports on the host | `8000`, `3000`, `6379` |
 
 "In production" means started with `docker-compose.prod.yml`, where the frontend port defaults to `80`.

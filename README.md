@@ -159,9 +159,10 @@ curl http://localhost:8000/health/live
 docker compose exec redis redis-cli -a change-me-strong-password ping
 # Expected: PONG
 
-# View worker logs
-docker compose logs -f worker
-# Expected: "Listening on high, default, low"
+# View worker logs (worker-documents leaves recordings to the others)
+docker compose logs -f worker worker-documents
+# Expected: "Listening on high, recordings-high, default, recordings-default, low, recordings-low"
+# and, from worker-documents, "Listening on high, default, low"
 ```
 
 ### Development Workflow

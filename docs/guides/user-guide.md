@@ -115,7 +115,8 @@ uploaded, and the reasons appear in a red box.
    **Clear All** removes all of them.
 2. Choose a **Priority**: **High**, **Normal** (the usual choice) or **Low**. Waiting files with
    a higher priority are processed first. Priority does not speed up the upload, and it does not
-   stop a file that is already being processed.
+   stop a file that is already being processed. Among files of the same priority, documents are
+   taken before recordings.
 3. Click **Upload Files**. A percentage shows how much has been sent. Keep the page open until
    the upload ends.
 
@@ -163,7 +164,8 @@ not mean that the result contains recognised text.
 
 A long wait in **Queued** can be normal. The files ahead of yours are processed first, and the
 service allows about 45 minutes for one document and two hours for one recording before it
-gives up. If nothing changes for much longer than that, tell your operator.
+gives up. Documents do not wait for recordings, but a recording can wait for hours behind other
+recordings. If nothing changes for much longer than that, tell your operator.
 
 ### Warnings
 

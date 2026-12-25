@@ -17,10 +17,11 @@ Not tried: a reboot of the host, the production override under load, and the Clo
 
 ## Workers
 
-| Service | Takes jobs from | Default number | Change with |
-|---------|-----------------|----------------|-------------|
-| `worker` | high, default and low priority, in that order | 2 | `WORKER_REPLICAS` |
-| `worker-priority` | high priority only | 1 | `PRIORITY_WORKER_REPLICAS` |
+| Service | Takes | Default number | Change with |
+|---------|-------|----------------|-------------|
+| `worker` | documents and recordings of every priority | 2 | `WORKER_REPLICAS` |
+| `worker-priority` | high priority only, documents and recordings | 1 | `PRIORITY_WORKER_REPLICAS` |
+| `worker-documents` | documents of every priority, never recordings | 1 | `DOCUMENT_WORKER_REPLICAS` |
 
 ```bash
 WORKER_REPLICAS=3 docker compose up -d
@@ -29,16 +30,50 @@ WORKER_REPLICAS=3 docker compose up -d
 That number lasts until the next `up` without it, which goes back to the default. Put `WORKER_REPLICAS=3` in `.env`
 to keep it.
 
-A worker handles one job at a time and stays busy while it waits for a transcription, which can take two hours. With
-the defaults, two long recordings occupy both general workers, and normal and low priority jobs wait until one
-finishes. High priority jobs still run on `worker-priority`, unless it is itself busy with a high priority recording.
-Recordings have no queue of their own, so if several are often processed at once, raise `WORKER_REPLICAS`. An idle or
-waiting worker used 55 to 90 MB of memory; the production override limits each to 512 MB and one CPU.
+A worker handles one job at a time and stays busy while it waits for a transcription, which can take two hours. So
+that recordings cannot hold up documents, they wait in queues of their own (`recordings-high`, `recordings-default`
+and `recordings-low`, beside `high`, `default` and `low` for documents), and `worker-documents` takes nothing from
+them. A document therefore never waits for a recording, however many there are, as long as that worker runs. It can
+still wait for other documents: while both general workers transcribe, normal and low priority documents are handled
+by `worker-documents` alone. Raise `DOCUMENT_WORKER_REPLICAS` for more of them at once. With
+`DOCUMENT_WORKER_REPLICAS=0`, two long recordings occupy both general workers again.
+
+To process more recordings at once, raise `WORKER_REPLICAS`. Prepare-Audio is sent at most as many at once as there
+are workers that take recordings.
+
+Workers take jobs by priority, so a high priority recording goes before a normal document. Within one priority a
+document goes before a recording, also one that has waited longer; they are not taken in order of arrival. A recording
+therefore waits while documents of its priority or higher are waiting for the same worker, and a steady stream of
+documents that keeps every worker busy holds recordings back. `RagProcessorQueueBacklog` says so for their queue.
+
+An idle or waiting worker used 55 to 90 MB of memory; the production override limits each to 512 MB and one CPU. With
+the default four workers, those limits add up to 2 GB.
 
 The gateway, not the workers, fails lost jobs on a timer and deletes expired files, so the number of workers does not
 change either. A cleanup run while two workers held jobs left those jobs' files alone.
 
-`python -m rag_processor.queue.worker --queues high` starts a worker for chosen queues without Compose.
+Without Compose, `python -m rag_processor.queue.worker` starts a worker that takes everything. `--queues` names the
+priorities it serves (`high`, `default`, `low`), recordings included, and `--no-recordings` makes it leave recordings
+alone. To keep documents moving, run at least two workers, one of them with `--no-recordings`.
+
+### Upgrading from a release without `worker-documents`
+
+- Take the new Compose files, or add a service of your own that runs `python -m rag_processor.queue.worker
+  --no-recordings`. A deployment without it still processes recordings, which can still hold up documents.
+- Upgrade the gateway and the workers together. A new gateway puts recordings where old workers do not look. They wait
+  until new workers run, and `RagProcessorQueueHasNoWorker` fires for the `recordings-*` queues meanwhile.
+- Jobs that are already queued stay where they are and are processed. Recordings among them are in `high`, `default`
+  or `low`, so `worker-documents` may take one of them.
+- Before going back to an older release, wait until no recording is queued. An older release does not look in the
+  `recordings-*` queues, and a recording left there may stay queued for good. This shows the lengths:
+
+  ```bash
+  docker compose exec app python -c \
+    'from rag_processor.queue.client import get_queue_client as c; print(c().get_queue_lengths())'
+  ```
+
+  Then use `docker compose up -d --remove-orphans`, so that `worker-documents` is removed too. If recordings are left
+  behind, run a worker of the newer release until the queues are empty.
 
 ### Noticing a worker that stops
 
@@ -83,7 +118,8 @@ Not noticed this way:
 | The gateway stops during an upload or a retry | All its jobs are queued, or nothing changes | Try again |
 | `docker compose stop` or `down`, later `up -d` | Queued jobs are kept and run. A running job gets 60 seconds to finish; else it fails with `worker_lost` about three minutes after the stack is back | Retry the failed jobs |
 
-`not_started` comes later for a worker of a single queue, if no worker of that queue is free to tidy up after it.
+`not_started` comes later for a worker of a single queue (one priority in `--queues`, with `--no-recordings`), if no
+worker of that queue is free to tidy up after it.
 
 Retry a failed job with the button on the status page, or `POST /api/v1/batch/job/{job_id}/retry`. The file is sent to
 the service again, so whatever one run of the service costs is spent again.
@@ -165,6 +201,10 @@ gateway's port to a network, and do not point the tunnel at the gateway itself. 
 | `rag_processor_disk_free_bytes` | `directory` | Space the service can still write on that disk |
 | `rag_processor_build_info` | `version` | The running release |
 
+The `queue` label is `high`, `default` or `low` for documents, and `recordings-high`, `recordings-default` or
+`recordings-low` for recordings. `queues` lists the queues of one kind of worker, such as `high,default,low` for
+`worker-documents`.
+
 Labels are route templates and fixed words: no IDs, file names or addresses. A scrape reads a fixed number of Redis
 keys plus a few per worker and scans nothing.
 
@@ -210,9 +250,9 @@ The example rules only raise alerts inside Prometheus. To be told about them, ad
 | `RagProcessorGatewayDown` | No gateway has answered a scrape for 2 minutes | `docker compose ps`, `docker compose logs app` |
 | `RagProcessorDiskNearlyFull` | Under 10% of the disk for uploads or results has been free for 5 minutes | See [Disk space](#disk-space) |
 | `RagProcessorRedisUnreadable` | The gateway has not been able to read Redis for 2 minutes. Uploads fail | `docker compose logs redis`; disk space; Redis memory (it rejects writes when full) |
-| `RagProcessorQueueHasNoWorker` | No running worker has served a queue for 5 minutes | `docker compose ps`, `docker compose logs worker worker-priority` |
-| `RagProcessorWorkerLost` | A worker has been lost for 5 minutes. `queues="high"` is the priority worker | `docker compose ps -a`; the command under [Noticing a worker that stops](#noticing-a-worker-that-stops) |
-| `RagProcessorQueueBacklog` | A job has waited more than 15 minutes | Long recordings in progress; raise `WORKER_REPLICAS` |
+| `RagProcessorQueueHasNoWorker` | No running worker has served a queue for 5 minutes. For the `recordings-*` queues alone: no worker that takes recordings runs | `docker compose ps`, `docker compose logs worker worker-priority worker-documents` |
+| `RagProcessorWorkerLost` | A worker has been lost for 5 minutes. `queues="high,recordings-high"` is the priority worker, `"high,default,low"` the documents worker | `docker compose ps -a`; the command under [Noticing a worker that stops](#noticing-a-worker-that-stops) |
+| `RagProcessorQueueBacklog` | A job has waited more than 15 minutes | For a `recordings-*` queue: more recordings than the workers take; raise `WORKER_REPLICAS`. Else: raise `DOCUMENT_WORKER_REPLICAS` |
 | `RagProcessorJobFailureRate` | Over a quarter of the jobs of the last 30 minutes failed (at least 4 jobs) | "Failures by reason" on the dashboard; the downstream services |
 | `RagProcessorJobLostWorker` | A job failed with `worker_lost` or `not_started` | Worker restarts and memory: `docker compose ps`, `docker inspect` for `OOMKilled` |
 | `RagProcessorPipelineNotConfigured` | A job needed a service that is not set up | `PREPARE_DOC_URL`, `PREPARE_AUDIO_URL` and the keys; see [Downstream services](configuration.md#downstream-services) |
