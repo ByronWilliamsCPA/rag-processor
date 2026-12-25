@@ -56,6 +56,13 @@ A lost worker stays on the roll, and the alert stays on, until a worker starts a
 `--forget-lost`. Workers are told apart by host name (in a container, its ID) and process ID, so do not give a scaled
 worker service a fixed `hostname:`.
 
+A worker can only sign off while it can reach Redis. One that is stopped while Redis is down counts as lost, unless
+Redis is back before the worker is killed.
+
+The Compose file runs the workers under an init (`init: true`). Without one, a worker that is told to stop while it is
+still starting ignores it, signs on, and is killed at the end of the grace period. Elsewhere, use `docker run --init`
+or the like.
+
 Not noticed this way:
 
 - A worker that crashes and is started again straight away, over and over. Look at its restart count.

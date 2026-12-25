@@ -139,6 +139,21 @@ def test_the_alert_rules_behave_as_described() -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_a_worker_stopped_while_starting_does_not_become_a_lost_one() -> None:
+    """As process 1 it would ignore the stop, and be killed after signing on."""
+    compose = yaml.safe_load(
+        (MONITORING.parent / "docker-compose.yml").read_text(encoding="utf-8")
+    )
+    workers = [
+        service
+        for service in compose["services"].values()
+        if "rag_processor.queue.worker" in str(service.get("command"))
+    ]
+
+    assert len(workers) == 2
+    assert all(service.get("init") is True for service in workers)
+
+
 def test_every_alert_is_explained_in_the_operations_guide() -> None:
     guide = (MONITORING.parent / "docs" / "guides" / "operations.md").read_text(
         encoding="utf-8"
