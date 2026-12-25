@@ -24,6 +24,19 @@ function getServerMessage(detail: string | ErrorDetail | undefined): string | nu
   return detail.errors?.length ? `${detail.message}: ${detail.errors.join('; ')}` : detail.message
 }
 
+/** What to say about a refusal that came without a reason. */
+function describeStatus(status: number): string {
+  if (status === 413) return 'File(s) too large'
+  if (status === 429) return 'Too many requests. Wait a minute, then try again.'
+  if (status === 502 || status === 503 || status === 504) {
+    return 'The service is not reachable right now. Try again in a few minutes.'
+  }
+  if (status >= 500) {
+    return 'The server had a problem and did not take the upload. Try again in a few minutes.'
+  }
+  return 'The server did not accept the upload. Reload the page and try again.'
+}
+
 /** Say why a request failed. */
 function describeError(err: unknown): string {
   if (!axios.isAxiosError<{ detail?: string | ErrorDetail }>(err)) return 'Upload failed'
@@ -41,10 +54,10 @@ function describeError(err: unknown): string {
   // The server's wording for this one is about request headers
   if (status === 409) return 'The first attempt is still running. Wait a moment, then try again.'
 
-  const serverMessage = getServerMessage(data?.detail)
-  if (serverMessage) return serverMessage
-  if (status === 413) return 'File(s) too large'
-  return err.message || 'Upload failed'
+  // For a wrong address, the framework's own text is only the status's name
+  const isRoutingError = status === 404 || status === 405
+  const serverMessage = isRoutingError ? null : getServerMessage(data?.detail)
+  return serverMessage ?? describeStatus(status)
 }
 
 interface UploadOptions {

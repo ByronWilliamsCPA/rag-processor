@@ -1,5 +1,5 @@
 import { act, render, screen } from '@testing-library/react'
-import axios, { AxiosError } from 'axios'
+import axios, { AxiosError, type AxiosResponse } from 'axios'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiStatus } from '@/components/ApiStatus'
 
@@ -55,13 +55,21 @@ describe('ApiStatus', () => {
     expect(screen.queryByText('API Connected')).not.toBeInTheDocument()
   })
 
-  it('shows offline with the reason when the request fails', async () => {
-    get.mockRejectedValue(new AxiosError('Request failed with status code 502'))
+  it.each([
+    ['there is no answer', undefined, 'The server could not be reached. Check your connection.'],
+    ['a proxy answers', 502, 'The server is not available right now.'],
+    ['the server fails', 500, 'The server is not available right now.'],
+    ['the session ended', 401, 'You are signed out. Reload the page to sign in again.'],
+  ])('shows offline in plain words when %s', async (_name, status, reason) => {
+    const error = new AxiosError(`Request failed with status code ${status}`)
+    if (status) error.response = { status } as AxiosResponse
+    get.mockRejectedValue(error)
     render(<ApiStatus />)
     await advance(0)
 
     expect(screen.getByText('API Offline')).toBeInTheDocument()
-    expect(screen.getByText('Request failed with status code 502')).toBeInTheDocument()
+    expect(screen.getByText(reason)).toBeInTheDocument()
+    expect(screen.queryByText(/status code/)).not.toBeInTheDocument()
   })
 
   it('keeps the last result on screen while the next poll runs', async () => {
