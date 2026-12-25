@@ -124,6 +124,9 @@ The image must share a user-defined Docker network with a backend that answers t
 starts without the backend and answers API requests with a JSON 502 until the backend is there. `/nginx-health`
 reports on nginx itself; `/health/` is the backend's.
 
+With the Cloudflare tunnel (`--profile production`), set the tunnel's public hostname to `http://frontend:80`.
+Pointing it at `app:8000` bypasses nginx, so the UI is not served.
+
 nginx adds a content security policy that allows only this origin. A script, font or API from another origin needs a
 change in `nginx.conf`.
 
