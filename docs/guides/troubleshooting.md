@@ -17,7 +17,7 @@ Sections: [signing in](#signing-in-and-the-top-of-the-page),
 [choosing files](#when-you-choose-files), [upload errors](#when-you-click-upload-files),
 [refused files](#why-a-file-was-refused), [waiting](#queued-or-processing-for-a-long-time),
 [failed files](#failed-files), [incomplete results](#incomplete-results),
-[batch page](#batch-status-box), [retry and download](#retry-and-download),
+[status panel](#status-panel-and-batch-page), [retry and download](#retry-and-download),
 [history](#recent-batches), [status box](#backend-api-status-box) and
 [what to send your operator](#what-to-send-your-operator).
 
@@ -36,8 +36,9 @@ Sections: [signing in](#signing-in-and-the-top-of-the-page),
 
 - **"Auth Error"** with a **Reload page** button
 
-  The page could not find out who you are. This also happens when the server is down. Click
-  **Reload page**. If **Backend API Status** shows **API Offline**, wait and try again.
+  The page could not find out who you are. This also happens when the server is down, when it
+  cannot check sign-ins, or after [too many requests](#connection-and-server-problems). Wait a
+  minute, then click **Reload page**. If it stays, tell your operator.
 
 - **"Not authenticated"** with a **Sign in** button
 
@@ -50,7 +51,8 @@ Sections: [signing in](#signing-in-and-the-top-of-the-page),
 
 - **"You are signed out. Reload the page to sign in again."**
 
-  Your sign-in ran out. Reload the page.
+  Shown in **Recent batches**, on a batch page or in the status panel. Your sign-in ran out.
+  Reload the page. A download or a **Retry** clicked at that moment says only that it failed.
 
 ## When you choose files
 
@@ -69,11 +71,6 @@ These appear in a red box before anything is sent. The other files you chose are
 
   Split the PDF, or save the image at a lower resolution. The numbers in the message can differ
   if your operator changed the limits.
-
-- **"name: Invalid file"** or another reason after the file name
-
-  Your browser could not use the file. Check that you chose a file, not a folder, and that you
-  can open it.
 
 ## When you click Upload Files
 
@@ -97,6 +94,14 @@ the repeat and does not store the files twice.
 
   The server is still working on your first try. Wait, then click **Retry**.
 
+- **Several parts of the page fail at once, or "Too many requests. Wait a minute, then try
+  again."**
+
+  The server limits how many requests can come from one network address in a short time.
+  Over the limit, an upload shows that message, but other parts of the page only say that
+  something failed: **Auth Error**, "Could not load your batches", "Could not get the latest
+  status" or "The download failed". Wait a minute, then reload the page or click **Retry**.
+
 - **"The service is not reachable right now. Try again in a few minutes."** or
   **"The backend is not available"**
 
@@ -108,8 +113,8 @@ the repeat and does not store the files twice.
 
 - **"Could not check the Idempotency-Key. Please retry."**
 
-  The server cannot reach its database. Nothing was uploaded. Try again in a few minutes. Tell
-  your operator if it continues.
+  The server cannot reach its database. Nothing was uploaded. **Backend API Status** can still
+  show **API Connected**. Try again in a few minutes. Tell your operator if it continues.
 
 - **"Upload accepted but could not be queued for processing. Please retry."**
 
@@ -122,10 +127,6 @@ the repeat and does not store the files twice.
 
 ### Problems with what you sent
 
-- **"No files selected"**
-
-  Choose at least one file first.
-
 - **"No valid files uploaded: name: reason; name: reason"**
 
   Every file was refused, so there is no batch. Look up each reason under
@@ -133,17 +134,14 @@ the repeat and does not store the files twice.
   not help while the files are unchanged.
 
 - **"Upload is too large: Upload has N files; the maximum is M"** or
-  **"Upload is too large: Upload exceeds the maximum total size of SIZE"**
+  **"Upload is too large: Upload exceeds the maximum total size of NMB"**
 
-  Your operator has set a lower limit than usual. Choose fewer or smaller files.
+  Your operator has set a lower limit than usual, and the page lets you choose more than it
+  allows. Remove some files, then upload again.
 
 - **"The upload is too large"** or **"File(s) too large"**
 
   The request was too big for a server on the way. Upload fewer files at once.
-
-- **"Too many requests. Wait a minute, then try again."**
-
-  Wait a minute, then click **Retry**.
 
 - **"Cross-origin request refused"**
 
@@ -171,7 +169,8 @@ instead. A refused file is not stored and does not appear in the batch.
 
   The content of the file is not an accepted type, whatever its ending says. For example,
   `application/zip` means a ZIP file, and `application/octet-stream` means unknown content.
-  Open the file in its own program and save or export it again.
+  For damaged content the type named can be surprising, such as `image/x-tga`. Open the file
+  in its own program and save or export it again.
 
 - **"PDF is password-protected. Remove the password and upload it again."**
 
@@ -198,15 +197,11 @@ instead. A refused file is not stored and does not appear in the batch.
 
   Cut the recording into parts, or save it in a smaller format.
 
-- **"File exceeds maximum size of 100MB"**
-
-  Split the file. The web page normally stops files over 90 MB before sending them.
-
 ## After a successful upload
 
 - **"Successfully uploaded N file(s)"**
 
-  The server has the files. Follow them under **Batch status**.
+  The server has the files. Follow them in the status panel below the upload box.
 
 - **"Successfully uploaded N file(s) (M file(s) rejected)"**
 
@@ -221,7 +216,10 @@ instead. A refused file is not stored and does not appear in the batch.
 - **"The files were stored, but background processing is turned off on this server. They will not
   be processed now."**
 
-  There will be no status, no results and no entry under **Recent batches**. Tell your operator
+  The first line of the green box then says "Successfully uploaded N file(s). Background
+  processing is turned off, so the files are stored but will not be processed", and each file is
+  listed as "name - stored". There is no status, no result and no entry under
+  **Recent batches**, and the batch page says "This batch was not found." Tell your operator
   and give them the Batch ID.
 
 ## Queued or Processing for a long time
@@ -259,7 +257,9 @@ is the `error_code` in the batch ZIP's `metadata.json`.
 
 - **"The processing service is not available right now."** (`service_unavailable`)
 
-  "What to do: Try again in a few minutes." Click **Retry** later.
+  "What to do: Try again in a few minutes." Click **Retry** later. A damaged recording can
+  also end this way. If one recording keeps failing while other files work, check that it
+  plays, save it again, for example as WAV or MP3, and upload that.
 
 - **"The file was read, but processing it failed."** (`processing_failed`)
 
@@ -302,7 +302,9 @@ is the `error_code` in the batch ZIP's `metadata.json`.
 
 These appear on a **Completed** file and start with "Incomplete result:". The result is usable,
 but pages are missing from it. There is no **Retry** button, because the same file would be cut
-off in the same place.
+off in the same place. For a PDF, the "What to do:" line says: "Split the document into
+smaller files and upload them again, or ask your administrator to raise the page limit of the
+processing service."
 
 - **"Only the first P of T pages were processed. The other M page(s) are not in the result."**
   or **"Only the first of T pages was processed. The other M page(s) are not in the result."**
@@ -319,7 +321,10 @@ off in the same place.
 
   Split the document into smaller files and upload them again.
 
-## Batch status box
+## Status panel and batch page
+
+The status panel is below the upload box after an upload. Each batch also has a page, headed
+**Batch status**.
 
 - **"Loading status..."**
 
@@ -337,13 +342,14 @@ off in the same place.
 
 - **"Could not get the latest status. Trying again every 5 seconds."**
 
-  The page cannot reach the server. Check your connection. What you see may be out of date.
+  The page cannot get an answer from the server. What you see may be out of date. Check your
+  connection, or wait and click **Try again**.
 
-- **A file has disappeared from a batch**, for example "1 of 2 finished" with one file listed
+- **A file has disappeared from a batch**, for example "2 of 2 finished" with one file listed
 
   Records expire one by one. This can happen if you retry one file several days after the
-  upload. The missing file's result can no longer be downloaded from the web page. Upload it
-  again, or ask your operator.
+  upload. The missing file is also left out of the batch ZIP, and its result can no longer be
+  downloaded from the web page. Upload it again, or ask your operator.
 
 ## Retry and download
 
@@ -361,7 +367,8 @@ off in the same place.
 
 - **"The retry failed. Check your connection and try again."**
 
-  Check your connection, reload the page and click **Retry** again.
+  Check your connection, reload the page and click **Retry** again. You also see this if your
+  sign-in ran out; reloading the page shows that.
 
 - **There is no Download result or Download all (ZIP) button**
 
@@ -373,7 +380,8 @@ off in the same place.
 
 - **"The download failed. Check your connection and try again."**
 
-  Click the button again. Very large downloads on a slow connection stop after five minutes.
+  Click the button again. If it fails again, reload the page, because your sign-in may have
+  run out. Very large downloads on a slow connection stop after five minutes.
 
 ## Recent batches
 
@@ -409,7 +417,8 @@ This box is at the bottom of the Upload page. It only tells you whether the web 
 
 - **"API Offline"** with **"The server could not be reached. Check your connection."**
 
-  Check your network or VPN.
+  Check your network or VPN. A development copy of the page adds a line about port 8000,
+  which is for developers.
 
 - **"API Offline"** with **"You are signed out. Reload the page to sign in again."**
 
@@ -431,7 +440,8 @@ API for you, or if you open an API address in the browser.
   tell your operator, because sign-in may be set up wrongly.
 - **"Service tokens are not supported; sign in as a user"** (403): the API needs a person's
   sign-in, not a Cloudflare service token.
-- **"No files provided"** (400): the upload had no files.
+- **"File exceeds maximum size of 100MB"**: a reason in the list of refused files. Split the
+  file. The web page does not send files over 90 MB.
 - **"This Idempotency-Key was already used for a different upload."** (422): use a new key.
 - **"The first request with this Idempotency-Key is still running."** (409): wait and repeat.
 - **"Batch ID not found"** and **"Job ID not found"** (404), with the ID in place of `ID`: it
@@ -445,8 +455,8 @@ API for you, or if you open an API address in the browser.
 - **"Request blocked: potential SSRF attempt"** (400): a query parameter held an internal address.
 - **"Internal server error"** (500): tell your operator the time and the `X-Correlation-ID`.
 
-A 422 answer with a list of fields means that the request is not formed correctly. The
-[API reference](../api-reference.md) is for developers.
+A 422 answer with a list of fields means that the request is not formed correctly, for
+example an upload without files. The [API reference](../api-reference.md) is for developers.
 
 ## What to send your operator
 

@@ -31,7 +31,8 @@ back for you to download. Know these limits first:
 1. Open the web address you were given and sign in.
 2. On the **Upload** page, drag files onto the box, or click the box to choose them.
 3. Click **Upload Files**.
-4. Watch **Batch status** appear below the upload box.
+4. Watch the status of your files appear below the upload box, under a heading such as
+   **Batch 1a2b3c4d**.
 5. When a file shows **Completed**, click **Download result**.
 
 Processing time depends on the size of the files and on how many other files are waiting.
@@ -97,7 +98,8 @@ The page refuses some files as soon as you choose them: an unsupported ending, m
 
 The server checks the rest when you upload. It refuses, for example, empty files, PDFs that
 need a password and damaged PDFs. Accepted files are still uploaded, and the others are listed
-under **Files not accepted** with the reason.
+under **Files not accepted** with the reason. If the server refuses every file, nothing is
+uploaded, and the reasons appear in a red box.
 
 ## Upload
 
@@ -114,7 +116,7 @@ When it works, a green box shows a message such as "Successfully uploaded 3 file
 
 **Write down the Batch ID, or bookmark the batch page.** To open the batch page, click
 **Recent batches** and then the batch. Your operator will ask for the Batch ID if you report a
-problem.
+problem. The green box and the status below it are gone if you reload the page.
 
 If the server cannot be reached part of the way, the files stay selected. Click **Retry**
 without changing the files or the priority, so that the server can recognise the repeat.
@@ -125,8 +127,10 @@ does not appear under **Recent batches**. Contact your operator.
 
 ## Follow the status
 
-**Batch status** appears below the upload box, and on the page of each batch. It updates by
-itself and says "Updating live." or "Checking for updates every 5 seconds.".
+After an upload, a status panel appears below the upload box. Its heading is **Batch** and the
+first eight characters of the Batch ID. Each batch also has a page of its own, headed
+**Batch status**. While files are waiting or being processed, both update by themselves and
+say "Updating live." or "Checking for updates every 5 seconds."
 
 ### File status
 
@@ -229,7 +233,7 @@ If there is no **Retry** button, trying again with the same file cannot work. Fo
 
 If you retry a file several days after the upload, download the results of the other files in
 that batch first. Their records can expire before the batch does, and they then drop off the
-batch page.
+batch page and out of the ZIP.
 
 ## How long files are kept
 
