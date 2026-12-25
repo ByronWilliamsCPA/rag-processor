@@ -53,8 +53,9 @@ docker compose exec app python -m rag_processor.queue.roster --forget-lost   # d
 ```
 
 A lost worker stays on the roll, and the alert stays on, until a worker starts again in the same container or you use
-`--forget-lost`. Workers are told apart by host name (in a container, its ID) and process ID, so do not give a scaled
-worker service a fixed `hostname:`.
+`--forget-lost`. Outside a container, a new worker for the same queues on the same host takes a lost one's place, also
+if you meant it as an extra one. Workers are told apart by host name (in a container, its ID) and process ID, so do not
+give a scaled worker service a fixed `hostname:`.
 
 A worker can only sign off while it can reach Redis. One that is stopped while Redis is down counts as lost, unless
 Redis is back before the worker is killed.
