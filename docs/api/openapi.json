@@ -368,7 +368,7 @@
           "batch"
         ],
         "summary": "Download batch results",
-        "description": "Download the results of every completed job as one ZIP archive.",
+        "description": "Download the results of every completed job as one ZIP archive. Its `metadata.json` lists every file of the batch with its status, error code, warnings, trace ID and folder in the archive.",
         "operationId": "get_batch_results_api_v1_batch__batch_id__results_get",
         "parameters": [
           {

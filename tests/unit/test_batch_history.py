@@ -231,6 +231,7 @@ class TestResults:
 
         assert response.status_code == 200
         names = _zip_names(response.content)
+        names.remove("metadata.json")
         assert len(names) == len(set(names)) == 2
         assert all(n.endswith("-report/result.json") for n in names)
 

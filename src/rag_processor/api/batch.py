@@ -7,6 +7,7 @@ retries failed jobs.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import TYPE_CHECKING, Annotated
 from uuid import UUID
 
@@ -49,9 +50,15 @@ from rag_processor.queue.jobs import (
 from rag_processor.queue.redis_store import get_redis_store
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
+    from rag_processor.models.batch import Batch
+
 router = APIRouter(prefix="/batch", tags=["batch"])
+
+# Describes the files of a batch archive. No result folder can have this name.
+METADATA_NAME = "metadata.json"
 
 
 class JobDetailResponse(BaseModel):
@@ -308,21 +315,73 @@ def _attachment(path: Path, filename: str, media_type: str) -> FileResponse:
 
 
 async def _zip_attachment(
-    entries: list[tuple[str, Path]], filename: str
+    entries: list[tuple[str, Path]],
+    filename: str,
+    texts: Mapping[str, str] | None = None,
 ) -> FileResponse:
     """Package files and send the archive, deleting it afterwards.
 
     Args:
         entries (list[tuple[str, Path]]): Name in the archive and source file.
         filename (str): Name to save the archive as.
+        texts (Mapping[str, str] | None): Further members given as text.
 
     Returns:
         FileResponse: The response.
     """
-    archive = await asyncio.to_thread(write_zip, entries)
+    archive = await asyncio.to_thread(write_zip, entries, texts)
     response = _attachment(archive, filename, "application/zip")
     response.background = BackgroundTask(archive.unlink, missing_ok=True)
     return response
+
+
+def _describe_job(
+    job: Job, folder: str | None, result_names: list[str]
+) -> dict[str, object]:
+    """Describe one file of a batch for the archive's metadata.
+
+    Args:
+        job (Job): The job.
+        folder (str | None): Its folder in the archive, or None if it has none.
+        result_names (list[str]): Names of its results in the archive.
+
+    Returns:
+        dict[str, object]: The entry.
+    """
+    details = JobDetailResponse.from_job(job)
+    return {
+        "name": details.filename,
+        "status": details.status.value,
+        "error_code": details.error_code,
+        "warnings": [warning.model_dump() for warning in details.warnings],
+        "trace_id": str(details.trace_id),
+        "started_at": details.started_at,
+        "completed_at": details.completed_at,
+        "path": folder,
+        "result_files": result_names,
+    }
+
+
+def _batch_metadata(batch: Batch, files: list[dict[str, object]]) -> str:
+    """Write the description of a batch archive.
+
+    Personal data about the uploader stays out: the archive is often passed on.
+
+    Args:
+        batch (Batch): The batch.
+        files (list[dict[str, object]]): One entry per file, in upload order.
+
+    Returns:
+        str: JSON.
+    """
+    metadata = {
+        "batch_id": str(batch.batch_id),
+        "status": batch.status.value,
+        "created_at": batch.created_at.isoformat(),
+        "updated_at": batch.updated_at.isoformat(),
+        "files": files,
+    }
+    return json.dumps(metadata, indent=2, ensure_ascii=False)
 
 
 @router.get(
@@ -370,7 +429,11 @@ async def get_job_result(
     "/{batch_id}/results",
     response_class=FileResponse,
     summary="Download batch results",
-    description="Download the results of every completed job as one ZIP archive.",
+    description=(
+        "Download the results of every completed job as one ZIP archive. Its "
+        "`metadata.json` lists every file of the batch with its status, error "
+        "code, warnings, trace ID and folder in the archive."
+    ),
     responses={404: {"description": "Batch or results not found"}},
 )
 async def get_batch_results(
@@ -384,7 +447,8 @@ async def get_batch_results(
         user (Annotated[CloudflareUser, Depends(get_current_user)]): Authenticated user.
 
     Returns:
-        FileResponse: ZIP with one folder per completed job.
+        FileResponse: ZIP with one folder per completed job and a description
+        of all jobs.
 
     Raises:
         HTTPException: 404 if the caller has no such batch or it has no results.
@@ -399,17 +463,24 @@ async def get_batch_results(
 
     ordered = sorted(jobs, key=lambda job: (job.created_at, str(job.job_id)))
     entries: list[tuple[str, Path]] = []
+    described: list[dict[str, object]] = []
     for number, job in enumerate(ordered, start=1):
         # The number keeps folders apart when two uploads share a name.
         folder = f"{number:03d}-{safe_stem(job.filename)}"
         files = await asyncio.to_thread(result_files, job)
-        entries.extend((f"{folder}/{path.name}", path) for path in files)
+        names = [f"{folder}/{path.name}" for path in files]
+        entries.extend(zip(names, files, strict=True))
+        described.append(_describe_job(job, folder if names else None, names))
     if not entries:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, detail="This batch has no results"
         )
 
-    return await _zip_attachment(entries, f"batch-{str(batch_id)[:8]}-results.zip")
+    return await _zip_attachment(
+        entries,
+        f"batch-{str(batch_id)[:8]}-results.zip",
+        {METADATA_NAME: _batch_metadata(batch, described)},
+    )
 
 
 @router.post(

@@ -12,6 +12,8 @@ from rag_processor.core.config import settings
 from rag_processor.models.job import JobStatus
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from rag_processor.models.job import Job
 
 MAX_STEM_LENGTH = 100
@@ -64,11 +66,17 @@ def safe_stem(filename: str) -> str:
     return stem[:MAX_STEM_LENGTH] or "file"
 
 
-def write_zip(entries: list[tuple[str, Path]]) -> Path:
+def write_zip(
+    entries: list[tuple[str, Path]], texts: Mapping[str, str] | None = None
+) -> Path:
     """Write files into a temporary ZIP archive.
+
+    The sources are read and compressed in pieces, so their size does not
+    matter for memory use.
 
     Args:
         entries (list[tuple[str, Path]]): Name in the archive and source file.
+        texts (Mapping[str, str] | None): Further members given as text, by name.
 
     Returns:
         Path: The archive. The caller deletes it.
@@ -82,6 +90,8 @@ def write_zip(entries: list[tuple[str, Path]]) -> Path:
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
             for name, source in entries:
                 archive.write(source, name)
+            for name, text in (texts or {}).items():
+                archive.writestr(name, text)
     except OSError:
         path.unlink(missing_ok=True)
         raise
