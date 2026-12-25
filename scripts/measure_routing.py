@@ -21,7 +21,9 @@ DIR), ``route`` (one of ocr, doc_processing, transcription, rejected) and,
 optionally, ``group``. Keep it and the files outside this repository.
 
 Nothing read from your files is printed or written: no file name, no folder
-name and no content. A file is referred to by its row in the labels file.
+name and no content. A file is referred to by its row in the labels file. Each
+file is routed as a temporary copy with a made-up name, which is then deleted.
+The group column is printed, so do not put names in it.
 
 The method and the latest result are in docs/guides/routing-accuracy.md.
 """
@@ -36,6 +38,7 @@ import json
 import logging
 import os
 import random
+import shutil
 import struct
 import sys
 import tempfile
@@ -204,32 +207,41 @@ def score_folder(folder: Path, labels: Path) -> tuple[list[Outcome], list[str]]:
     router = FileRouter()
     outcomes: list[Outcome] = []
     skipped: list[str] = []
-    # Row 1 is the header, so these match the row numbers a spreadsheet shows.
-    for number, row in enumerate(rows, start=2):
-        name = (row.get("file") or "").strip()
-        expected = (row.get("route") or "").strip().lower()
-        if expected not in ROUTES:
-            skipped.append(f"row {number}: route is not one of {', '.join(ROUTES)}")
-            continue
-        path = folder / name
-        try:
-            if not name or not path.is_file():
-                skipped.append(f"row {number}: no such file")
+    with tempfile.TemporaryDirectory() as scratch:
+        # Row 1 is the header, so these match the rows a spreadsheet shows.
+        for number, row in enumerate(rows, start=2):
+            name = (row.get("file") or "").strip()
+            expected = (row.get("route") or "").strip().lower()
+            if expected not in ROUTES:
+                skipped.append(f"row {number}: route is not one of {', '.join(ROUTES)}")
                 continue
-            predicted = predict_route(path, path.suffix.lower(), router)
-        except OSError as exc:
-            # The message of an OSError quotes the path, so only its type is kept.
-            skipped.append(f"row {number}: cannot be read ({type(exc).__name__})")
-            continue
-        outcomes.append(
-            Outcome(
-                category="",
-                group=(row.get("group") or "").strip() or "all files",
-                label=f"row {number}",
-                expected=expected,
-                predicted=predicted,
+            # #CRITICAL: Security: these are the owner's files, and their names can
+            # be personal data. Libraries quote paths in errors and log lines.
+            # #VERIFY: only a copy under a made-up name is routed, and
+            # test_files_mode_prints_no_names checks the output.
+            copy = Path(scratch) / f"{number}.part"
+            try:
+                source = folder / name
+                if not name or not source.is_file():
+                    skipped.append(f"row {number}: no such file")
+                    continue
+                shutil.copyfile(source, copy)
+                predicted = predict_route(copy, source.suffix.lower(), router)
+            except OSError as exc:
+                # The message of an OSError quotes the path: keep only its type.
+                skipped.append(f"row {number}: cannot be read ({type(exc).__name__})")
+                continue
+            finally:
+                copy.unlink(missing_ok=True)
+            outcomes.append(
+                Outcome(
+                    category="",
+                    group=(row.get("group") or "").strip() or "all files",
+                    label=f"row {number}",
+                    expected=expected,
+                    predicted=predicted,
+                )
             )
-        )
     return outcomes, skipped
 
 
@@ -423,7 +435,8 @@ class _Pdf:
         if image_filter:
             packed, name = data, image_filter
         else:
-            packed, name = zlib.compress(data, 9), "FlateDecode"
+            # A fast level: the pictures are large and their size does not matter.
+            packed, name = zlib.compress(data, 1), "FlateDecode"
         return self.add(
             b"<< %s /Length %d /Filter /%s >>\nstream\n%s\nendstream"
             % (entries, len(packed), name.encode(), packed)
@@ -520,9 +533,9 @@ def _scan(
     image = Image.new("L", (width, height), 255)
     draw = ImageDraw.Draw(image)
     font = ImageFont.load_default(size=max(8, dpi // 7))
-    for row in range(38):
+    for row in range(24):
         draw.text(
-            (dpi * 0.8, dpi * 0.8 + row * dpi * 0.245),
+            (dpi * 0.8, dpi * 0.8 + row * dpi * 0.39),
             _words(rng, 9),
             fill=20,
             font=font,
@@ -801,10 +814,10 @@ def _plan_drawing(rng: random.Random) -> bytes:
     return pdf.build()
 
 
-def _outlined_text(rng: random.Random, pages: int) -> bytes:
+def _outlined_text(rng: random.Random, pages: int, *, numbered: bool = False) -> bytes:
     """Text drawn as curves, as some design tools export it: no text to extract."""
     pdf = _Pdf()
-    for _ in range(pages):
+    for number in range(1, pages + 1):
         shapes: list[str] = []
         for row in range(36):
             for column in range(60):
@@ -815,7 +828,8 @@ def _outlined_text(rng: random.Random, pages: int) -> bytes:
                     for dx, dy in zip(points[::2], points[1::2], strict=True)
                 )
                 shapes.append(f"{x} {y} m {curve} c h f")
-        pdf.page("\n".join(shapes).encode())
+        footer = _text(300, 30, [f"Page {number}"]) if numbered else b""
+        pdf.page("\n".join(shapes).encode() + b"\n" + footer)
     return pdf.build()
 
 
@@ -964,10 +978,19 @@ def _mixed(
     scanned: Sequence[int],
     *,
     shared_resources: bool = False,
+    same_scan: bool = False,
 ) -> bytes:
-    """Text pages, with the pages in ``scanned`` (from 1) replaced by scans."""
+    """Text pages, with the pages in ``scanned`` (from 1) replaced by scans.
+
+    With ``same_scan`` they are one scanned page put in several times, so its
+    picture is stored once.
+    """
     pdf = _Pdf()
-    images = {f"Im{number}": pdf.image(_scan(rng)) for number in scanned}
+    if same_scan:
+        insert = pdf.image(_scan(rng))
+        images = {f"Im{number}": insert for number in scanned}
+    else:
+        images = {f"Im{number}": pdf.image(_scan(rng)) for number in scanned}
     # Some generators list every picture and font in one dictionary for all pages.
     resources = pdf.resources(images) if shared_resources else None
     for number in range(1, pages + 1):
@@ -1245,6 +1268,10 @@ def _ocr_classes() -> dict[str, list[_Build]]:
                 "2 of 80, shared resources",
                 partial(_mixed, pages=80, scanned=[38, 39], shared_resources=True),
             ),
+            (
+                "one insert twice in 8",
+                partial(_mixed, pages=8, scanned=[4, 7], same_scan=True),
+            ),
         ],
         "mixed, scans at the end": [
             ("signed last page of 9", partial(_mixed, pages=9, scanned=[9])),
@@ -1258,6 +1285,7 @@ def _ocr_classes() -> dict[str, list[_Build]]:
         "text drawn as outlines": [
             ("1 page", partial(_outlined_text, pages=1)),
             ("3 pages", partial(_outlined_text, pages=3)),
+            ("with page numbers", partial(_outlined_text, pages=3, numbered=True)),
         ],
     }
 
@@ -1330,7 +1358,11 @@ def _quiet() -> Generator[None]:
     The PDF probe runs in a child process with its own logging, which writes to
     standard output. The fork server that starts the children inherits the output
     in place at the first probe, so that is redirected for the whole run.
+    Logging is put back as it was afterwards, for callers in the same process.
     """
+    disabled = logging.root.manager.disable
+    configured = structlog.is_configured()
+    previous = structlog.get_config()
     logging.disable(logging.CRITICAL)
     structlog.configure(
         wrapper_class=structlog.make_filtering_bound_logger(logging.CRITICAL),
@@ -1345,6 +1377,11 @@ def _quiet() -> Generator[None]:
         sys.stdout.flush()
         os.dup2(saved, 1)
         os.close(saved)
+        logging.disable(disabled)
+        if configured:
+            structlog.configure(**previous)
+        else:
+            structlog.reset_defaults()
 
 
 class _Arguments(argparse.Namespace):

@@ -24,6 +24,15 @@ from rag_processor.routing.router import (
     RoutingResult,
 )
 
+
+def _cover_with_picture(page: MagicMock) -> None:
+    """Give a mocked page the picture that fills a scanned page."""
+    page.bbox = (0, 0, 612, 792)
+    page.images = [
+        {"x0": 0, "x1": 612, "top": 0, "bottom": 792, "stream": MagicMock(objid=7)}
+    ]
+
+
 # =============================================================================
 # FileTypeDetector Tests
 # =============================================================================
@@ -398,6 +407,7 @@ class TestFileClassifier:
 
         mock_page = MagicMock()
         mock_page.extract_text.return_value = "A" * 5  # Only 5 chars
+        _cover_with_picture(mock_page)
 
         mock_pdf = MagicMock()
         mock_pdf.pages = [mock_page]
@@ -431,6 +441,7 @@ class TestFileClassifier:
         mock_page = MagicMock()
         # Between 10 and threshold (50) = medium confidence scanned
         mock_page.extract_text.return_value = "A" * 30
+        _cover_with_picture(mock_page)
 
         mock_pdf = MagicMock()
         mock_pdf.pages = [mock_page]
