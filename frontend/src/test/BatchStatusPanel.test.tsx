@@ -545,6 +545,34 @@ describe('BatchStatusPanel', () => {
       )
       expect(saved).toHaveLength(0)
     })
+
+    it.each([
+      [401, 'You are signed out. Reload the page to sign in again.'],
+      [403, 'The server refused the download. Reload the page and check who is signed in.'],
+      [429, 'Too many requests. Wait a minute, then try again.'],
+      [500, 'The server could not send the file. Try again in a few minutes.'],
+      [502, 'The server could not send the file. Try again in a few minutes.'],
+      [400, 'The download failed. Reload the page and try again.'],
+    ])('says what to do when a download is answered with %i', async (status, message) => {
+      mockApi({ [GET_BATCH]: () => reply, 'GET /api/v1/batch/job/job-1/result': { status } })
+      await renderPanel()
+      fireEvent.click(screen.getByRole('button', { name: 'Download result for report.pdf' }))
+      await advance(0)
+
+      expect(within(row('report.pdf')).getByRole('alert')).toHaveTextContent(message)
+    })
+
+    it('asks to check the connection only when there is no answer', async () => {
+      mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+      mockNetworkDown()
+      fireEvent.click(screen.getByRole('button', { name: 'Download all (ZIP)' }))
+      await advance(0)
+
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'The download failed. Check your connection and try again.'
+      )
+    })
   })
 
   describe('after a failure', () => {
@@ -667,6 +695,34 @@ describe('BatchStatusPanel', () => {
         'The processing queue is not available right now'
       )
       expect(screen.getByRole('button', { name: 'Retry long.pdf' })).toBeInTheDocument()
+    })
+
+    it.each([
+      [401, 'You are signed out. Reload the page to sign in again.'],
+      [403, 'The server refused the retry. Reload the page and check who is signed in.'],
+      [404, 'This file is no longer stored. Reload the page to see what is left.'],
+      [429, 'Too many requests. Wait a minute, then try again.'],
+      [500, 'The server could not retry the file. Try again in a few minutes.'],
+      [400, 'The retry failed. Reload the page and try again.'],
+    ])('says what to do when a retry is answered with %i', async (status, message) => {
+      mockApi({ [GET_BATCH]: () => reply, [RETRY]: { status } })
+      await renderPanel()
+      fireEvent.click(screen.getByRole('button', { name: 'Retry long.pdf' }))
+      await advance(0)
+
+      expect(within(row('long.pdf')).getByRole('alert')).toHaveTextContent(message)
+    })
+
+    it('asks to check the connection only when a retry gets no answer', async () => {
+      mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+      mockNetworkDown()
+      fireEvent.click(screen.getByRole('button', { name: 'Retry long.pdf' }))
+      await advance(0)
+
+      expect(within(row('long.pdf')).getByRole('alert')).toHaveTextContent(
+        'The retry failed. Check your connection and try again.'
+      )
     })
 
     it('shows the real state when the file was not failed any more', async () => {
