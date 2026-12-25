@@ -286,8 +286,16 @@ def test_impossible_runs_are_refused(argv: list[str]) -> None:
         load_test.parse_args(argv)
 
 
+def test_as_many_workers_by_default_as_compose_runs() -> None:
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    match = re.search(r"\$\{WORKER_REPLICAS:-(\d+)\}", compose)
+    assert match is not None
+
+    assert load_test.parse_args([]).workers == int(match.group(1))
+
+
 def test_the_default_run_is_the_one_of_the_plan() -> None:
     args = load_test.parse_args([])
 
-    assert (args.users, args.files, args.workers) == (100, 1000, 1)
+    assert (args.users, args.files) == (100, 1000)
     assert args.timeout > args.files * args.processing_seconds

@@ -1685,7 +1685,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     add = parser.add_argument
     add("--users", type=int, default=TARGET_USERS, help="default %(default)s")
     add("--files", type=int, default=TARGET_FILES_PER_HOUR, help="in total")
-    add("--workers", type=int, default=1, help="RQ workers (compose runs 1)")
+    add(
+        "--workers",
+        type=int,
+        default=2,
+        help="RQ workers for all queues (default %(default)s, as in compose)",
+    )
     add(
         "--processing-seconds",
         type=float,

@@ -27,8 +27,8 @@ uv run --python 3.12 --all-extras python scripts/load_test.py --report load-test
 ```
 
 Run it on an idle machine with at least 4 CPUs and 3 GB of free disk (the uploads are about 1.5 GB and are deleted
-afterwards). With the default processing time and one worker it takes about 40 minutes, almost all of it waiting for the
-worker to empty the queue.
+afterwards). With the default processing time and two workers it takes about 20 minutes, almost all of it waiting for
+the workers to empty the queue.
 
 A run of about a minute shows that everything works. Its figures say little about the targets:
 
@@ -44,7 +44,7 @@ The services listen on free ports between 18800 and 18899. Ctrl-C, or `kill` on 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--users`, `--files` | 100, 1000 | Users, and files in total |
-| `--workers` | 1 | RQ workers, one job at a time each; the compose files run one |
+| `--workers` | 2 | RQ workers for all queues, one job at a time each, as `docker-compose.yml` runs |
 | `--processing-seconds` | 2.0 | How long a stand-in takes for each file |
 | `--ws-listeners` | 10 | Users who follow their batches over a WebSocket |
 | `--poll-each-batch` | off | Users without a socket ask about every batch every 5 s |
@@ -61,10 +61,10 @@ The services listen on free ports between 18800 and 18899. Ctrl-C, or `kill` on 
 ### The processing time
 
 Nobody has measured how long the real Prepare-Doc and Prepare-Audio take, so 2 s is a placeholder. It decides the
-throughput: a worker handles one file at a time, so one worker reaches 1,000 files an hour only if a file occupies it
-for less than 3.6 s. Once real times are known, pass them with `--processing-seconds` and set `--workers` to what will be
-deployed. A recording takes at least 2 s whatever you pass, because the worker first asks Prepare-Audio about it after
-2 s.
+throughput: a worker handles one file at a time, so reaching 1,000 files an hour needs a file to occupy a worker for
+less than 3.6 s times the number of workers. Once real times are known, pass them with `--processing-seconds` and set
+`--workers` to what will be deployed. A recording takes at least 2 s whatever you pass, because the worker first asks
+Prepare-Audio about it after 2 s.
 
 ## What is simulated
 
@@ -104,6 +104,7 @@ such figures.
 ## How it differs from production
 
 - One gateway runs; `docker-compose.prod.yml` runs two replicas.
+- The extra worker for high-priority jobs is not started. The simulated uploads are of normal priority.
 - `--gateway-cpus` pins the processes to a CPU, which approximates the container's CPU limit but does not enforce it.
   No memory limit is enforced on any process.
 - There is no nginx, Cloudflare or TLS in front of the gateway, and no network between the parts.
