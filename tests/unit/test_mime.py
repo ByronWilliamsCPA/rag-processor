@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from rag_processor.core.config import Settings
+from rag_processor.routing import mime
 from rag_processor.routing.detector import MIME_EXTENSIONS, FileTypeDetector
 from rag_processor.routing.mime import detect_mime_from_bytes, detect_mime_from_path
 from tests.unit import file_samples as samples
@@ -169,6 +171,35 @@ class TestCanonicalType:
         allowed = Settings().allowed_mime_types
 
         assert [mime for mime in allowed if mime not in MIME_EXTENSIONS] == []
+
+
+class TestUnrecognisedByLibmagic:
+    """libmagic 5.46 answers "unknown" for many ZIP archives."""
+
+    @pytest.fixture(autouse=True)
+    def unknown_to_libmagic(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Make every libmagic release answer the way 5.46 does."""
+        answer = "application/octet-stream; charset=binary"
+        magic = SimpleNamespace(from_buffer=lambda _content: answer)
+        monkeypatch.setattr(mime, "_libmagic", lambda: magic)
+
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            (samples.ooxml("word/document.xml"), samples.DOCX),
+            (samples.zip_of("a.txt", "b.txt"), "application/zip"),
+            # Not a ZIP from the first byte, so its member list proves nothing.
+            (
+                b"\x00\x01" + samples.ooxml("word/document.xml"),
+                "application/octet-stream",
+            ),
+        ],
+        ids=["office", "plain-zip", "zip-behind-other-bytes"],
+    )
+    def test_only_a_file_that_starts_as_a_zip_is_treated_as_one(
+        self, content: bytes, expected: str
+    ) -> None:
+        assert detect_mime_from_bytes(content, "d.docx") == expected
 
 
 class TestDetectorFromPath:

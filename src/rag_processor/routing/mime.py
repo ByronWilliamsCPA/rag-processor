@@ -52,7 +52,8 @@ _TEXT_TYPES_BY_EXTENSION: dict[str, str] = {
 
 _CHUNK = 1024 * 1024
 
-# ZIP layout (PKWARE APPNOTE 4.3.12 and 4.3.16).
+# ZIP layout (PKWARE APPNOTE 4.3.7, 4.3.12 and 4.3.16).
+_ZIP_FILE_SIGNATURE = b"PK\x03\x04"
 _ZIP_END_SIGNATURE = b"PK\x05\x06"
 _ZIP_END_SIZE = 22
 _ZIP_MAX_COMMENT = 0xFFFF
@@ -125,6 +126,11 @@ def _canonical_type(answer: str, stream: BinaryIO, filename: str | None) -> str:
     reported, _, charset = answer.partition("; charset=")
     mime_type = _ALIASES.get(reported, reported)
 
+    # libmagic 5.46 answers "unknown" for many ZIP archives, Office files among
+    # them, where earlier releases said ZIP. The file's first bytes settle it.
+    if mime_type == _UNKNOWN and _starts_like_zip(stream):
+        mime_type = _ZIP
+
     # #CRITICAL: Security: a ZIP archive is only an Office document if its own
     # member list says so. The filename is never evidence, and neither is
     # libmagic, which accepts any archive that starts with a "word/" member.
@@ -142,6 +148,19 @@ def _canonical_type(answer: str, stream: BinaryIO, filename: str | None) -> str:
     if declared and charset != "binary" and mime_type != _PDF:
         return declared if _is_text(stream, charset) else _UNKNOWN
     return mime_type
+
+
+def _starts_like_zip(stream: BinaryIO) -> bool:
+    """Check for the signature that opens a ZIP archive.
+
+    Args:
+        stream (BinaryIO): The file content, seekable.
+
+    Returns:
+        bool: True if the file starts with a ZIP member header.
+    """
+    stream.seek(0)
+    return stream.read(len(_ZIP_FILE_SIGNATURE)) == _ZIP_FILE_SIGNATURE
 
 
 def _is_text(stream: BinaryIO, charset: str) -> bool:

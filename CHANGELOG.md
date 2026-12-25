@@ -75,7 +75,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rag_processor.routing.mime`, which maps every libmagic name to one canonical type.
 - **ingest**: Office files that libmagic reports as `application/zip` are accepted when the archive's own member list
   proves they are Word, Excel or PowerPoint. Archives without that proof are refused, including ones libmagic used to
-  accept because their first member is in a `word/` folder.
+  accept because their first member is in a `word/` folder. Newer libmagic releases, which report many archives as
+  unknown, get the same treatment.
 - **ingest**: `.txt`, `.md`, `.markdown` and `.csv` files are accepted whatever libmagic makes of the words in them.
   Markdown with a code sample was refused as source code, notes starting with `From:` as an email, and JSON examples as
   `application/json`. `.md` files are now reported as `text/markdown`. A text extension never relabels binary content.
