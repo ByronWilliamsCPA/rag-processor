@@ -20,6 +20,8 @@ export function job(overrides: Partial<BatchJob> = {}): BatchJob {
     has_result: false,
     warnings: [],
     retry_count: 0,
+    retryable: false,
+    previous_attempts: [],
     created_at: '2026-12-25T10:00:00+00:00',
     started_at: null,
     completed_at: null,
@@ -31,6 +33,7 @@ export function job(overrides: Partial<BatchJob> = {}): BatchJob {
 export function failedJob(overrides: Partial<BatchJob> = {}): BatchJob {
   return job({
     status: 'failed',
+    retryable: true,
     error_code: 'timeout',
     error_message: 'Processing took longer than 10 minutes and was stopped.',
     suggested_action: 'Split the file into smaller parts and upload them again.',

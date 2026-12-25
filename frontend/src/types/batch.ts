@@ -11,6 +11,16 @@ export interface JobWarning {
   suggested_action: string
 }
 
+/** A failed run of a job that was then retried. */
+export interface JobAttempt {
+  attempt: number
+  trace_id: string
+  error_code: string | null
+  error_message: string | null
+  started_at: string | null
+  completed_at: string | null
+}
+
 export interface BatchJob {
   job_id: string
   batch_id: string
@@ -27,6 +37,9 @@ export interface BatchJob {
   /** Absent on answers from a server that does not report warnings yet */
   warnings?: JobWarning[]
   retry_count: number
+  /** False when running the failed job again would fail the same way */
+  retryable?: boolean
+  previous_attempts?: JobAttempt[]
   created_at: string
   started_at: string | null
   completed_at: string | null

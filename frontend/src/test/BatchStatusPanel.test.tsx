@@ -540,6 +540,52 @@ describe('BatchStatusPanel', () => {
     })
   })
 
+  describe('after a failure', () => {
+    it('offers no retry when it would fail the same way again', async () => {
+      reply = {
+        body: batch(
+          [
+            failedJob({
+              filename: 'sheet.xlsx',
+              retryable: false,
+              error_code: 'unsupported_file_type',
+              error_message: 'This type of file cannot be processed yet.',
+              suggested_action: 'Convert the file to PDF and upload it again.',
+            }),
+          ],
+          { status: 'failed' }
+        ),
+      }
+      mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+
+      expect(row('sheet.xlsx')).toHaveTextContent('Convert the file to PDF and upload it again.')
+      expect(screen.queryByRole('button', { name: 'Retry sheet.xlsx' })).not.toBeInTheDocument()
+    })
+
+    it('shows what happened in earlier attempts', async () => {
+      const attempt = {
+        attempt: 1,
+        trace_id: 'trace-1',
+        error_code: 'service_unavailable',
+        error_message: 'The processing service is not available right now.',
+        started_at: '2026-12-25T10:00:00Z',
+        completed_at: '2026-12-25T10:01:00Z',
+      }
+      reply = {
+        body: batch([failedJob({ retry_count: 1, previous_attempts: [attempt] })], {
+          status: 'failed',
+        }),
+      }
+      mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+
+      expect(row('report.pdf')).toHaveTextContent('Earlier attempts (1)')
+      expect(row('report.pdf')).toHaveTextContent(attempt.error_message)
+      expect(screen.getByRole('button', { name: 'Retry report.pdf' })).toBeInTheDocument()
+    })
+  })
+
   describe('retry', () => {
     const RETRY = 'POST /api/v1/batch/job/job-1/retry'
     const other = job({ job_id: 'job-2', filename: 'other.pdf', status: 'completed' })

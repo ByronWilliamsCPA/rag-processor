@@ -121,8 +121,19 @@
 
 .batch-job__problem,
 .batch-job__warning,
+.batch-job__history,
 .batch-job__action-error {
   grid-column: 1 / -1;
+}
+
+.batch-job__history {
+  font-size: 0.8125rem;
+  color: #64748b;
+  overflow-wrap: anywhere;
+}
+
+.batch-job__history summary {
+  cursor: pointer;
 }
 
 .batch-job__warning {
