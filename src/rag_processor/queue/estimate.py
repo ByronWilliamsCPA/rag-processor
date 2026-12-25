@@ -286,7 +286,8 @@ def estimate_time_remaining(
     """Estimate how long a batch still needs, if that can be said honestly.
 
     Takes four round trips to Redis at most, whatever the size of the batch or
-    the length of the queues. Never fails: a status request must not depend on it.
+    the length of the queues. A Redis or configuration error gives no estimate
+    instead of failing the status request.
 
     Args:
         batch (Batch): The batch.
