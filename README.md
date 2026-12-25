@@ -466,16 +466,14 @@ uv sync --all-extras
 # Setup pre-commit hooks
 uv run pre-commit install
 
-# Install Qlty CLI for unified code quality checks
-curl https://qlty.sh | bash
-
 # Run tests (also writes a coverage report to htmlcov/)
 uv run pytest
 
-# Run all quality checks (using Qlty)
-qlty check
+# Lint and type check
+uv run ruff check .
+uv run basedpyright src/
 
-# Or use pre-commit
+# Run the hooks on all files
 uv run pre-commit run --all-files
 ```
 
@@ -489,8 +487,6 @@ All code must meet these requirements:
 - **Testing**: Pytest with 80%+ coverage
 - **Security**: Bandit + dependency scanning
 - **Documentation**: Docstrings on all public APIs
-
-**Unified Quality Tool**: This project uses [Qlty](https://qlty.sh) to consolidate all quality checks into a single fast tool. See [`.qlty/qlty.toml`](.qlty/qlty.toml) for configuration.
 
 ### PyStrict-Aligned Ruff Configuration
 
@@ -545,48 +541,17 @@ uv run pytest --cov-fail-under=80
 uv run pytest -n auto
 ```
 
-### Quality Checks with Qlty
-
-**Recommended**: Use Qlty CLI for unified code quality checks.
-
-```bash
-# Run all quality checks (fast!)
-qlty check
-
-# Run checks on only changed files (fastest)
-qlty check --filter=diff
-
-# Run specific plugins only
-qlty check --filter=ruff --filter=basedpyright
-
-# Auto-format code
-qlty fmt
-
-# View current configuration
-qlty config show
-```
-
-**Qlty runs these tools in a single pass:**
-
-- Ruff (linting and formatting)
-- BasedPyright (type checking)
-- Bandit (security scanning)
-- Code smells: complexity, nesting, duplication
-
-Secret detection (TruffleHog), YAML, workflow and docstring checks run as pre-commit hooks instead; see
-[`.pre-commit-config.yaml`](.pre-commit-config.yaml).
-
-### Individual Tool Commands (if needed)
+### Quality Checks
 
 ```bash
 # Format code
-uv run ruff format src tests
+uv run ruff format src tests scripts tools fuzz
 
 # Lint and auto-fix
-uv run ruff check --fix src tests
+uv run ruff check --fix .
 
 # Type checking
-uv run basedpyright src
+uv run basedpyright src/
 
 # Security scanning
 uv run bandit -c pyproject.toml -r src
@@ -597,6 +562,12 @@ uv run pip-audit
 # Unused code (CI also fails on unused functions and classes; see [tool.vulture])
 uv run vulture
 ```
+
+Secret detection (TruffleHog), YAML, workflow and docstring checks run as pre-commit hooks; see
+[`.pre-commit-config.yaml`](.pre-commit-config.yaml).
+
+Pull requests also run a [Qlty](https://qlty.sh) gate. [`.qlty/qlty.toml`](.qlty/qlty.toml) enables no linters, only
+code smell thresholds, so `qlty check` reports nothing here; `qlty smells --all` lists complex and duplicated code.
 
 ## Project Structure
 

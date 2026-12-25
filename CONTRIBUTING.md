@@ -38,12 +38,9 @@ uv sync --all-extras
 # Setup pre-commit hooks (REQUIRED)
 uv run pre-commit install
 
-# Install Qlty CLI for unified code quality checks (REQUIRED)
-curl https://qlty.sh | bash
-
 # Verify installation
 uv run pytest -v
-qlty check
+uv run ruff check .
 ```
 
 ### Project Structure
@@ -102,22 +99,18 @@ git checkout -b docs/documentation-update
 Before committing, ensure all quality checks pass:
 
 ```bash
-# Run all quality checks with Qlty (RECOMMENDED - fast and comprehensive)
-qlty check
+# Format, lint, type check and security scan
+uv run ruff format src tests scripts tools fuzz
+uv run ruff check .
+uv run basedpyright src/
+uv run bandit -c pyproject.toml -r src
 
-# Or run checks on only changed files (fastest)
-qlty check --filter=diff
-
-# Auto-format code
-qlty fmt
-# Or run all pre-commit hooks manually
+# Run the pre-commit hooks on all files
 uv run pre-commit run --all-files
 
 # Run tests with the coverage floor that CI enforces
 uv run pytest --cov-fail-under=80
 ```
-
-**Note**: Qlty consolidates all quality tools (Ruff, BasedPyright, Bandit, Markdownlint, etc.) into a single fast CLI. See [`.qlty/qlty.toml`](.qlty/qlty.toml) for configuration.
 
 ## Code Quality Standards
 

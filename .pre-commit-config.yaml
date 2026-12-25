@@ -166,26 +166,17 @@ repos:
         stages: [pre-commit]
 
   # ============================================================================
-  # Qlty Unified Quality Checks (Pre-Push)
+  # Qlty (Pre-Push)
   # ============================================================================
-  # Moved to pre-push to avoid clogging PR reviews with issues
-  # Qlty runs all quality tools in a single pass:
-  # - Ruff (linting + formatting)
-  # - BasedPyright (type checking)
-  # - Gitleaks (secrets detection)
-  # - Markdownlint (markdown linting)
-  # - Yamllint (YAML linting)
-  # - OSV Scanner (dependency vulnerabilities)
-  # - Code smells and complexity analysis
-  #
-  # Configure via .qlty/qlty.toml
-  # Install: curl https://qlty.sh | bash && qlty plugins install
+  # .qlty/qlty.toml enables no linters, only code smell thresholds, so these find
+  # nothing yet. They fail if qlty does, and are skipped when it is not installed.
+  # Install: curl https://qlty.sh | bash
   - repo: local
     hooks:
       - id: qlty-check
         name: Qlty Code Quality Check (changed files)
         entry: >-
-          bash -c "command -v qlty >/dev/null 2>&1 && qlty check --filter=diff || echo 'Qlty not installed - skipping (install: curl https://qlty.sh | bash)'"
+          bash -c "if command -v qlty >/dev/null 2>&1; then qlty check; else echo 'Qlty not installed - skipping'; fi"
         language: system
         types: [file]
         pass_filenames: false
@@ -195,7 +186,7 @@ repos:
       - id: qlty-full
         name: Qlty Full Quality Check (all files)
         entry: >-
-          bash -c "command -v qlty >/dev/null 2>&1 && qlty check src/ || echo 'Qlty not installed - skipping'"
+          bash -c "if command -v qlty >/dev/null 2>&1; then qlty check src/; else echo 'Qlty not installed - skipping'; fi"
         language: system
         pass_filenames: false
         stages: [pre-push]
