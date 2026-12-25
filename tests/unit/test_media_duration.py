@@ -164,6 +164,21 @@ def test_compressed_wav_takes_the_shorter_of_its_two_figures(
     assert _seconds(content) == (None if expected is None else pytest.approx(expected))
 
 
+@pytest.mark.parametrize("tag", [0x0002, 0x0011], ids=["microsoft", "ima"])
+def test_adpcm_wav_is_not_measured_by_a_wrong_byte_rate(tag: int) -> None:
+    # FFmpeg writes four times the true byte rate for IMA ADPCM.
+    content = media.wav(90, bits=4, tag=tag, byte_rate=50, fact=9000)
+    content = content.replace(struct.pack("<II", 100, 50), struct.pack("<II", 100, 200))
+
+    assert _seconds(content) == pytest.approx(90)
+
+
+def test_adpcm_wav_sample_count_beyond_the_data_is_capped() -> None:
+    content = media.wav(90, bits=4, tag=0x11, byte_rate=50, fact=2_000_000_000)
+
+    assert _seconds(content) == pytest.approx(90)
+
+
 # --- FLAC ---------------------------------------------------------------------
 
 
@@ -443,6 +458,8 @@ def test_a_fault_in_the_reader_gives_no_length(
 _FFMPEG_FILES = {
     "pcm.wav": [],
     "adpcm.wav": ["-c:a", "adpcm_ms"],
+    "ima.wav": ["-c:a", "adpcm_ima_wav"],
+    "ima-stereo.wav": ["-ac", "2", "-c:a", "adpcm_ima_wav"],
     "cbr.mp3": ["-c:a", "libmp3lame", "-b:a", "64k"],
     "vbr.mp3": ["-c:a", "libmp3lame", "-q:a", "6"],
     "bare.mp3": ["-c:a", "libmp3lame", "-b:a", "32k", "-write_xing", "0"],

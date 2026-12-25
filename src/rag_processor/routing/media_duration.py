@@ -200,6 +200,9 @@ _UNSET_SIZES = frozenset({0, 0xFFFFFFFF})
 # Format tags whose samples all have the same size: PCM, IEEE float, A-law and
 # mu-law. For them the length follows from the amount of data.
 _PCM_TAGS = frozenset({1, 3, 6, 7})
+# Microsoft and IMA ADPCM, which at four bits hold two samples a byte.
+_ADPCM_TAGS = frozenset({0x0002, 0x0011})
+_ADPCM_BITS = 4
 _EXTENSIBLE_TAG = 0xFFFE
 
 
@@ -245,8 +248,14 @@ def _wav(source: _Source, start: int, *, rf64: bool) -> float | None:
         return chunks.audio_bytes / frame / rate if bits else None
     # #ASSUME: Data Integrity: FFprobe takes the length of compressed audio from
     # the sample count in `fact`, or from the byte rate. Either may be wrong.
-    # #VERIFY: the shorter of the two is used, and nothing without both.
-    if chunks.samples is None or not byte_rate:
+    # #VERIFY: the count is capped by what the data can hold, and nothing is
+    # said without it.
+    if chunks.samples is None:
+        return None
+    if tag in _ADPCM_TAGS and bits == _ADPCM_BITS:
+        # The byte rate that FFmpeg writes for IMA ADPCM is four times too high.
+        return min(chunks.samples, chunks.audio_bytes * 2 / channels) / rate
+    if not byte_rate:
         return None
     return min(chunks.samples / rate, chunks.audio_bytes / byte_rate)
 
