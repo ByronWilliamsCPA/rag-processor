@@ -30,14 +30,16 @@ Run it on an idle machine with at least 4 CPUs and 3 GB of free disk (the upload
 afterwards). With the default processing time and two workers it takes about 20 minutes, almost all of it waiting for
 the workers to empty the queue.
 
-A run of about a minute shows that everything works. Its figures say little about the targets:
+A run of about a minute shows that everything works. Its figures say little about the targets, and no row of it
+reads plain "met":
 
 ```bash
 uv run --python 3.12 --all-extras python scripts/load_test.py --users 10 --files 60 \
-  --processing-seconds 0.5 --ramp-up 5 --ws-listeners 5
+  --processing-seconds 0.5 --ramp-up 5
 ```
 
-The services listen on free ports between 18800 and 18899. Ctrl-C, or `kill` on the script, stops everything it started.
+The services listen on free ports between 18800 and 18899. Ctrl-C, `kill` or closing the terminal stops everything the
+script started. `kill -9` cannot be caught and leaves Redis, the gateway and the workers running.
 
 ## Options
 
@@ -46,12 +48,11 @@ The services listen on free ports between 18800 and 18899. Ctrl-C, or `kill` on 
 | `--users`, `--files` | 100, 1000 | Users, and files in total |
 | `--workers` | 2 | RQ workers for all queues, one job at a time each, as `docker-compose.yml` runs |
 | `--processing-seconds` | 2.0 | How long a stand-in takes for each file |
-| `--ws-listeners` | 10 | Users who follow their batches over a WebSocket |
-| `--poll-each-batch` | off | Users without a socket ask about every batch every 5 s |
+| `--ws-listeners` | all users | Users whose pages get a WebSocket; the others poll |
 | `--large-share` | 0.1 | Share of the files that are 10 MB |
 | `--files-per-upload` | 5 | Most small files in one request |
 | `--users-per-address` | 1 | Users behind one client address, as behind one office router |
-| `--gateway-cpus` | 1 | CPUs the gateway may use; 0 removes the limit |
+| `--gateway-cpus` | 1 | CPUs for the gateway alone; 0 removes the limit |
 | `--ramp-up`, `--think-seconds` | 30, 5 | How the users' arrivals and uploads are spread out |
 | `--report` | none | Also write the report to this file |
 | `--keep`, `--work-dir` | off | Keep uploads and logs; where to put them |
@@ -74,21 +75,44 @@ Prepare-Audio about it after 2 s.
 - **Files.** Born-digital PDFs of 100 KB, 1 MB and 10 MB, scanned PDFs of 10 MB, PNG images of 500 KB and WAV recordings
   of 1 MB and 10 MB. Office and text files are left out: no service accepts them yet, so those jobs always fail. A 10 MB
   file is always uploaded on its own.
-- **Users with a WebSocket** behave like the status page of the web UI: they refetch a batch after an event, at most once
-  in 3 s, and poll every 30 s as a backstop.
-- **The other users** poll. Each asks about one of its unfinished batches every 5 s. The web UI without a WebSocket
-  asks about every batch panel every 5 s instead, which `--poll-each-batch` reproduces.
+- **The upload page.** It asks who the user is and what the upload limits are when it opens, and whether the service is
+  ready every 30 s for as long as it is open. A request is given up after 10 s, an upload after 5 minutes.
+- **The status panels.** Each batch has one. It asks for the status after the upload, then opens a WebSocket. An event
+  makes it ask again, at most once in 3 s. It also asks on a fixed interval: every 30 s while the socket is connected,
+  and every 5 s while it is not or after a request failed. It stops when the batch has finished, or on HTTP 401, 403,
+  404 or 422.
+- **Where the simulation is simpler.** A user follows every batch to its end, as if all their uploads were parts of one;
+  the web UI shows only the panels of the latest upload. A lost socket is not reconnected (it counts as an error). An
+  upload refused with HTTP 429 is sent again after the wait the server asks for; a user would press Retry.
 
 ## Reading the report
 
+A percentile is the smallest sample that covers that share of them, so "p95 1.8 s" means that at least 95% took 1.8 s
+or less. With fewer than 20 samples the 95th percentile is the largest one.
+
 | Row | What is measured | Keep in mind |
 | --- | --- | --- |
-| Upload of a 10 MB file | From sending the request to the answer, one file per request | Loopback: no network time |
-| Status change to user's screen | From a job finishing to the status answer that shows it, for users with a socket | Includes the UI's wait between requests. The event's own arrival time is in the same cell |
+| Upload of a 10 MB file | From sending the request to the answer, one file per request | A failed or rejected upload counts as over the target, and the wait after a 429 is included. Loopback: no network time |
+| Status change to user's screen | From a job finishing to the status answer that shows it, for users with a socket | Includes the panel's wait of up to 3 s between requests. The event's own arrival time is in the same cell |
 | Users at the same time | Most users active at once, with failed requests and unfinished files | Needs `--users` of 100 or more |
 | Files per hour | Completed files over the time from the first upload to the last job | Depends on `--processing-seconds` and `--workers`. With few files it reflects how fast they arrived |
 | Gateway processor use | Gateway and its PDF checking processes, over the busiest 10 s, as a share of one CPU | The mean of the whole run is shown beside it |
-| Gateway memory use | Peak memory of the same processes | Sampled twice a second, so very short peaks can be missed |
+| Gateway memory use | Peak memory of the same processes, with the pages they share counted about once | Sampled five times a second, so very short peaks can be missed |
+
+The result column says:
+
+| Result | Meaning |
+| --- | --- |
+| met | The figure is within the target, in a full run with nothing against it |
+| met at reduced load | Within the target, but with fewer than 100 users or 1,000 files |
+| not judged | Within the target, but the run has a **Caution** (see below) |
+| NOT MET | The figure is outside the target |
+| not tested, not measured | The run could not show it |
+
+A **Caution** line under the heading says why a run's figures must not be used: it did not finish, not every file was
+completed, the machine was more than 20% busy before it or used more than 85% of its CPUs during it, the load generator
+ran more than 100 ms late (which adds to every latency), or the processes were not sampled for more than 5 s. Run it
+again on an idle machine. Do not quote a NOT MET from such a run either.
 
 The other figures help to find the cause of a miss: queue drain time and depth, the time each job occupied a worker,
 upload time for all sizes, events expected and missed, memory of the workers and Redis, and which processes used the
@@ -96,17 +120,14 @@ CPU.
 
 **Errors** are counted by type: refused or failed requests (with the limit, for HTTP 429), WebSocket closes and missed
 events, failed jobs by error code, and error entries in the logs. The exit code is 0 only if every file completed and
-there were no errors. A missed target does not change it.
-
-A **Caution** line under the heading means the machine was busy before the run or ran out of CPU during it. Do not use
-such figures.
+there were no errors. A missed target or a Caution does not change it.
 
 ## How it differs from production
 
 - One gateway runs; `docker-compose.prod.yml` runs two replicas.
 - The extra worker for high-priority jobs is not started. The simulated uploads are of normal priority.
-- `--gateway-cpus` pins the processes to a CPU, which approximates the container's CPU limit but does not enforce it.
-  No memory limit is enforced on any process.
+- `--gateway-cpus` pins the gateway to CPUs that nothing else of the run uses, which approximates the container's CPU
+  limit but does not enforce it. No memory limit is enforced on any process.
 - There is no nginx, Cloudflare or TLS in front of the gateway, and no network between the parts.
 - The stand-ins accept and answer files without processing them.
 - The load generator runs on the same machine and competes for CPU.
