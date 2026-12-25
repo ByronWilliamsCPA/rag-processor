@@ -15,7 +15,9 @@ import re
 import signal
 import socket
 import sys
+import time
 from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -35,6 +37,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "load_test.py"
 STATUS_HOOK = ROOT / "frontend" / "src" / "hooks" / "useBatchStatus.ts"
 SOCKET_HOOK = ROOT / "frontend" / "src" / "hooks" / "useWebSocket.ts"
+PACING = ROOT / "frontend" / "src" / "lib" / "pacing.ts"
 UPLOAD_HOOK = ROOT / "frontend" / "src" / "hooks" / "useUpload.ts"
 BATCH_API = ROOT / "frontend" / "src" / "lib" / "batchApi.ts"
 API_STATUS = ROOT / "frontend" / "src" / "components" / "ApiStatus.tsx"
@@ -121,18 +124,6 @@ def test_busiest_rate_of_a_short_series_is_its_mean() -> None:
     assert load_test.busiest_rate([(0.0, 5.0)], 10) == 0.0
 
 
-@pytest.mark.parametrize(
-    ("since_last_request", "delay"),
-    [(0.0, 3.0), (1.0, 2.0), (2.9, 0.3), (60.0, 0.3)],
-)
-def test_refetch_delay(since_last_request: float, delay: float) -> None:
-    now = 100.0
-
-    assert load_test.refetch_delay(now, now - since_last_request) == pytest.approx(
-        delay
-    )
-
-
 def _constant(source: Path, name: str) -> float:
     match = re.search(rf"const {name} = ([\d_]+)", source.read_text(encoding="utf-8"))
     assert match is not None, f"{name} is no longer in {source.name}"
@@ -145,7 +136,7 @@ def _constant(source: Path, name: str) -> float:
         (STATUS_HOOK, "POLL_INTERVAL_MS", load_test.UI_POLL_SECONDS),
         (STATUS_HOOK, "LIVE_POLL_INTERVAL_MS", load_test.UI_LIVE_POLL_SECONDS),
         (STATUS_HOOK, "EVENT_DELAY_MS", load_test.UI_EVENT_DELAY_SECONDS),
-        (STATUS_HOOK, "EVENT_MIN_GAP_MS", load_test.UI_EVENT_MIN_GAP_SECONDS),
+        (PACING, "PACE_MS", load_test.UI_PACE_SECONDS),
         (SOCKET_HOOK, "PING_INTERVAL_MS", load_test.UI_PING_SECONDS),
         (API_STATUS, "POLL_INTERVAL_MS", load_test.UI_HEALTH_POLL_SECONDS),
         (API_STATUS, "REQUEST_TIMEOUT_MS", load_test.UI_REQUEST_TIMEOUT_SECONDS),
@@ -155,6 +146,21 @@ def test_simulated_users_ask_as_often_as_the_web_ui(
     source: Path, name: str, value: float
 ) -> None:
     assert _constant(source, name) == value
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("BURST", load_test.UI_BURST),
+        ("MAX_PER_MINUTE", load_test.UI_MAX_PER_MINUTE),
+        ("MAX_PER_SECOND", load_test.UI_MAX_PER_SECOND),
+        ("DEFAULT_RETRY_AFTER_SECONDS", load_test.UI_RETRY_AFTER_SECONDS),
+    ],
+)
+def test_simulated_pages_share_the_limits_of_the_web_ui(
+    name: str, value: float
+) -> None:
+    assert _constant(PACING, name) * 1000 == value
 
 
 @pytest.mark.parametrize(
@@ -393,6 +399,96 @@ def test_all_users_have_a_socket_unless_told_otherwise() -> None:
     assert load_test.parse_args(["--ws-listeners", "0"]).ws_listeners == 0
 
 
+# --- The turns of a page ------------------------------------------------------
+
+
+def _unpaced(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let a page's requests go without waiting, for tests that ask often."""
+    monkeypatch.setattr(load_test, "UI_PACE_SECONDS", 0)
+    monkeypatch.setattr(load_test, "UI_MAX_PER_SECOND", 1000)
+    monkeypatch.setattr(load_test, "UI_MAX_PER_MINUTE", 1000)
+
+
+def _turns(
+    pacer: Any, count: int, *, urgent: bool, start: float = 100.0
+) -> list[float]:
+    """Take turns as early as the pacer allows, and say when."""
+    now = start
+    taken = []
+    for _ in range(count):
+        while (wait := pacer.delay(now, urgent=urgent)) > 1e-6:
+            now += wait
+        pacer.take(now)
+        taken.append(now - start)
+    return taken
+
+
+def test_turns_come_in_a_burst_and_are_then_spread_out() -> None:
+    taken = _turns(load_test.Pacer(), 7, urgent=False)
+
+    assert taken == pytest.approx([0, 0, 0, 0, 1.5, 3.0, 4.5])
+
+
+def test_what_a_user_waits_for_is_limited_but_not_spread_out() -> None:
+    taken = _turns(load_test.Pacer(), 50, urgent=True)
+
+    assert taken[:12] == pytest.approx([0] * 5 + [1] * 5 + [2] * 2)
+    # No more than 45 in a minute, whoever waits.
+    assert taken[44] < 60
+    assert taken[45] == pytest.approx(60)
+
+
+@pytest.mark.parametrize(("headers", "seconds"), [({"Retry-After": "7"}, 7), ({}, 60)])
+def test_a_429_stops_every_turn_for_as_long_as_it_says(
+    headers: dict[str, str], seconds: float
+) -> None:
+    pacer = load_test.Pacer()
+    before = time.monotonic()
+    asyncio.run(pacer.note(httpx.Response(429, headers=headers)))
+    now = pacer.paused_until
+
+    assert now - before == pytest.approx(seconds, abs=0.5)
+    assert pacer.delay(now - 1, urgent=True) == pytest.approx(1)
+    # One at a time afterwards, not a burst.
+    assert _turns(pacer, 3, urgent=False, start=now) == pytest.approx([0, 1.5, 3])
+
+
+def test_other_answers_stop_nothing() -> None:
+    pacer = load_test.Pacer()
+
+    asyncio.run(pacer.note(httpx.Response(503, headers={"Retry-After": "7"})))
+
+    assert pacer.paused_until == 0
+
+
+def test_turns_go_first_to_what_a_user_waits_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(load_test, "UI_PACE_SECONDS", 0.05)
+    order: list[str] = []
+
+    async def run() -> None:
+        pacer = load_test.Pacer()
+
+        async def ask(name: str, *, urgent: bool = False) -> None:
+            await pacer.turn(urgent=urgent)
+            order.append(name)
+
+        for _ in range(load_test.UI_BURST):
+            await pacer.turn()
+        given_up = asyncio.create_task(ask("given up"))
+        paced = asyncio.create_task(ask("paced"))
+        await asyncio.sleep(0)
+        given_up.cancel()
+        urgent = asyncio.create_task(ask("urgent", urgent=True))
+        await asyncio.wait_for(asyncio.gather(paced, urgent), 5)
+        assert len(pacer.taken_at) == load_test.UI_BURST + 2
+
+    asyncio.run(run())
+
+    assert order == ["urgent", "paced"]
+
+
 # --- The simulated page -------------------------------------------------------
 
 
@@ -480,7 +576,8 @@ def _follow(load: Any, *, live: bool) -> Any:
 
     async def run() -> None:
         async with load._client({}) as client:
-            await asyncio.wait_for(load._follow(client, view, {}), 10)
+            follow = load._follow(client, view, {}, load_test.Pacer())
+            await asyncio.wait_for(follow, 10)
 
     asyncio.run(run())
     return view
@@ -510,6 +607,7 @@ def test_the_upload_page_checks_the_service_while_it_is_open(
             return _status_answer("completed" if done else "processing")
         return httpx.Response(200, json={})
 
+    _unpaced(monkeypatch)
     load = _load(
         monkeypatch, handler, UI_POLL_SECONDS=0.02, UI_HEALTH_POLL_SECONDS=0.02
     )
@@ -519,6 +617,25 @@ def test_the_upload_page_checks_the_service_while_it_is_open(
 
     assert asked.count("/health/ready") > 2
     assert not load.errors
+
+
+def test_a_panel_waits_for_its_turn_however_often_it_wants_to_ask(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: list[float] = []
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        asked.append(time.monotonic())
+        return _status_answer("completed" if len(asked) == 5 else "processing")
+
+    load = _load(monkeypatch, handler, UI_POLL_SECONDS=0.001, UI_PACE_SECONDS=0.1)
+    monkeypatch.setattr(load_test, "UI_BURST", 2)
+
+    _follow(load, live=False)
+
+    gaps = [later - earlier for earlier, later in pairwise(asked)]
+    assert gaps[0] < 0.08
+    assert all(gap > 0.08 for gap in gaps[1:])
 
 
 def test_an_interval_fires_however_often_it_is_looked_at() -> None:
@@ -568,6 +685,7 @@ def test_a_panel_polls_until_its_socket_is_connected_and_follows_events(
             socket_, "127.0.0.1", 0, process_request=slow_handshake
         ) as server:
             port = server.sockets[0].getsockname()[1]
+            _unpaced(monkeypatch)
             load = _load(
                 monkeypatch,
                 handler,
@@ -576,14 +694,56 @@ def test_a_panel_polls_until_its_socket_is_connected_and_follows_events(
             )
             view = load_test.BatchView("b1", live=True, uploaded_at=0.0)
             async with load._client({}) as client:
-                await asyncio.wait_for(load._follow(client, view, {}), 10)
+                follow = load._follow(client, view, {}, pacer)
+                await asyncio.wait_for(follow, 10)
             return load
 
+    pacer = load_test.Pacer()
     load = asyncio.run(run())
 
     assert before_connected > 2
     assert not load.errors
     assert len(load.event_delay) >= 1
+    # The new socket took a turn, like each status request.
+    assert len(pacer.taken_at) == load.status_requests + 1
+
+
+def test_a_panel_asks_soon_after_an_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    from websockets.asyncio.server import serve
+
+    sent = 0.0
+    asked_after: list[float] = []
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        if sent:
+            asked_after.append(time.monotonic() - sent)
+        return _status_answer("completed" if sent else "processing")
+
+    async def socket_(connection: Any) -> None:
+        nonlocal sent
+        await connection.send(json.dumps({"type": "connected"}))
+        await asyncio.sleep(0.5)
+        sent = time.monotonic()
+        now = datetime.now(tz=UTC).isoformat()
+        for event in ("job_completed", "batch_completed"):
+            message = {"event_type": event, "job_id": "a", "timestamp": now}
+            await connection.send(json.dumps(message))
+        await connection.wait_closed()
+
+    async def run() -> None:
+        async with serve(socket_, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            url = f"http://127.0.0.1:{port}"
+            load = _load(monkeypatch, handler, url=url)
+            view = load_test.BatchView("b1", live=True, uploaded_at=0.0)
+            async with load._client({}) as client:
+                follow = load._follow(client, view, {}, load_test.Pacer())
+                await asyncio.wait_for(follow, 10)
+
+    asyncio.run(run())
+
+    # The wait that joins a burst of events, not one for an earlier request.
+    assert load_test.UI_EVENT_DELAY_SECONDS <= asked_after[0] < 1.0
 
 
 def test_a_process_that_ended_makes_the_run_unfinished(

@@ -77,13 +77,17 @@ Prepare-Audio about it after 2 s.
   file is always uploaded on its own.
 - **The upload page.** It asks who the user is and what the upload limits are when it opens, and whether the service is
   ready every 30 s for as long as it is open. A request is given up after 10 s, an upload after 5 minutes.
-- **The status panels.** Each batch has one. It asks for the status after the upload, then opens a WebSocket. An event
-  makes it ask again, at most once in 3 s. It also asks on a fixed interval: every 30 s while the socket is connected,
-  and every 5 s while it is not or after a request failed. It stops when the batch has finished, or on HTTP 401, 403,
-  404 or 422.
+- **The status panels.** Each batch has one. It asks for the status after the upload, then opens a WebSocket. It asks
+  again 0.3 s after an event, and on a fixed interval: every 30 s while the socket is connected, and every 5 s while it
+  is not or after a request failed. It stops when the batch has finished, or on HTTP 401, 403, 404 or 422.
+- **Turns.** All panels of one user share them, as in the web UI (`frontend/src/lib/pacing.ts`). Every status request
+  and every new socket waits for one: at most 45 in any 60 s and 5 in any second, up to 4 at once and then one every
+  1.5 s. The first request of a panel does not wait to be spread out, only for the two limits. After a 429 on any
+  request there is no turn for as long as `Retry-After` says.
 - **Where the simulation is simpler.** A user follows every batch to its end, as if all their uploads were parts of one;
-  the web UI shows only the panels of the latest upload. A lost socket is not reconnected (it counts as an error). An
-  upload refused with HTTP 429 is sent again after the wait the server asks for; a user would press Retry.
+  the web UI shows only the panels of the latest upload, so it has fewer of them to share its turns. A lost socket is
+  not reconnected (it counts as an error). An upload refused with HTTP 429 is sent again after the wait the server asks
+  for; a user would press Retry.
 
 ## Reading the report
 
@@ -93,7 +97,7 @@ or less. With fewer than 20 samples the 95th percentile is the largest one.
 | Row | What is measured | Keep in mind |
 | --- | --- | --- |
 | Upload of a 10 MB file | From sending the request to the answer, one file per request | A failed or rejected upload counts as over the target, and the wait after a 429 is included. Loopback: no network time |
-| Status change to user's screen | From a job finishing to the status answer that shows it, for users with a socket | Includes the panel's wait of up to 3 s between requests. The event's own arrival time is in the same cell |
+| Status change to user's screen | From a job finishing to the status answer that shows it, for users with a socket | Includes the wait for the page's turn, which grows with the number of panels. The event's own arrival time is in the same cell |
 | Users at the same time | Most users active at once, with failed requests and unfinished files | Needs `--users` of 100 or more |
 | Files per hour | Completed files over the time from the first upload to the last job | Depends on `--processing-seconds` and `--workers`. With few files it reflects how fast they arrived |
 | Gateway processor use | Gateway and its PDF checking processes, over the busiest 10 s, as a share of one CPU | The mean of the whole run is shown beside it |

@@ -67,13 +67,18 @@ TARGET_FILES_PER_HOUR = 1000
 TARGET_GATEWAY_CPU = 0.70
 TARGET_GATEWAY_BYTES = 512 * MIB
 
-# How the status page asks, frontend/src/hooks/useBatchStatus.ts.
+# How the status page asks: frontend/src/hooks/useBatchStatus.ts, and the turns
+# that all its panels share, frontend/src/lib/pacing.ts.
 # #ASSUME: UI state: the simulated users are only as real as these values.
-# #VERIFY: tests/unit/test_load_test.py compares them with the hook.
+# #VERIFY: tests/unit/test_load_test.py compares them with the web page.
 UI_POLL_SECONDS = 5.0
 UI_LIVE_POLL_SECONDS = 30.0
 UI_EVENT_DELAY_SECONDS = 0.3
-UI_EVENT_MIN_GAP_SECONDS = 3.0
+UI_PACE_SECONDS = 1.5
+UI_BURST = 4
+UI_MAX_PER_MINUTE = 45
+UI_MAX_PER_SECOND = 5
+UI_RETRY_AFTER_SECONDS = 60.0
 UI_PING_SECONDS = 25.0
 # axios in frontend/src/hooks/useUpload.ts and lib/batchApi.ts
 UI_UPLOAD_TIMEOUT_SECONDS = 300.0
@@ -454,19 +459,6 @@ def busiest_rate(points: Sequence[tuple[float, float]], window: float) -> float:
         elapsed = points[-1][0] - points[0][0]
         best = (points[-1][1] - points[0][1]) / elapsed if elapsed else 0.0
     return best
-
-
-def refetch_delay(now: float, requested_at: float) -> float:
-    """Return how long the status page waits after an event before it asks.
-
-    Args:
-        now (float): When the event arrived.
-        requested_at (float): When the page last asked, on the same clock.
-
-    Returns:
-        float: Seconds.
-    """
-    return max(UI_EVENT_DELAY_SECONDS, requested_at + UI_EVENT_MIN_GAP_SECONDS - now)
 
 
 def describe_status(response: httpx.Response) -> str:
@@ -1300,6 +1292,111 @@ class Sampler(threading.Thread):
 # --- Simulated users ----------------------------------------------------------
 
 
+class Pacer:
+    """The turns of one user's page, as frontend/src/lib/pacing.ts hands them out.
+
+    Every status request and every new socket of the page waits for a turn:
+    at most UI_MAX_PER_MINUTE in any 60 s and UI_MAX_PER_SECOND in any second,
+    UI_BURST at once and then one every UI_PACE_SECONDS. An urgent one is not
+    spread out, only limited, and goes first. A 429 stops them all.
+    """
+
+    def __init__(self) -> None:
+        self.waiting: list[tuple[bool, asyncio.Future[None]]] = []
+        self.taken_at: list[float] = []
+        self.pace_at = 0.0
+        self.paused_until = 0.0
+        self._timer: asyncio.TimerHandle | None = None
+
+    def delay(self, now: float, *, urgent: bool) -> float:
+        """Return how long a turn has to wait.
+
+        Args:
+            now (float): The time on a monotonic clock.
+            urgent (bool): Whether a user is waiting for it.
+
+        Returns:
+            float: Seconds, 0 if it can be taken now.
+        """
+        self.taken_at = [at for at in self.taken_at if now - at < 60]
+        delays = [self.paused_until - now]
+        for limit, window in ((UI_MAX_PER_MINUTE, 60), (UI_MAX_PER_SECOND, 1)):
+            if len(self.taken_at) >= limit:
+                delays.append(self.taken_at[-limit] + window - now)
+        if not urgent:
+            delays.append(self.pace_at - (UI_BURST - 1) * UI_PACE_SECONDS - now)
+        return max(0.0, *delays)
+
+    def take(self, now: float) -> None:
+        """Count a turn.
+
+        Args:
+            now (float): The time on a monotonic clock.
+        """
+        self.taken_at.append(now)
+        ahead = max(self.pace_at, now) + UI_PACE_SECONDS
+        self.pace_at = min(ahead, now + UI_BURST * UI_PACE_SECONDS)
+
+    def pause(self, now: float, seconds: float) -> None:
+        """Hand out no turns for a while, and no burst when it ends.
+
+        Args:
+            now (float): The time on a monotonic clock.
+            seconds (float): How long.
+        """
+        self.paused_until = max(self.paused_until, now + seconds)
+        resume = self.paused_until + (UI_BURST - 1) * UI_PACE_SECONDS
+        self.pace_at = max(self.pace_at, resume)
+
+    async def note(self, response: httpx.Response) -> None:
+        """Pause after a 429, on whatever request it came.
+
+        Args:
+            response (httpx.Response): Every answer the page gets.
+        """
+        if response.status_code != 429:
+            return
+        try:
+            seconds = float(response.headers.get("Retry-After", ""))
+        except ValueError:
+            seconds = UI_RETRY_AFTER_SECONDS
+        self.pause(time.monotonic(), seconds)
+        if self.waiting:
+            self._hand_out()
+
+    async def turn(self, *, urgent: bool = False) -> None:
+        """Wait until it is this request's turn.
+
+        Args:
+            urgent (bool): Whether a user is waiting for it.
+        """
+        entry = (urgent, asyncio.get_running_loop().create_future())
+        self.waiting.append(entry)
+        self._hand_out()
+        try:
+            await entry[1]
+        finally:
+            if entry in self.waiting:
+                self.waiting.remove(entry)
+
+    def _hand_out(self) -> None:
+        while self.waiting:
+            entry = next((e for e in self.waiting if e[0]), self.waiting[0])
+            now = time.monotonic()
+            delay = self.delay(now, urgent=entry[0])
+            if self._timer is not None:
+                self._timer.cancel()
+            if delay > 0:
+                loop = asyncio.get_running_loop()
+                self._timer = loop.call_later(delay, self._hand_out)
+                return
+            self.waiting.remove(entry)
+            # A request that was given up takes no turn.
+            if not entry[1].done():
+                self.take(now)
+                entry[1].set_result(None)
+
+
 class Load:
     """The users and everything they observed.
 
@@ -1365,7 +1462,9 @@ class Load:
             "Cf-Access-Jwt-Assertion": token,
             "X-Forwarded-For": client_address(number, self.args.users_per_address),
         }
+        pacer = Pacer()
         async with self._client(headers) as client:
+            client.event_hooks = {"response": [pacer.note]}
             self.sessions += 1
             self.peak_sessions = max(self.peak_sessions, self.sessions)
             # The upload page asks whether the service is up for as long as it is
@@ -1385,7 +1484,7 @@ class Load:
                     if batch_id is None:
                         continue
                     view = BatchView(batch_id, live=live, uploaded_at=time.time())
-                    follow = self._follow(client, view, headers)
+                    follow = self._follow(client, view, headers, pacer)
                     followers.append(asyncio.create_task(follow))
                 await asyncio.gather(*followers)
             finally:
@@ -1488,7 +1587,6 @@ class Load:
         return batch_id
 
     async def _status(self, view: BatchView, client: httpx.AsyncClient) -> None:
-        view.requested_at = time.monotonic()
         self.status_requests += 1
         response = await self._get(client, f"/api/v1/batch/{view.batch_id}", "status")
         if response is None or response.status_code != 200:
@@ -1518,23 +1616,34 @@ class Load:
         client: httpx.AsyncClient,
         view: BatchView,
         headers: dict[str, str],
+        pacer: Pacer,
     ) -> None:
         """Follow a batch as its status panel does, until there is no more to see.
 
         The panel asks on a fixed interval, however often events make it ask in
         between: every 5 s, or every 30 s while its socket is connected and the
-        last request succeeded.
+        last request succeeded. Each request waits for the page's turn, and what
+        asks for one meanwhile is served by it.
         """
         wake = asyncio.Event()
         link = Link()
         timer = Interval()
         socket_task: asyncio.Task[None] | None = None
-        try:
+
+        async def ask(*, urgent: bool = False) -> None:
+            await pacer.turn(urgent=urgent)
+            # Sent now, so it serves all that asked while it waited.
+            wake.clear()
             await self._status(view, client)
+            # A poll that fell due meanwhile is left out, as the panel does.
+            timer.tick(time.monotonic())
+
+        try:
+            await ask(urgent=True)
             while not view.finished and not view.stopped:
                 # The page connects only once it has had an answer.
                 if view.live and view.answered and socket_task is None:
-                    listen = self._listen(view, headers, link, wake)
+                    listen = self._listen(view, headers, link, wake, pacer)
                     socket_task = asyncio.create_task(listen)
                 slow = link.connected and not view.failed
                 period = UI_LIVE_POLL_SECONDS if slow else UI_POLL_SECONDS
@@ -1542,9 +1651,7 @@ class Load:
                     await asyncio.wait_for(
                         wake.wait(), timer.wait(period, time.monotonic())
                     )
-                timer.tick(time.monotonic())
-                wake.clear()
-                await self._status(view, client)
+                await ask()
             if link.connected and view.finished:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(link.last_event.wait(), LAST_EVENT_SECONDS)
@@ -1566,6 +1673,7 @@ class Load:
         headers: dict[str, str],
         link: Link,
         wake: asyncio.Event,
+        pacer: Pacer,
     ) -> None:
         """Hold the panel's socket until it closes or the panel is done with it."""
         from websockets.asyncio.client import connect
@@ -1576,11 +1684,7 @@ class Load:
 
         async def ask_later() -> None:
             nonlocal pending
-            delay = refetch_delay(time.monotonic(), view.requested_at)
-            while delay > 0:
-                await asyncio.sleep(delay)
-                # A poll in the meantime moves the earliest next request.
-                delay = view.requested_at + UI_EVENT_MIN_GAP_SECONDS - time.monotonic()
+            await asyncio.sleep(UI_EVENT_DELAY_SECONDS)
             pending = None
             wake.set()
 
@@ -1589,6 +1693,8 @@ class Load:
                 await asyncio.sleep(UI_PING_SECONDS)
                 await socket_.send(json.dumps({"type": "ping"}))
 
+        # The server counts a new socket as a request.
+        await pacer.turn()
         try:
             async with connect(
                 url, additional_headers=headers, proxy=None, open_timeout=30
@@ -1697,7 +1803,6 @@ class BatchView:
         self.batch_id = batch_id
         self.live = live
         self.uploaded_at = uploaded_at
-        self.requested_at = 0.0
         self.finished = False
         self.failed = False
         self.stopped = False
