@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import TYPE_CHECKING
 
 from rag_processor import __version__
@@ -36,6 +37,9 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _DEFAULT_SAMPLE_RATE = 0.1
+
+# Terminal color codes, which the console log format puts into every message.
+_ANSI_CODE = re.compile(r"\x1b\[[0-9;]*m")
 
 # Request headers that help to diagnose an error and identify nobody.
 _REPORTED_HEADERS = frozenset(
@@ -62,7 +66,8 @@ def init_sentry() -> bool:
     # #VERIFY: log a warning when the DSN is set but the SDK is missing.
 
     Returns:
-        bool: True if errors are being reported.
+        bool: True if errors are being reported. False without a DSN, without
+        the SDK, or with a DSN that the SDK cannot read.
     """
     dsn = os.getenv("SENTRY_DSN")
     if not dsn:
@@ -74,6 +79,7 @@ def init_sentry() -> bool:
         from sentry_sdk.integrations.logging import LoggingIntegration, ignore_logger
         from sentry_sdk.integrations.rq import RqIntegration
         from sentry_sdk.integrations.starlette import StarletteIntegration
+        from sentry_sdk.utils import BadDsn
     except ImportError:
         logger.warning(
             "SENTRY_DSN is set but sentry-sdk is not installed, so no errors are "
@@ -86,28 +92,38 @@ def init_sentry() -> bool:
     traces_sample_rate = _sample_rate("SENTRY_TRACES_SAMPLE_RATE")
     profiles_sample_rate = _sample_rate("SENTRY_PROFILES_SAMPLE_RATE")
 
-    sentry_sdk.init(
-        dsn=dsn,
-        environment=environment,
-        release=release,
-        traces_sample_rate=traces_sample_rate,
-        profiles_sample_rate=profiles_sample_rate,
-        # Named explicitly: the automatic list would also load SQLAlchemy, which
-        # is installed but not used.
-        auto_enabling_integrations=False,
-        integrations=[
-            LoggingIntegration(level=logging.INFO, event_level=logging.ERROR),
-            StarletteIntegration(transaction_style="endpoint"),
-            FastApiIntegration(transaction_style="endpoint"),
-            RqIntegration(),
-        ],
-        send_default_pii=False,
-        max_request_body_size="never",
-        include_local_variables=False,
-        before_send=scrub_event,
-        before_send_transaction=scrub_event,
-        before_breadcrumb=drop_server_breadcrumbs,
-    )
+    try:
+        sentry_sdk.init(
+            dsn=dsn,
+            environment=environment,
+            release=release,
+            traces_sample_rate=traces_sample_rate,
+            profiles_sample_rate=profiles_sample_rate,
+            # Named explicitly: the automatic list would also load SQLAlchemy, which
+            # is installed but not used.
+            auto_enabling_integrations=False,
+            integrations=[
+                LoggingIntegration(level=logging.INFO, event_level=logging.ERROR),
+                StarletteIntegration(transaction_style="endpoint"),
+                FastApiIntegration(transaction_style="endpoint"),
+                RqIntegration(),
+            ],
+            send_default_pii=False,
+            max_request_body_size="never",
+            include_local_variables=False,
+            before_send=scrub_event,
+            before_send_transaction=scrub_event,
+            before_breadcrumb=drop_server_breadcrumbs,
+        )
+    except BadDsn as exc:
+        # Error reporting is optional, so a typing mistake in it must not stop
+        # the gateway. The value holds a key and is not logged.
+        logger.error(  # noqa: TRY400 - the traceback would add nothing
+            "SENTRY_DSN is not a valid DSN, so no errors are reported",
+            reason=exc.__class__.__name__,
+        )
+        return False
+
     # The handler for unhandled exceptions logs one line about an exception that
     # the integrations report with its traceback.
     ignore_logger(handle_unexpected_error.__module__)
@@ -150,7 +166,7 @@ def _sample_rate(variable: str) -> float:
 
 
 def scrub_event(event: Event, hint: Hint) -> Event:
-    """Reduce the request data of an event and make it findable.
+    """Reduce the request data of an event and make it findable and readable.
 
     # #CRITICAL: Security: requests carry the Access JWT in a header or cookie
     # and, for WebSockets, in the query string. Sentry's own filter does not know
@@ -188,6 +204,14 @@ def scrub_event(event: Event, hint: Hint) -> Event:
     record = hint.get("log_record")
     if record is not None and "exception" not in event:
         event["fingerprint"] = [record.name, record.funcName, str(record.lineno)]
+
+    # Sentry titles an issue with the message; color codes make it unreadable.
+    entry = event.get("logentry")
+    if entry is not None:
+        event["logentry"] = {
+            key: _ANSI_CODE.sub("", value) if isinstance(value, str) else value
+            for key, value in entry.items()
+        }
     return event
 
 
@@ -225,8 +249,11 @@ def drop_server_breadcrumbs(
         _hint (BreadcrumbHint): Context from the SDK (unused).
 
     Returns:
-        Breadcrumb | None: The breadcrumb, or None to drop it.
+        Breadcrumb | None: The breadcrumb without color codes, or None to drop it.
     """
     if str(crumb.get("category", "")).startswith("uvicorn"):
         return None
+    message = crumb.get("message")
+    if isinstance(message, str):
+        crumb["message"] = _ANSI_CODE.sub("", message)
     return crumb

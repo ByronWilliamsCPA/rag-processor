@@ -397,31 +397,15 @@ class TestRateLimitScope:
             pass
 
         with (
-            pytest.raises(WebSocketDenialResponse) as denied,
-            client.websocket_connect("/ws"),
-        ):
-            pass
-        assert denied.value.status_code == 429
-        assert denied.value.headers["retry-after"] == "60"
-        assert client.get("/test").status_code == 429
-
-    def test_websocket_is_closed_if_the_server_cannot_send_a_response(
-        self, app: FastAPI
-    ) -> None:
-        async def without_extensions(scope, receive, send) -> None:
-            await app({**scope, "extensions": None}, receive, send)
-
-        client = TestClient(without_extensions)
-        for _ in range(2):
-            with client.websocket_connect("/ws"):
-                pass
-        with (
             pytest.raises(WebSocketDisconnect) as closed,
             client.websocket_connect("/ws"),
         ):
             pass
+        # A close, although this client accepts denial responses: see
+        # tests/integration/test_websocket_server_logs.py for why.
         assert not isinstance(closed.value, WebSocketDenialResponse)
         assert closed.value.code == 1008
+        assert client.get("/test").status_code == 429
 
 
 # ---------------------------------------------------------------------------

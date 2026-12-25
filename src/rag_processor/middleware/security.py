@@ -33,7 +33,7 @@ from starlette.middleware.errors import ServerErrorMiddleware
 from starlette.middleware.httpsredirect import HTTPSRedirectMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import HTTPConnection
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse
 from starlette.websockets import WebSocket
 
 from rag_processor.middleware.correlation import get_correlation_id
@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
     from fastapi import FastAPI, Request
+    from starlette.responses import Response
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
@@ -419,7 +420,11 @@ class RateLimitMiddleware:
         if rejection is None:
             await self.app(scope, receive, send)
         elif scope["type"] == "websocket":
-            await self._refuse_websocket(WebSocket(scope, receive, send), rejection)
+            # Closing before accepting makes the server answer 403. Sending the
+            # 429 as a denial response instead makes uvicorn log an ERROR for
+            # every refusal, which hands any client a way to fill the log and the
+            # error tracker. Browsers hide the status of a failed upgrade anyway.
+            await WebSocket(scope, receive, send).close(code=_WS_POLICY_VIOLATION)
         else:
             await rejection(scope, receive, send)
 
@@ -434,20 +439,6 @@ class RateLimitMiddleware:
             bool: True for ``/health`` and everything below it.
         """
         return path == "/health" or path.startswith("/health/")
-
-    @staticmethod
-    async def _refuse_websocket(websocket: WebSocket, rejection: Response) -> None:
-        """Refuse a WebSocket upgrade before it is accepted.
-
-        Args:
-            websocket (WebSocket): The connection that asks for the upgrade.
-            rejection (Response): The HTTP response to refuse it with, if the
-                server can send one. Otherwise the server answers 403.
-        """
-        if "websocket.http.response" in (websocket.scope.get("extensions") or {}):
-            await websocket.send_denial_response(rejection)
-        else:
-            await websocket.close(code=_WS_POLICY_VIOLATION)
 
     def _check_limits(self, client_ip: str) -> JSONResponse | None:
         """Count a request against its client's budget.

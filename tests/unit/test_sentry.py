@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import sys
 from typing import TYPE_CHECKING, Any
@@ -99,7 +100,23 @@ class TestConfiguration:
         assert client.options["environment"] == settings.environment
         assert client.options["traces_sample_rate"] == 0.1
         assert client.options["profiles_sample_rate"] == 0.1
+        assert client.options["max_request_body_size"] == "never"
+        assert client.options["include_local_variables"] is False
+        assert client.options["send_default_pii"] is False
         assert "sqlalchemy" not in client.integrations
+
+    @pytest.mark.parametrize(
+        "dsn", ["not-a-url", "https://<key>@<org>.ingest.sentry.io/<project-id>"]
+    )
+    def test_an_unreadable_dsn_does_not_stop_the_app(
+        self, monkeypatch: pytest.MonkeyPatch, dsn: str
+    ) -> None:
+        # Without the capturing transport: the SDK reads the DSN to build its own.
+        monkeypatch.setenv("SENTRY_DSN", dsn)
+
+        assert init_sentry() is False
+
+        assert TestClient(create_app()).get("/health/live").status_code == 200
 
     def test_documented_variables_are_read(
         self, monkeypatch: pytest.MonkeyPatch, transport: CapturingTransport
@@ -195,6 +212,22 @@ class TestWhatIsSent:
         first, second = (event["fingerprint"] for event in transport.sent)
         assert first == second
         assert first[0] == "rag_processor.tests.sentry"
+
+    def test_color_codes_of_the_console_format_are_removed(
+        self, transport: CapturingTransport
+    ) -> None:
+        """A message is an issue's title, so it has to be readable."""
+        assert init_sentry() is True
+        log = logging.getLogger("rag_processor.tests.colors")
+        log.warning("\x1b[33mstep one\x1b[0m")
+        log.error("\x1b[2m12:00\x1b[0m [\x1b[31m\x1b[1merror\x1b[0m] boom")
+        sentry_sdk.flush()
+
+        (event,) = transport.sent
+        assert event["logentry"]["message"] == "12:00 [error] boom"
+        crumbs = [crumb["message"] for crumb in event["breadcrumbs"]["values"]]
+        assert "step one" in crumbs
+        assert "\\u001b" not in json.dumps(event)
 
     def test_server_log_lines_are_not_kept_as_breadcrumbs(self) -> None:
         """Uvicorn logs the path of a WebSocket upgrade with the token in it."""

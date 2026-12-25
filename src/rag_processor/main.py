@@ -54,6 +54,7 @@ from rag_processor.middleware import (
     SecurityConfig,
     add_security_middleware,
     get_correlation_id,
+    redact_tokens_in_server_logs,
 )
 from rag_processor.queue.sweeper import StaleJobSweeper
 from rag_processor.utils.logging import get_logger, setup_logging
@@ -351,6 +352,7 @@ def create_app() -> FastAPI:
     """
     # First, because the Sentry integrations hook into route registration.
     init_sentry()
+    redact_tokens_in_server_logs()
 
     app = FastAPI(
         title="RAG Processor Gateway",
