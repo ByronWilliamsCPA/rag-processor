@@ -19,8 +19,8 @@ The measured score is published by `.github/workflows/scorecard.yml`; see the
 
 The repository has these security controls:
 
-- ✅ Signed releases with Sigstore/Cosign
-- ✅ SLSA Level 3 provenance attestations
+- ✅ Release files signed with Sigstore
+- ✅ SLSA Level 3 provenance workflow (see below before relying on it)
 - ✅ Branch protection with scoped permissions
 - ✅ Automated dependency updates
 - ✅ Comprehensive security scanning
@@ -31,60 +31,38 @@ The repository has these security controls:
 
 ### 1. Signed Releases 🔐
 
-All releases are cryptographically signed using [Sigstore/Cosign](https://www.sigstore.dev/) for keyless signing.
+`.github/workflows/release.yml` calls the organization's release workflow, which signs the wheel and the source archive
+with [Sigstore](https://www.sigstore.dev/) keyless signing. The release carries one `<file>.sigstore.json` bundle for
+each file.
 
 **What it provides:**
 
 - Cryptographic proof of authenticity
-- Verification that releases come from this repository
-- Protection against supply chain attacks
+- Verification that a file was built by this repository's release run
 - Certificate transparency
-
-**Workflow**: `.github/workflows/release.yml`
 
 **How to verify a release**:
 
 ```bash
-# Install cosign
-brew install cosign  # macOS
-# or download from https://github.com/sigstore/cosign/releases
-
-# Download release artifacts
-wget https://github.com/ByronWilliamsCPA/rag-processor/releases/download/v1.0.0/package.whl
-wget https://github.com/ByronWilliamsCPA/rag-processor/releases/download/v1.0.0/package.whl.sig
-wget https://github.com/ByronWilliamsCPA/rag-processor/releases/download/v1.0.0/package.whl.pem
-
-# Verify signature
-cosign verify-blob \
-  --certificate package.whl.pem \
-  --signature package.whl.sig \
-  --certificate-identity-regexp="https://github.com/ByronWilliamsCPA/rag-processor" \
-  --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
-  package.whl
+# Download a release file and its bundle from the release page into one folder, then:
+uvx sigstore verify github FILE \
+  --repository ByronWilliamsCPA/rag-processor \
+  --cert-identity "https://github.com/ByronWilliamsCPA/.github/.github/workflows/python-release.yml@SHA"
 ```
+
+`SHA` is the commit that `release.yml` pinned the organization workflow to at the released tag. The signing
+certificate names that workflow, not one in this repository.
 
 ### 2. SLSA Provenance 🔗
 
-[SLSA (Supply-chain Levels for Software Artifacts)](https://slsa.dev/) Level 3 provenance attestations are generated for all releases.
-
-**What it provides:**
-
-- Build environment details
-- Source repository verification
-- Complete build reproducibility metadata
-- Independent verification of the build process
-
-**Workflow**: `.github/workflows/release.yml` (provenance job)
+`.github/workflows/slsa-provenance.yml` is meant to attach [SLSA](https://slsa.dev/) Level 3 provenance,
+`multiple.intoto.jsonl`, to a release. Not every release has it: check for the file before relying on it.
 
 **How to verify provenance**:
 
 ```bash
-# Download provenance file
-wget https://github.com/ByronWilliamsCPA/rag-processor/releases/download/v1.0.0/attestation.intoto.jsonl
-
-# Verify with slsa-verifier
-slsa-verifier verify-artifact package.whl \
-  --provenance-path attestation.intoto.jsonl \
+slsa-verifier verify-artifact FILE \
+  --provenance-path multiple.intoto.jsonl \
   --source-uri github.com/ByronWilliamsCPA/rag-processor
 ```
 
@@ -290,24 +268,9 @@ The template meets 44/46 passing-level criteria:
 
 ### Release Process
 
-1. **Tag Release**:
-
-   ```bash
-   git tag -a v1.0.0 -m "Release 1.0.0"
-   git push origin v1.0.0
-   ```
-
-2. **Automated Actions**:
-   - Build distribution packages
-   - Sign with Cosign
-   - Generate SLSA provenance
-   - Create GitHub release
-   - Upload signed artifacts
-
-3. **Verification**:
-   - Check GitHub Security tab for attestations
-   - Verify signatures locally (see above)
-   - Review SLSA provenance
+Releases are not tagged by hand. When CI passes on `main`, `release.yml` runs semantic-release, which works out the next
+version from the conventional commit messages. If there is something to release, it creates the tag and the GitHub
+release with the built files and their Sigstore bundles. `slsa-provenance.yml` runs afterwards.
 
 ### Security Issue Response
 

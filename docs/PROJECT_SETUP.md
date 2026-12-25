@@ -307,7 +307,7 @@ The OpenSSF Best Practices badge requires manual project registration:
 
 1. **Register your project**: Visit [https://www.bestpractices.dev/en](https://www.bestpractices.dev/en)
 2. **Click "Get Your Badge Now"**
-3. **Enter your repository URL**: `https://github.com/ByronWilliamsCPA/rag_processor`
+3. **Enter your repository URL**: `https://github.com/ByronWilliamsCPA/rag-processor`
 4. **Complete the questionnaire** answering questions about your project's security practices
 5. **Get your badge ID** (e.g., `12345`)
 6. **Add the badge to your README**:
@@ -329,7 +329,7 @@ The OpenSSF Best Practices badge requires manual project registration:
 
 1. **Sign up/Login**: Visit [https://sonarcloud.io](https://sonarcloud.io) and authenticate with GitHub
 2. **Import your repository**
-3. **Get your project key**: Should be `ByronWilliamsCPA_rag_processor`
+3. **Get your project key**: Should be `ByronWilliamsCPA_rag-processor`
 4. **Create a token**: Account > Security > Generate Token
 5. **Add as GitHub secret**: Repository Settings > Secrets > `SONAR_TOKEN`
 
@@ -518,10 +518,10 @@ Your project uses REUSE for license management:
 
 ```bash
 # Check compliance
-reuse lint
+uvx reuse lint
 
 # Add license headers to new files
-reuse addheader --license MIT --copyright "Byron Williams" <file>
+uvx reuse annotate --license MIT --copyright "Byron Williams" <file>
 ```
 
 ---
@@ -530,16 +530,9 @@ reuse addheader --license MIT --copyright "Byron Williams" <file>
 
 ### Release Process
 
-1. **Update version** in `pyproject.toml`
-2. **Update CHANGELOG.md** with release notes
-3. **Create a tag**:
-
-   ```bash
-   git tag -a v1.0.0 -m "Release v1.0.0"
-   git push origin v1.0.0
-   ```
-
-4. **Create GitHub Release** from the tag
+Releases are automatic: when CI passes on `main`, `.github/workflows/release.yml` runs semantic-release, which works out
+the version from the conventional commit messages, tags it and creates the GitHub release. Do not set the version or
+create tags by hand. `CHANGELOG.md` is written by hand.
 
 ### Dependency Updates
 
@@ -552,7 +545,7 @@ This project enforces:
 - **80%+ test coverage** (enforced via pytest-cov)
 - **Zero linting errors** (enforced via Ruff)
 - **Type safety** (enforced via BasedPyright)
-- **Security scanning** (enforced via Bandit, Safety)
+- **Security scanning** (Bandit and pip-audit in CI)
 
 ### Project Structure
 

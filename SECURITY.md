@@ -38,7 +38,7 @@ FastAPI backend and React upload and status UI. Primary security concerns and mi
 | --- | --- |
 | **JWT validation** -- Cloudflare Access tokens verified via JWKS | `pyjwt` with JWKS URI; algorithm allow-list enforced; token claims validated on every request |
 | **File upload handling** -- PDF ingestion via `pdfplumber` and `python-magic` | File type read from the content before parsing; limits on file count and size; each PDF is classified in a child process with time and memory limits |
-| **SSRF** -- request parameters and outbound HTTP calls | Request parameters that point at private addresses or cloud metadata hosts are rejected; outbound calls go only to the services in `config/pipelines.yaml` and do not follow redirects |
+| **SSRF** -- request parameters and outbound HTTP calls | URLs in query parameters that point at private addresses or cloud metadata hosts are rejected; outbound calls go only to the services in `config/pipelines.yaml` and do not follow redirects |
 | **Redis/RQ job queue** -- deserialization of job payloads | RQ stores jobs with `pickle`, so write access to Redis means code execution in the worker: Redis needs a password and `docker-compose.prod.yml` does not publish it. The only job argument is a job ID |
 | **Supply-chain posture** | GitHub Actions pinned to full commit SHAs; Renovate for automated dependency updates; Sigstore-signed releases; org-level rulesets enforce required status checks and secret scanning |
 
