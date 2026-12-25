@@ -73,7 +73,7 @@ listed. Requests without an `Origin` header, such as from `curl`, are not affect
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `RAG_PROCESSOR_ENQUEUE_ENABLED` | Save uploads to Redis and queue them. Needs a running worker. Off: files are only stored, and the upload response says `"status": "stored"` and `"tracked": false` | `false` |
+| `RAG_PROCESSOR_ENQUEUE_ENABLED` | Save uploads to Redis and queue them. Needs a running worker | `false` |
 | `RAG_PROCESSOR_REDIS_HOST` | Redis host | `localhost` |
 | `RAG_PROCESSOR_REDIS_PORT` | Redis port | `6379` |
 | `RAG_PROCESSOR_REDIS_PASSWORD` | Redis password | empty |
@@ -82,6 +82,9 @@ listed. Requests without an `Origin` header, such as from `curl`, are not affect
 | `RAG_PROCESSOR_FILE_RETENTION_DAYS` | Delete the files and results of finished work this many days old, once its records have expired. Deleted files cannot be recovered. `0` keeps them | `0` |
 | `RAG_PROCESSOR_STALE_JOB_SWEEP_INTERVAL_SECONDS` | How often the API marks jobs failed whose worker died. At least `5` | `60` |
 | `RAG_PROCESSOR_READINESS_REQUIRE_REDIS` | Let `/health/ready` return 503 when Redis is down | `false` |
+
+With `RAG_PROCESSOR_ENQUEUE_ENABLED` off, uploads are only stored. The upload response then says
+`"status": "stored"` and `"tracked": false`.
 
 ### Uploads
 
