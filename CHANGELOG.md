@@ -140,6 +140,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **pipelines**: a request that times out is retried where that is safe.
 - **web**: upload errors and the API status box no longer show raw status codes.
 - **storage**: Redis bookkeeping for file cleanup and per-user batch lists no longer grows without limit.
+- **worker**: errors in workers are reported to Sentry, and one failure is reported once.
+- **worker**: a short Redis outage no longer crashes workers, and workers that ride out a long one are listed again.
+- **worker**: the job of a killed worker is marked `worker_lost` within minutes instead of hours.
 
 ### Security
 
@@ -175,6 +178,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   WebSocket URL.
 - **routing**: warnings from the PDF parser no longer write text from uploaded files to the logs.
 - **ingest**: oversized uploads are refused with 413 before being stored, unread when the length is declared.
+- **errors**: error reports no longer carry e-mail addresses or file names.
 
 ### Added
 
@@ -245,6 +249,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **results**: the batch ZIP contains `metadata.json` describing every file, without e-mail addresses.
 - **docs**: a user guide and a troubleshooting page for the web page (`docs/guides/user-guide.md`,
   `docs/guides/troubleshooting.md`).
+- **metrics**: Prometheus metrics at `GET /metrics` (requests, queue depth and wait, job outcomes, live workers),
+  not reachable through the frontend; `RAG_PROCESSOR_METRICS_ENABLED` turns it off.
+- **monitoring**: example Prometheus configuration, alert rules and a Grafana dashboard in `monitoring/`.
+- **docs**: an operations guide for backup, restore, restart behaviour, monitoring and each alert.
+- **worker**: a `--queues` option.
 
 ### Changed
 
@@ -286,6 +295,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   result requests are repeated after 60 s without an answer.
 - **pipelines**: a service's "file too large" answer is reported as `file_too_large` instead of `file_rejected`.
 - **web**: Retry is offered only for failures that a retry can overcome.
+- **compose**: two general workers and one high-priority worker now run (`WORKER_REPLICAS`,
+  `PRIORITY_WORKER_REPLICAS`), get 60 seconds to finish on stop, and no longer have a fixed container name.
+- **errors**: the image includes the Sentry SDK, and Compose passes the `SENTRY_` settings to the gateway and the
+  workers.
 
 ### Removed
 
