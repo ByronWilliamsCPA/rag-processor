@@ -399,7 +399,7 @@ Your project includes several GitHub Actions workflows:
 | OpenSSF Scorecard | `scorecard.yml` | Supply chain security assessment |
 | SBOM & Security Scan | `sbom.yml` | Software Bill of Materials generation |
 | Release | `release.yml` | Automated semantic versioning and releases |
-| Publish to PyPI | `publish-pypi.yml` | Package publishing to PyPI |
+| Publish to PyPI | `publish-pypi.yml` | Manual publishing, off by default |
 | Documentation | `docs.yml` | Build and deploy MkDocs |
 | REUSE Compliance | `reuse.yml` | License compliance checking |
 | SonarCloud | `sonarcloud.yml` | Code quality analysis |
@@ -417,7 +417,8 @@ Set these in Repository Settings > Secrets and variables > Actions:
 
 ### PyPI Trusted Publishing (Recommended)
 
-Instead of using API tokens, configure trusted publishing for enhanced security:
+Publishing is off. To turn it on, set the repository variable `PYPI_PUBLISH_ENABLED` to `true` and set
+`publish-to-pypi` in `release.yml`, which builds with the release version. Use trusted publishing instead of API tokens:
 
 1. Go to pypi.org and create or manage your project
 2. Navigate to "Publishing" settings

@@ -116,6 +116,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **version**: the health endpoints no longer report a hard-coded version 0.1.0.
 - **release**: SLSA provenance generation no longer fails after a release, is skipped when nothing was released, and
   is attached only to the release that holds the attested files.
+- **config**: settings read a `.env` file, as documented. Environment variables still take precedence.
+- **ci**: the FIPS workflow fails when the checker fails, and the checker no longer reports DES inside ordinary
+  identifiers while still reporting cipher words in names such as `EVP_des_ede3_cbc`.
+- **ci**: the pre-push Qlty hooks fail when Qlty fails, and the external link report in pull request validation runs
+  again.
+- **dev**: nox test, lint, docstring and validation sessions run on a clean checkout, `pytest -n auto` no longer
+  fails at random, `ruff format` no longer rewrites Markdown, and the front matter check passes on the whole docs
+  tree.
+- **api**: the OpenAPI document marks `/` as needing a Cloudflare Access token, matching the middleware.
+- **docs**: README, contributing, security, configuration, release verification instructions and `.env.example` now
+  describe what the code and workflows do.
 
 ### Security
 
@@ -199,6 +210,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RAG_PROCESSOR_JWKS_STALE_SECONDS`, and an `event_bridge` readiness check.
 - **ci**: a Frontend Checks job runs lint, format check, type check, tests with coverage thresholds, build, `npm
   audit` and a smoke test of the built image. The CI Gate requires it.
+- **api**: `scripts/export_openapi.py --check` reports an out-of-date `docs/api/openapi.json` with a diff, and the
+  test suite runs it.
+- **ci**: a "Full Test Suite" job runs every test with the 80% coverage floor on each change, and `CI Gate` requires
+  it.
+- **config**: `RAG_PROCESSOR_ENV_FILE` names the file that settings are read from; an empty value reads none.
 
 ### Changed
 
@@ -233,6 +249,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **ci**: the performance regression gate compares a steadier routing score, including a 200-page PDF, with a 25%
   threshold.
 - **release**: publishing to PyPI is manual only and needs the repository variable `PYPI_PUBLISH_ENABLED=true`.
+- **tests**: the coverage floor is no longer part of the pytest options (run `pytest --cov-fail-under=80` to enforce
+  it), and the `unit` and `integration` markers follow the test directory.
+- **ci**: pull request checks now fail on dead code and on broken links between documentation files.
 
 ### Removed
 
@@ -248,6 +267,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **release**: the `release-sign` workflow, which never ran. Release files are already signed with Sigstore by the
   release job.
 - **deps**: the unused `sqlalchemy` and `alembic` dependencies of the `api` extra.
+- **core**: the unused Redis cache module `rag_processor.core.cache`.
+- **config**: variables in `.env.example` that nothing reads, and the empty `security_tests` nox session.
 
 ### Removed (BREAKING)
 

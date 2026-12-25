@@ -120,7 +120,9 @@ Package publishing with:
 - SBOM generation
 - Signed releases
 
-**Triggers**: Release published, manual dispatch
+**Triggers**: Manual dispatch only, and it does nothing unless the repository variable `PYPI_PUBLISH_ENABLED` is
+`true`. Publishing is off: the project is not registered on PyPI. There is no release trigger, because releases are
+created with `GITHUB_TOKEN` and GitHub starts no workflow for events made with that token.
 
 ---
 
@@ -128,7 +130,8 @@ Package publishing with:
 **Calls**: `ByronWilliamsCPA/.github/.github/workflows/python-release.yml`, pinned to a commit
 
 Reads the commits since the last release and creates the tag and GitHub release. Publishing to PyPI is off
-(`publish-to-pypi: false`). Provenance and signing are separate workflows, `slsa-provenance.yml` and `release-sign.yml`.
+(`publish-to-pypi: false`). The release job signs the files it attaches (`.sigstore.json`); provenance is added by
+`slsa-provenance.yml`.
 
 **Triggers**: After CI succeeds on main, manual dispatch
 
