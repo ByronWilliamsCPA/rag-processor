@@ -87,6 +87,9 @@ _WITHHELD = "[withheld: it named a file]"
 # Starts every rendered traceback, in either log format.
 _TRACEBACK = "Traceback (most recent call last)"
 
+# Set on an exception once a report from a log line carries it.
+_REPORTED = "_rag_processor_reported"
+
 # Where the key=value pairs of a structured console line begin.
 _FIRST_PAIR = re.compile(r"(?<!\s)\s+[A-Za-z_]\w*=")
 
@@ -383,7 +386,37 @@ def _scrub_texts(event: Event, record: logging.LogRecord | None) -> None:
     data.pop("user", None)
 
 
-def scrub_event(event: Event, hint: Hint) -> Event:
+def _is_reported(hint: Hint) -> bool:
+    """Tell whether a log line has already reported this failure, and note it.
+
+    Code that catches an exception, logs it and raises it again, or answers with
+    an ``HTTPException``, would otherwise report one failure two or three times:
+    once per log line and once more by the web or queue integration.
+
+    Args:
+        hint (Hint): Context from the SDK.
+
+    Returns:
+        bool: True if the event repeats an earlier report.
+    """
+    raised = hint.get("exc_info")
+    if raised:
+        error = raised[1]
+        cause = None if error is None else error.__cause__
+        return getattr(error, _REPORTED, False) or getattr(cause, _REPORTED, False)
+    record = hint.get("log_record")
+    if record is None or _TRACEBACK not in record.getMessage():
+        return False
+    current = sys.exc_info()[1]
+    if current is None:
+        return False
+    if getattr(current, _REPORTED, False):
+        return True
+    setattr(current, _REPORTED, True)
+    return False
+
+
+def scrub_event(event: Event, hint: Hint) -> Event | None:
     """Reduce the data of an event and make it findable and readable.
 
     # #CRITICAL: Security: requests carry the Access JWT in a header or cookie
@@ -397,9 +430,12 @@ def scrub_event(event: Event, hint: Hint) -> Event:
         hint (Hint): Context from the SDK: the exception or the log record.
 
     Returns:
-        Event: The event without bodies, query strings, cookies, credentials,
-        e-mail addresses and file names.
+        Event | None: The event without bodies, query strings, cookies,
+        credentials, e-mail addresses and file names, or None to drop one that
+        repeats an earlier report.
     """
+    if _is_reported(hint):
+        return None
     request = event.get("request")
     if request is not None:
         safe = {

@@ -13,6 +13,7 @@ from uuid import uuid4
 import fakeredis
 import pytest
 import sentry_sdk
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from rq import Queue, SimpleWorker
 from sentry_sdk.transport import Transport
@@ -338,6 +339,61 @@ class TestWhatIsSent:
         _log_summary(text)
 
         assert time.perf_counter() - started < 2
+
+    def test_a_failure_logged_and_raised_again_is_reported_once(
+        self, monkeypatch: pytest.MonkeyPatch, transport: CapturingTransport
+    ) -> None:
+        """As for an upload that cannot be queued: two log lines and a 503."""
+        monkeypatch.setattr(settings, "cloudflare_enabled", False)
+        setup_logging(level="INFO", json_logs=False, include_timestamp=True)
+        assert init_sentry() is True
+        app = create_app()
+        log = get_logger("rag_processor.tests.chain")
+
+        def enqueue() -> None:
+            try:
+                msg = "queue gone"
+                raise ConnectionError(msg)
+            except ConnectionError:
+                log.exception("Failed to enqueue batch; rolling back")
+                raise
+
+        @app.get("/logged-twice")
+        async def logged_twice() -> None:
+            try:
+                enqueue()
+            except ConnectionError as exc:
+                log.exception("Failed to persist/enqueue batch")
+                raise HTTPException(503) from exc
+
+        response = TestClient(app).get("/logged-twice")
+        sentry_sdk.flush()
+
+        assert response.status_code == 503
+        (error,) = _errors(transport)
+        assert error["exception"]["values"][-1]["type"] == "ConnectionError"
+        assert "rolling back" in error["logentry"]["message"]
+
+    def test_a_refusal_whose_cause_nothing_logged_is_reported(
+        self, monkeypatch: pytest.MonkeyPatch, transport: CapturingTransport
+    ) -> None:
+        monkeypatch.setattr(settings, "cloudflare_enabled", False)
+        assert init_sentry() is True
+        app = create_app()
+
+        @app.get("/unlogged")
+        async def unlogged() -> None:
+            try:
+                msg = "queue gone"
+                raise ConnectionError(msg)
+            except ConnectionError as exc:
+                raise HTTPException(503) from exc
+
+        TestClient(app).get("/unlogged")
+        sentry_sdk.flush()
+
+        (error,) = _errors(transport)
+        assert error["exception"]["values"][-1]["type"] == "HTTPException"
 
     def test_registered_values_are_masked(self, transport: CapturingTransport) -> None:
         assert init_sentry() is True
