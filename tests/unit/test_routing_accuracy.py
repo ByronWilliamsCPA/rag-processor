@@ -26,14 +26,20 @@ DOC = Path(__file__).resolve().parents[2] / "docs" / "guides" / "routing-accurac
 KNOWN_FAILURES = {
     "slides with little text: one small photo",
     "slides with little text: a photo on each",
+    "slides with little text: own background on each",
+    "short documents: under a letterhead banner",
+    "picture cover, then text: front and back cover",
     "full-page photo inside: page 3 of 6",
     "full-page photo inside: last of 12",
     "text over a full-page background: poster headline",
     "scan with an invisible OCR layer: text under the image",
     "scan with a digital stamp: signing envelope line",
     "mixed, scans in the middle: one insert twice in 8",
+    "mixed, scans in the middle: searchable annex, 2 of 40",
     "mixed, scanned first page: letter before 6 pages",
     "mixed, scanned first page: letter before 1 page",
+    "mixed, pictures smaller than the page: receipts after a typed form",
+    "mixed, pictures smaller than the page: landscape scan appended",
 }
 
 

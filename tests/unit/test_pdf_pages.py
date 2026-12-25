@@ -277,43 +277,11 @@ class TestCroppedPage:
         assert result.classification == BORN_DIGITAL
 
 
-def _unmapped_font_pages(*pages: tuple[int, str]) -> bytes:
-    """Pages of glyphs from a font that does not say which characters they are.
-
-    Args:
-        pages: For each page, the number of such glyphs and ordinary text.
-    """
-    pdf = measure._Pdf()
-    descriptor = pdf.add(
-        b"<< /Type /FontDescriptor /FontName /AAAAAA+Own /Flags 4 "
-        b"/FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 "
-        b"/CapHeight 700 /StemV 80 >>"
-    )
-    descendant = pdf.add(
-        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /AAAAAA+Own "
-        b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> "
-        b"/FontDescriptor %d 0 R /DW 500 >>" % descriptor
-    )
-    font = pdf.add(
-        b"<< /Type /Font /Subtype /Type0 /BaseFont /AAAAAA+Own "
-        b"/Encoding /Identity-H /DescendantFonts [%d 0 R] >>" % descendant
-    )
-    resources = pdf.add(b"<< /Font << /F1 %d 0 R /F2 %d 0 R >> >>" % (pdf.font, font))
-    for glyphs, plain in pages:
-        codes = [f"{3 + index % 80:04X}" for index in range(glyphs)]
-        rows = ["".join(codes[at : at + 50]) for at in range(0, glyphs, 50)]
-        shown = " ".join(f"<{row}> Tj 0 -14 Td" for row in rows)
-        content = f"BT /F2 10 Tf 72 720 Td {shown} ET\n".encode()
-        content += measure._text(72, 80, [plain]) if plain else b""
-        pdf.page(content, resources=resources)
-    return pdf.build()
-
-
 class TestTextWithoutCharacters:
     """Glyphs that cannot be turned into characters cannot be extracted."""
 
     def test_document_in_such_a_font_needs_ocr(self) -> None:
-        result = _classify(_unmapped_font_pages((2000, ""), (2000, "")))
+        result = _classify(measure._unmapped_text([(2000, ""), (2000, "")]))
 
         assert result.classification == SCANNED
         assert result.details["chars_per_page"] < 100
@@ -321,13 +289,13 @@ class TestTextWithoutCharacters:
     def test_one_such_page_among_text_needs_ocr(self) -> None:
         prose = " ".join(measure._prose(_rng(), 1, 100))
 
-        result = _classify(_unmapped_font_pages((0, prose), (2000, "")))
+        result = _classify(measure._unmapped_text([(0, prose), (2000, "")]))
 
         assert result.classification == SCANNED
 
     def test_scarce_text_partly_in_such_a_font_needs_ocr(self) -> None:
         """A heading that cannot be read is all there is."""
-        result = _classify(_unmapped_font_pages((20, "")))
+        result = _classify(measure._unmapped_text([(20, "")]))
 
         assert result.classification == SCANNED
 
@@ -337,12 +305,12 @@ class TestTextWithoutCharacters:
         ids=["a-few-symbols", "fewer-than-the-rest"],
     )
     def test_symbols_beside_readable_text_do_not(self, glyphs: int, plain: str) -> None:
-        result = _classify(_unmapped_font_pages((glyphs, plain)))
+        result = _classify(measure._unmapped_text([(glyphs, plain)]))
 
         assert result.classification == BORN_DIGITAL
 
     def test_they_are_not_counted_as_characters(self) -> None:
-        content = _unmapped_font_pages((500, ""))
+        content = measure._unmapped_text([(500, "")])
 
         text = measure_text(io.BytesIO(content), max_pages=10)
 

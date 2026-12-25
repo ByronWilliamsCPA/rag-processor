@@ -477,15 +477,17 @@ class _Pdf:
         rotate: int = 0,
         resources: int | None = None,
         annotations: Sequence[int] = (),
+        crop: tuple[int, int, int, int] | None = None,
     ) -> None:
         if resources is None:
             resources = self.resources(xobjects)
         refs = " ".join(f"{ref} 0 R" for ref in annotations)
+        cropped = f"/CropBox [{' '.join(map(str, crop))}] " if crop else ""
         self._pages.append(
             self.add(
                 (
                     f"<< /Type /Page /Parent {self._tree} 0 R "
-                    f"/MediaBox [0 0 {size[0]} {size[1]}] /Rotate {rotate} "
+                    f"/MediaBox [0 0 {size[0]} {size[1]}] {cropped}/Rotate {rotate} "
                     f"/Contents {self.stream(content)} 0 R "
                     f"/Resources {resources} 0 R /Annots [{refs}] >>"
                 ).encode()
@@ -613,10 +615,15 @@ def _slides(
     pages: int,
     *,
     background: bool = False,
+    own_backgrounds: bool = False,
     logo: bool = False,
     pictures: str = "none",
 ) -> bytes:
-    """Slides of a few words. ``pictures`` is none, one (small) or each."""
+    """Slides of a few words. ``pictures`` is none, one (small) or each.
+
+    ``background`` is one picture behind every slide, as a theme draws it.
+    ``own_backgrounds`` puts a different full-slide picture behind each.
+    """
     pdf = _Pdf()
     shared: dict[str, int] = {}
     paint = b""
@@ -629,6 +636,9 @@ def _slides(
     for number in range(pages):
         xobjects = dict(shared)
         content = paint
+        if own_backgrounds:
+            xobjects["Own"] = pdf.image(_photo(rng, 480, 270))
+            content += _draw("Own", 0, 0, *SLIDE)
         if pictures == "each":
             xobjects["Pic"] = pdf.image(_photo(rng, 420, 320))
             content += _draw("Pic", 280, 20, 660, 400)
@@ -710,12 +720,30 @@ def _short_document(lines: Sequence[str], size: tuple[int, int] = LETTER) -> byt
     return pdf.build()
 
 
-def _picture_cover(rng: random.Random, text_pages: int) -> bytes:
+def _picture_cover(rng: random.Random, text_pages: int, *, back: bool = False) -> bytes:
+    """A picture, then text pages and, with ``back``, another picture at the end."""
     pdf = _Pdf()
-    cover = pdf.image(_photo(rng), jpeg=True)
-    pdf.page(_draw("Cover", 0, 0, *LETTER), xobjects={"Cover": cover})
+
+    def cover() -> None:
+        picture = pdf.image(_photo(rng), jpeg=True)
+        pdf.page(_draw("Cover", 0, 0, *LETTER), xobjects={"Cover": picture})
+
+    cover()
     for _ in range(text_pages):
         pdf.page(_text(72, 720, _prose(rng, 40)))
+    if back:
+        cover()
+    return pdf.build()
+
+
+def _letterhead(rng: random.Random) -> bytes:
+    """A note of one line under a banner picture."""
+    pdf = _Pdf()
+    banner = pdf.image(_photo(rng, 600, 120))
+    pdf.page(
+        _draw("Banner", 0, 672, 612, 120) + _text(72, 600, ["Please see attached."]),
+        xobjects={"Banner": banner},
+    )
     return pdf.build()
 
 
@@ -979,11 +1007,13 @@ def _mixed(
     *,
     shared_resources: bool = False,
     same_scan: bool = False,
+    overlay: str = "none",
 ) -> bytes:
     """Text pages, with the pages in ``scanned`` (from 1) replaced by scans.
 
     With ``same_scan`` they are one scanned page put in several times, so its
-    picture is stored once.
+    picture is stored once. ``overlay`` is what was added to each scan: none,
+    an OCR text layer (``ocr``) or a page number (``stamp``).
     """
     pdf = _Pdf()
     if same_scan:
@@ -996,13 +1026,86 @@ def _mixed(
     for number in range(1, pages + 1):
         if number in scanned:
             name = f"Im{number}"
+            content = _draw(name, 0, 0, *LETTER)
+            if overlay == "ocr":
+                content += _ocr_layer(rng)
+            elif overlay == "stamp":
+                content += _text(540, 20, [str(number)], size=8)
             pdf.page(
-                _draw(name, 0, 0, *LETTER),
+                content,
                 xobjects={name: images[name]},
                 resources=resources,
             )
         else:
             pdf.page(_text(72, 720, _prose(rng, 40)), resources=resources)
+    return pdf.build()
+
+
+def _cropped_scan_among_text(rng: random.Random, pages: int, at: int) -> bytes:
+    """Page ``at`` is a scan on a sheet twice its size, cropped to the scan."""
+    pdf = _Pdf()
+    for number in range(1, pages + 1):
+        if number == at:
+            pdf.page(
+                _draw("Im0", 306, 396, *LETTER),
+                xobjects={"Im0": pdf.image(_scan(rng))},
+                size=(LETTER[0] * 2, LETTER[1] * 2),
+                crop=(306, 396, 918, 1188),
+            )
+        else:
+            pdf.page(_text(72, 720, _prose(rng, 40)))
+    return pdf.build()
+
+
+def _receipts_after_form(rng: random.Random) -> bytes:
+    """A typed claim, then photographed receipts that do not fill their pages."""
+    pdf = _Pdf()
+    pdf.page(_text(72, 720, _prose(rng, 30)))
+    for _ in range(3):
+        receipt = pdf.image(_scan(rng))
+        pdf.page(_draw("Im0", 150, 150, 310, 520), xobjects={"Im0": receipt})
+    return pdf.build()
+
+
+def _landscape_scan_appended(rng: random.Random) -> bytes:
+    """A scanned sheet lying sideways, fitted onto the last upright page."""
+    pdf = _Pdf()
+    for _ in range(5):
+        pdf.page(_text(72, 720, _prose(rng, 40)))
+    sheet = pdf.image(_scan(rng).rotate(90, expand=True))
+    pdf.page(_draw("Im0", 0, 159, 612, 473), xobjects={"Im0": sheet})
+    return pdf.build()
+
+
+def _unmapped_text(pages: Sequence[tuple[int, str]]) -> bytes:
+    """Pages of glyphs from a font that does not say which characters they are.
+
+    Args:
+        pages: For each page, the number of such glyphs and ordinary text.
+    """
+    pdf = _Pdf()
+    descriptor = pdf.add(
+        b"<< /Type /FontDescriptor /FontName /AAAAAA+Own /Flags 4 "
+        b"/FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 "
+        b"/CapHeight 700 /StemV 80 >>"
+    )
+    descendant = pdf.add(
+        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /AAAAAA+Own "
+        b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> "
+        b"/FontDescriptor %d 0 R /DW 500 >>" % descriptor
+    )
+    font = pdf.add(
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /AAAAAA+Own "
+        b"/Encoding /Identity-H /DescendantFonts [%d 0 R] >>" % descendant
+    )
+    resources = pdf.add(b"<< /Font << /F1 %d 0 R /F2 %d 0 R >> >>" % (pdf.font, font))
+    for glyphs, plain in pages:
+        codes = [f"{3 + index % 80:04X}" for index in range(glyphs)]
+        rows = ["".join(codes[at : at + 50]) for at in range(0, glyphs, 50)]
+        shown = " ".join(f"<{row}> Tj 0 -14 Td" for row in rows)
+        content = f"BT /F2 10 Tf 72 720 Td {shown} ET\n".encode()
+        content += _text(72, 80, [plain]) if plain else b""
+        pdf.page(content, resources=resources)
     return pdf.build()
 
 
@@ -1163,6 +1266,10 @@ def _born_digital_classes() -> dict[str, list[_Build]]:
             ("small logo", partial(_slides, pages=10, logo=True)),
             ("one small photo", partial(_slides, pages=6, pictures="one")),
             ("a photo on each", partial(_slides, pages=6, pictures="each")),
+            (
+                "own background on each",
+                partial(_slides, pages=8, own_backgrounds=True),
+            ),
         ],
         "forms": [
             ("blank", lambda _: _blank_form()),
@@ -1173,11 +1280,13 @@ def _born_digital_classes() -> dict[str, list[_Build]]:
             ("one line", lambda _: _short_document(["Please see attached."])),
             ("title page", lambda _: _short_document(["Annual Report"])),
             ("receipt", lambda _: _short_document(receipt, (226, 400))),
+            ("under a letterhead banner", _letterhead),
         ],
         "picture cover, then text": [
             ("1 text page", partial(_picture_cover, text_pages=1)),
             ("4 text pages", partial(_picture_cover, text_pages=4)),
             ("29 text pages", partial(_picture_cover, text_pages=29)),
+            ("front and back cover", partial(_picture_cover, text_pages=6, back=True)),
         ],
         "full-page photo inside": [
             ("page 3 of 6", partial(_photo_inside, pages=6, at=3)),
@@ -1272,6 +1381,15 @@ def _ocr_classes() -> dict[str, list[_Build]]:
                 "one insert twice in 8",
                 partial(_mixed, pages=8, scanned=[4, 7], same_scan=True),
             ),
+            ("cropped page, 1 of 6", partial(_cropped_scan_among_text, pages=6, at=4)),
+            (
+                "stamped annex, 2 of 40",
+                partial(_mixed, pages=40, scanned=[11, 12], overlay="stamp"),
+            ),
+            (
+                "searchable annex, 2 of 40",
+                partial(_mixed, pages=40, scanned=[11, 12], overlay="ocr"),
+            ),
         ],
         "mixed, scans at the end": [
             ("signed last page of 9", partial(_mixed, pages=9, scanned=[9])),
@@ -1281,6 +1399,13 @@ def _ocr_classes() -> dict[str, list[_Build]]:
         "mixed, scanned first page": [
             ("letter before 6 pages", partial(_mixed, pages=7, scanned=[1])),
             ("letter before 1 page", partial(_mixed, pages=2, scanned=[1])),
+        ],
+        "mixed, pictures smaller than the page": [
+            ("receipts after a typed form", _receipts_after_form),
+            ("landscape scan appended", _landscape_scan_appended),
+        ],
+        "text in an unmapped font": [
+            ("4 pages", lambda _: _unmapped_text([(2000, "")] * 4)),
         ],
         "text drawn as outlines": [
             ("1 page", partial(_outlined_text, pages=1)),
