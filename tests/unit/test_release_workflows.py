@@ -23,8 +23,6 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 REPO = "repos/owner/project"
-RELEASED_SHA = "a" * 40
-OTHER_SHA = "b" * 40
 
 pytestmark = pytest.mark.skipif(
     shutil.which("bash") is None or shutil.which("jq") is None,
@@ -117,7 +115,6 @@ class TestSourceRun:
             f"{REPO}/actions/runs/42": {
                 "name": name,
                 "conclusion": "success",
-                "head_sha": RELEASED_SHA,
             },
             f"{REPO}/actions/runs/42/artifacts": {"artifacts": artifacts},
         }
@@ -130,11 +127,7 @@ class TestSourceRun:
         )
 
         assert result.returncode == 0
-        assert result.outputs == {
-            "released": "true",
-            "run_id": "42",
-            "head_sha": RELEASED_SHA,
-        }
+        assert result.outputs == {"released": "true", "run_id": "42"}
 
     @pytest.mark.parametrize(
         "artifacts", [[], [{"name": "release-dist", "expired": True}]]
@@ -162,6 +155,28 @@ class TestSourceRun:
         assert result.returncode == 1
         assert "released" not in result.outputs
 
+    def test_a_manual_run_takes_its_input_over_the_trigger(self, run_step) -> None:
+        result = run_step(
+            "Resolve source run id",
+            {"DISPATCH_RUN_ID": "42", "TRIGGER_RUN_ID": "7"},
+            self.responses([{"name": "release-dist", "expired": False}]),
+        )
+
+        assert result.outputs == {"released": "true", "run_id": "42"}
+
+    @pytest.mark.parametrize("dispatch", ["", "42; echo released=true", "latest"])
+    def test_a_manual_run_without_a_usable_id_fails(
+        self, run_step, dispatch: str
+    ) -> None:
+        result = run_step(
+            "Resolve source run id",
+            {"DISPATCH_RUN_ID": dispatch, "TRIGGER_RUN_ID": ""},
+            self.responses([{"name": "release-dist", "expired": False}]),
+        )
+
+        assert result.returncode == 1
+        assert result.outputs == {}
+
     def test_nothing_later_runs_without_a_release(self) -> None:
         jobs = _workflow("slsa-provenance.yml")["jobs"]
         steps = jobs["hash"]["steps"]
@@ -181,6 +196,10 @@ class TestReleaseTag:
         "pkg-1.1.0-py3-none-any.whl": b"wheel",
         "pkg-1.1.0.tar.gz": b"sdist",
     }
+    NEWER: ClassVar[dict[str, bytes]] = {
+        "pkg-1.2.0-py3-none-any.whl": b"newer wheel",
+        "pkg-1.2.0.tar.gz": b"newer sdist",
+    }
 
     @pytest.fixture(autouse=True)
     def dist(self, tmp_path: Path) -> None:
@@ -189,74 +208,82 @@ class TestReleaseTag:
             (tmp_path / "dist" / name).write_bytes(content)
 
     @classmethod
-    def release(cls, files: dict[str, bytes] | None = None) -> dict[str, Any]:
+    def release(
+        cls, tag: str, files: dict[str, bytes] | None = None
+    ) -> dict[str, Any]:
         published = cls.FILES if files is None else files
         assets = [
             {"name": name, "digest": f"sha256:{hashlib.sha256(content).hexdigest()}"}
             for name, content in published.items()
         ]
-        return {"assets": [*assets, {"name": "sbom.json", "digest": "sha256:0"}]}
+        extra = {"name": "sbom.json", "digest": "sha256:0"}
+        return {"tag_name": tag, "assets": [*assets, extra]}
 
-    @staticmethod
-    def tags(*tags: tuple[str, str]) -> dict[str, Any]:
-        entries = [{"name": name, "commit": {"sha": sha}} for name, sha in tags]
-        return {f"{REPO}/tags?per_page=100": entries}
-
-    def resolve(self, run_step, responses: dict[str, Any]) -> StepResult:
-        return run_step("Resolve release tag", {"HEAD_SHA": RELEASED_SHA}, responses)
-
-    def test_takes_the_release_on_the_commit_not_the_latest_one(self, run_step) -> None:
-        result = self.resolve(
-            run_step,
-            {
-                **self.tags(("v1.2.0", OTHER_SHA), ("v1.1.0", RELEASED_SHA)),
-                f"{REPO}/releases/tags/v1.2.0": self.release(),
-                f"{REPO}/releases/tags/v1.1.0": self.release(),
-            },
+    def resolve(self, run_step, *releases: dict[str, Any]) -> StepResult:
+        # Releases are listed newest first. The step is given no commit: a
+        # "workflow_run" run's head commit is whatever main held when it started.
+        return run_step(
+            "Resolve release tag",
+            {},
+            {f"{REPO}/releases?per_page=100": list(releases)},
         )
 
-        assert result.returncode == 0
-        assert result.outputs == {"tag": "v1.1.0"}
-
-    def test_passes_over_tags_on_the_commit_that_do_not_hold_the_files(
+    def test_takes_the_release_with_the_files_not_the_latest_one(
         self, run_step
     ) -> None:
         result = self.resolve(
             run_step,
-            {
-                **self.tags(
-                    ("nightly", RELEASED_SHA),
-                    ("v1.1.0-rc.1", RELEASED_SHA),
-                    ("v1.1.0", RELEASED_SHA),
-                ),
-                # "nightly" has no release at all.
-                f"{REPO}/releases/tags/v1.1.0-rc.1": self.release(
-                    {"pkg-1.1.0rc1-py3-none-any.whl": b"wheel"}
-                ),
-                f"{REPO}/releases/tags/v1.1.0": self.release(),
-            },
+            self.release("v1.2.0", self.NEWER),
+            self.release("v1.1.0"),
         )
 
         assert result.returncode == 0
         assert result.outputs == {"tag": "v1.1.0"}
 
-    @pytest.mark.parametrize(
-        ("tag_sha", "published"),
-        [
-            (OTHER_SHA, None),
-            (RELEASED_SHA, {"pkg-1.1.0-py3-none-any.whl": b"rebuilt"}),
-        ],
-        ids=["no tag on the commit", "release holds different bytes"],
-    )
-    def test_refuses_when_no_release_matches(
-        self, run_step, tag_sha: str, published: dict[str, bytes] | None
-    ) -> None:
+    def test_passes_over_a_prerelease_of_the_same_version(self, run_step) -> None:
         result = self.resolve(
             run_step,
-            {
-                **self.tags(("v1.1.0", tag_sha)),
-                f"{REPO}/releases/tags/v1.1.0": self.release(published),
-            },
+            self.release("v1.1.0-rc.1", {"pkg-1.1.0rc1-py3-none-any.whl": b"rc"}),
+            self.release("v1.1.0"),
+        )
+
+        assert result.outputs == {"tag": "v1.1.0"}
+
+    def test_finds_a_release_whose_tag_has_a_suffix(
+        self, run_step, tmp_path: Path
+    ) -> None:
+        # The wheel spells the version differently from the tag.
+        files = {
+            "pkg-1.3.0rc1-py3-none-any.whl": b"rc wheel",
+            "pkg-1.3.0rc1.tar.gz": b"rc sdist",
+        }
+        for path in (tmp_path / "dist").iterdir():
+            path.unlink()
+        for name, content in files.items():
+            (tmp_path / "dist" / name).write_bytes(content)
+
+        result = self.resolve(
+            run_step,
+            self.release("v1.3.0-rc.1", files),
+            self.release("v1.1.0"),
+        )
+
+        assert result.outputs == {"tag": "v1.3.0-rc.1"}
+
+    @pytest.mark.parametrize(
+        "published",
+        [
+            [],
+            [{"pkg-1.1.0-py3-none-any.whl": b"wheel", "pkg-1.1.0.tar.gz": b"other"}],
+            [{"pkg-1.1.0-py3-none-any.whl": b"wheel"}],
+        ],
+        ids=["no release", "release holds different bytes", "release lacks a file"],
+    )
+    def test_refuses_when_no_release_matches(
+        self, run_step, published: list[dict[str, bytes]]
+    ) -> None:
+        result = self.resolve(
+            run_step, *(self.release("v1.1.0", files) for files in published)
         )
 
         assert result.returncode == 1
@@ -291,6 +318,13 @@ def test_publishing_is_manual_and_switched_off_by_default() -> None:
     assert (
         _workflow("release.yml")["jobs"]["release"]["with"]["publish-to-pypi"] is False
     )
+
+
+def test_the_test_index_choice_is_passed_as_a_boolean() -> None:
+    # github.event.inputs holds strings, and "false" is a true one.
+    job = _workflow("publish-pypi.yml")["jobs"]["publish"]
+
+    assert job["with"]["test-pypi"] == "${{ inputs.test-pypi }}"
 
 
 def test_no_workflow_waits_for_an_event_the_release_job_cannot_raise() -> None:

@@ -100,7 +100,6 @@ jobs:
             echo "::error::Run $RUN_ID conclusion is '$RUN_CONCLUSION', not 'success'; refusing to attest"
             exit 1
           fi
-          HEAD_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" --jq '.head_sha')
           # Most runs release nothing. They succeed too, but upload no artifact.
           ARTIFACTS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
             --jq '[.artifacts[] | select(.name == "release-dist" and (.expired | not))] | length')
@@ -112,7 +111,6 @@ jobs:
             echo "released=true" >> "$GITHUB_OUTPUT"
           fi
           echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
-          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Download release-dist artifact
         if: steps.source_run.outputs.released == 'true'
@@ -138,28 +136,29 @@ jobs:
         id: tag
         if: steps.source_run.outputs.released == 'true'
         env:
-          HEAD_SHA: ${{ steps.source_run.outputs.head_sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Semantic Release tags the commit its run was started for. Of the tags
-          # on that commit, take the one whose release holds exactly the files
-          # that were downloaded. There is no fallback to the latest release:
-          # provenance on the wrong release fails verification for its files.
-          TAGS=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/tags?per_page=100" \
-            | jq -r --arg sha "${HEAD_SHA}" '.[] | select(.commit.sha == $sha) | .name')
-          FILES=$(cd dist && sha256sum -- *.whl *.tar.gz | awk '{print $2 " sha256:" $1}' | sort)
-          for TAG in $TAGS; do
-            # A tag without a release is not the one.
-            ASSETS=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" \
-              --jq '.assets[] | "\(.name) \(.digest)"') || continue
-            if [ -z "$(comm -23 <(printf '%s\n' "$FILES") <(printf '%s\n' "$ASSETS" | sort))" ]; then
-              echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done
-          echo "::error::No release on commit ${HEAD_SHA} holds the downloaded dist files; refusing to attest"
-          exit 1
+          # Take the release that holds exactly the files that were downloaded.
+          # The run's head commit does not name it: a run started by
+          # "workflow_run" reports the default branch's latest commit, which is
+          # not the commit it built and tagged when another merge landed first.
+          # There is no fallback to the latest release: provenance on the wrong
+          # release fails verification for its files.
+          # #ASSUME: External Resources: the release is among the newest 100.
+          # Older runs no longer have their artifact.
+          # #VERIFY: the step fails, and attaches nothing, when none matches.
+          FILES=$(cd dist && sha256sum -- *.whl *.tar.gz | awk '{print $2 " sha256:" $1}')
+          TAG=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            | jq -r --arg files "$FILES" '
+                ($files | split("\n")) as $wanted
+                | map(select($wanted - [.assets[] | "\(.name) \(.digest)"] == []))
+                | .[0].tag_name // empty')
+          if [ -z "$TAG" ]; then
+            echo "::error::No release holds the downloaded dist files; refusing to attest"
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Generate SHA256 hashes
         id: hashes
