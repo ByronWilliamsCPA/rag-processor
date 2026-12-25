@@ -363,6 +363,68 @@ class TestRemoveExpiredFiles:
         assert retention.remove_expired_files() == 1
 
 
+class TestBookkeeping:
+    """What the cleanup itself keeps in Redis."""
+
+    def test_stays_the_same_size_however_much_work_passes_through(
+        self, roots: tuple[Path, Path], store: RedisStore
+    ) -> None:
+        uploads, results = roots
+        sizes = []
+        for _ in range(5):
+            batch = _batch(store, files=2)
+            done = _job(store, batch)
+            # A failed job leaves no result folder
+            _job(store, batch, JobStatus.FAILED)
+            _folder(uploads, str(batch.batch_id))
+            _folder(results, str(done.trace_id))
+            retention.remove_expired_files()
+            _expire_records(store)
+            retention.remove_expired_files()
+            retention.prune_batch_lists()
+            sizes.append(
+                (
+                    store._redis.scard("files:finished"),
+                    store._redis.zcard("user_batches:user@example.com"),
+                )
+            )
+
+        assert sizes == [(0, 0)] * 5
+        assert list(uploads.iterdir()) == list(results.iterdir()) == []
+
+    def test_a_folder_removed_by_hand_is_forgotten(
+        self, roots: tuple[Path, Path], store: RedisStore
+    ) -> None:
+        uploads, _ = roots
+        kept = _folder(uploads, age_days=1)
+        store._redis.sadd("files:finished", kept.name, str(uuid4()))
+
+        retention.remove_expired_files()
+
+        assert store.finished_folders() == {kept.name}
+
+    def test_nothing_is_forgotten_while_a_directory_is_missing(
+        self, roots: tuple[Path, Path], store: RedisStore
+    ) -> None:
+        _, results = roots
+        results.rmdir()
+        name = str(uuid4())
+        store._redis.sadd("files:finished", name)
+
+        retention.remove_expired_files()
+
+        assert store.finished_folders() == {name}
+
+    def test_only_expired_batches_leave_the_lists(self, store: RedisStore) -> None:
+        expired, kept = _batch(store), _batch(store)
+        store._redis.delete(f"batch:{expired.batch_id}")
+
+        assert retention.prune_batch_lists() == 1
+
+        listed = store._redis.zrange("user_batches:user@example.com", 0, -1)
+        assert listed == [str(kept.batch_id)]
+
+
 class TestScheduledCleanup:
     """The gateway's housekeeping loop."""
 
@@ -383,6 +445,7 @@ class TestScheduledCleanup:
 
             with (
                 patch.object(sweeper, "fail_stale_jobs", side_effect=sweep),
+                patch.object(sweeper, "prune_batch_lists", return_value=2) as prune,
                 patch.object(
                     sweeper, "remove_expired_files", side_effect=OSError("disk")
                 ) as cleanup,
@@ -391,6 +454,7 @@ class TestScheduledCleanup:
                 task.start()
                 await asyncio.wait_for(enough.wait(), timeout=5)
                 await task.stop()
+            assert prune.call_count == 1
             return sweeps, cleanup.call_count
 
         sweeps, cleanups = asyncio.run(run())

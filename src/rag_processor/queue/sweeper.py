@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 from redis.exceptions import RedisError
 
 from rag_processor.queue.jobs import fail_stale_jobs
-from rag_processor.queue.retention import remove_expired_files
+from rag_processor.queue.retention import prune_batch_lists, remove_expired_files
 from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -26,7 +26,7 @@ CLEANUP_INTERVAL_SECONDS = 3600
 
 
 class StaleJobSweeper:
-    """Runs :func:`fail_stale_jobs` on a fixed interval, and hourly file removal.
+    """Runs :func:`fail_stale_jobs` on a fixed interval, and an hourly cleanup.
 
     Args:
         interval_seconds (float): Seconds between runs.
@@ -61,10 +61,21 @@ class StaleJobSweeper:
                 await self._attempt(
                     remove_expired_files, "File cleanup", "Deleted expired files"
                 )
+                await self._attempt(
+                    prune_batch_lists,
+                    "Batch list cleanup",
+                    "Removed expired batches from batch lists",
+                    routine=True,
+                )
             await asyncio.sleep(self._interval)
 
     async def _attempt(
-        self, task: Callable[[], int], name: str, done_message: str
+        self,
+        task: Callable[[], int],
+        name: str,
+        done_message: str,
+        *,
+        routine: bool = False,
     ) -> None:
         """Run one housekeeping task off the event loop and report on it.
 
@@ -72,6 +83,8 @@ class StaleJobSweeper:
             task (Callable[[], int]): Returns how many things it dealt with.
             name (str): What to call the task if it fails.
             done_message (str): What to log if it dealt with anything.
+            routine (bool): Whether dealing with something is nothing to warn
+                about.
         """
         try:
             count = await asyncio.to_thread(task)
@@ -82,4 +95,5 @@ class StaleJobSweeper:
             logger.exception("Housekeeping hit an unexpected error", task=name)
         else:
             if count:
-                logger.warning(done_message, count=count)
+                log = logger.info if routine else logger.warning
+                log(done_message, count=count)

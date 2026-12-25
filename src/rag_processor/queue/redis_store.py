@@ -675,13 +675,40 @@ class RedisStore:
         """
         return self._members(FINISHED_FOLDERS_KEY)
 
-    def forget_folder(self, name: str) -> None:
-        """Drop a deleted folder from the finished ones.
+    def forget_folders(self, *names: str) -> None:
+        """Drop folders that no longer exist from the finished ones.
 
         Args:
-            name (str): Folder name.
+            *names (str): Folder names.
         """
-        self._redis.srem(FINISHED_FOLDERS_KEY, name)
+        if names:
+            self._redis.srem(FINISHED_FOLDERS_KEY, *names)
+
+    def prune_batch_lists(self) -> int:
+        """Remove expired batches from every user's list of batches.
+
+        A list lives as long as its user uploads, so without this it keeps the
+        entries of expired batches until the user looks at it.
+
+        Returns:
+            int: Number of entries removed.
+        """
+        removed = 0
+        for index in self._redis.scan_iter(match=f"{USER_BATCHES_KEY_PREFIX}*"):
+            batch_ids = cast("list[str]", self._redis.zrevrange(index, 0, -1))
+            pipe = self._redis.pipeline(transaction=False)
+            for batch_id in batch_ids:
+                pipe.exists(f"{BATCH_KEY_PREFIX}{batch_id}")
+            # A batch is written before it is listed, so a missing one is gone
+            gone = [
+                batch_id
+                for batch_id, found in zip(batch_ids, pipe.execute(), strict=True)
+                if not found
+            ]
+            if gone:
+                self._redis.zrem(index, *gone)
+                removed += len(gone)
+        return removed
 
     def get_batches_by_email(self, email: str) -> list[Batch]:
         """List the batches that were uploaded under an email address.
