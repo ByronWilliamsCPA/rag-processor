@@ -114,6 +114,9 @@ for path in /api/v1/user/me /health /health/live /ws/batch/1; do
   expect_security_headers "$path without a backend"
 done
 
+# Once without a backend, when nginx writes an error, and again with one below.
+expect_status 502 "$(request '/ws/batch/1?token=smoke-secret-token')" "/ws with a query"
+
 echo "nginx finds a backend that starts later"
 docker run --detach --name "${prefix}-app" --network "$prefix" --network-alias app \
   --volume "${here}/stub-backend.mjs:/stub-backend.mjs:ro" \
@@ -158,5 +161,13 @@ expect_status 101 "$(request /ws/batch/1 --http1.1 \
   --header 'Sec-WebSocket-Version: 13' \
   --header 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' 2>/dev/null)" "/ws"
 expect_header x-seen-url /ws/batch/1 "/ws"
+
+echo "Query strings stay out of the logs"
+expect_status 200 "$(request '/api/v1/user/me?token=smoke-secret-token')" "a query"
+docker logs "${prefix}-web" >"${work}/log" 2>&1
+grep -q '/ws/batch/1' "${work}/log" || fail "the log does not name the WebSocket path"
+if grep -q 'smoke-secret-token' "${work}/log"; then
+  fail "a query string reached the log"
+fi
 
 echo "Frontend image smoke test passed"
