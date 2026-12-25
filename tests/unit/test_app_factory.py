@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -120,11 +121,13 @@ class TestStartupValidation:
         assert self.start() == 200
         assert "RAG_PROCESSOR_RATE_LIMIT_TRUSTED_PROXIES" in caplog.text
 
-    def test_importing_the_app_needs_no_configuration(self) -> None:
+    def test_importing_the_app_needs_no_configuration(self, tmp_path: Path) -> None:
         """Tools such as the OpenAPI export import the app without starting it."""
         result = subprocess.run(
             [sys.executable, "-c", "import rag_processor.main"],
             env={"PATH": "/usr/bin", "RAG_PROCESSOR_ENVIRONMENT": "production"},
+            # An empty folder: the settings also read .env from the working folder.
+            cwd=tmp_path,
             capture_output=True,
             text=True,
             check=False,

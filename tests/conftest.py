@@ -2,12 +2,15 @@
 
 This module provides:
 - Test fixture paths and directories
-- Pytest markers for test categorization
+- Pytest markers for test categorization, applied by test directory
+- Isolation from a developer's local .env file
 - Shared fixtures for common test resources
 - Temporary directory management
 """
 
+import contextlib
 import os
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
@@ -33,12 +36,22 @@ os.environ.setdefault(
     '"http://127.0.0.1:3000","http://frontend:3000"]',
 )
 
+# #CRITICAL: Data Integrity: Settings reads `.env` from the working directory, and
+# importing the module builds the global `settings`. A developer's .env must not
+# change what the tests see, or break the import with an invalid value.
+# #VERIFY: import from an empty directory, then switch the file off for every
+# Settings() a test builds. Must run before anything else imports the app.
+with tempfile.TemporaryDirectory() as _empty_dir, contextlib.chdir(_empty_dir):
+    from rag_processor.core.config import Settings
+Settings.model_config["env_file"] = None
+
 # ============================================================================
 # Test Fixture Paths
 # ============================================================================
 
 # Root paths
 PROJECT_ROOT = Path(__file__).parent.parent
+TESTS_DIR = Path(__file__).parent
 FIXTURES_DIR = PROJECT_ROOT / "data" / "test_fixtures"
 BENCHMARKS_DIR = PROJECT_ROOT / "data" / "benchmarks"
 
@@ -96,6 +109,22 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "regression: Regression tests for previously fixed bugs",
     )
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Mark every test with the name of its tier: `unit` or `integration`.
+
+    Runs before pytest applies `-m`, so `-m unit` selects all of tests/unit and not
+    only the tests that carry the marker by hand.
+
+    Args:
+        items (list[pytest.Item]): The collected tests, changed in place.
+    """
+    for item in items:
+        for tier in ("unit", "integration"):
+            if item.path.is_relative_to(TESTS_DIR / tier):
+                item.add_marker(tier)
 
 
 # ============================================================================

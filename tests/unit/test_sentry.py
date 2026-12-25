@@ -22,6 +22,7 @@ from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
     from sentry_sdk.envelope import Envelope
 
@@ -68,7 +69,7 @@ class TestWithoutDsn:
         assert init_sentry() is False
         assert not sentry_sdk.get_client().is_active()
 
-    def test_the_sdk_is_not_even_imported(self) -> None:
+    def test_the_sdk_is_not_even_imported(self, tmp_path: Path) -> None:
         result = subprocess.run(
             [
                 sys.executable,
@@ -76,6 +77,8 @@ class TestWithoutDsn:
                 "import sys, rag_processor.main; sys.exit('sentry_sdk' in sys.modules)",
             ],
             env={"PATH": "/usr/bin"},
+            # An empty folder: the settings also read .env from the working folder.
+            cwd=tmp_path,
             capture_output=True,
             text=True,
             check=False,
