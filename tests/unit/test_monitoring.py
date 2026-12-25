@@ -18,6 +18,7 @@ from prometheus_client.parser import text_string_to_metric_families
 from rag_processor import metrics
 from rag_processor.core.config import settings
 from rag_processor.main import create_app
+from rag_processor.queue import roster
 
 MONITORING = Path(__file__).resolve().parents[2] / "monitoring"
 DASHBOARD = MONITORING / "grafana" / "rag-processor-dashboard.json"
@@ -57,6 +58,7 @@ def served(tmp_path_factory: pytest.TempPathFactory) -> set[str]:
     """Every sample name a gateway with a queue and some traffic serves."""
     text = fakeredis.FakeRedis(decode_responses=True)
     data = str(tmp_path_factory.mktemp("data"))
+    roster.sign_on(text, roster.Member("high", "box", 1))
     with (
         patch.object(settings, "enqueue_enabled", new=True),
         patch.object(settings, "upload_dir", new=data),

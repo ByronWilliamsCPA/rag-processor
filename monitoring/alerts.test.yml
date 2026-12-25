@@ -34,3 +34,30 @@ tests:
               directory: uploads
             exp_annotations:
               summary: "Only 5% of the disk for uploads is free."
+
+  - name: One of several workers stops
+    interval: 1m
+    input_series:
+      # The priority worker is gone from minute 3 on; general workers carry on.
+      - series: 'rag_processor_workers_lost{queues="high", instance="a", job="rag-processor"}'
+        values: "0x2 1x20"
+      - series: 'rag_processor_workers_lost{queues="high,default,low", instance="a", job="rag-processor"}'
+        values: "0x23"
+      - series: 'rag_processor_queue_workers{queue="high", instance="a", job="rag-processor"}'
+        values: "3x2 2x20"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: RagProcessorWorkerLost
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: RagProcessorWorkerLost
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              queues: high
+            exp_annotations:
+              summary: "1 worker(s) for the queues high stopped without being told to."
+      # The older alert stays quiet, because the queue still has workers.
+      - eval_time: 20m
+        alertname: RagProcessorQueueHasNoWorker
+        exp_alerts: []

@@ -31,7 +31,7 @@ from rag_processor.middleware import correlation
 from rag_processor.models.batch import Batch
 from rag_processor.models.job import Job
 from rag_processor.queue import jobs as jobs_module
-from rag_processor.queue import worker
+from rag_processor.queue import roster, worker
 from rag_processor.queue.redis_store import RedisStore
 from rag_processor.utils.logging import get_logger, setup_logging
 
@@ -275,6 +275,25 @@ class TestWhatIsSent:
         sent = json.dumps(transport.sent)
         assert "Jane" not in sent
         assert "j@d.eu" not in sent
+
+    def test_a_lost_worker_is_one_report_that_names_its_queues(
+        self, monkeypatch: pytest.MonkeyPatch, transport: CapturingTransport
+    ) -> None:
+        assert init_sentry("api") is True
+        text = fakeredis.FakeRedis(decode_responses=True)
+        text.zadd(roster.ROSTER_KEY, {"high,default,low@4f1c2a9b:1": 0})
+        monkeypatch.setattr(roster, "get_redis_client", lambda **_: text)
+        times = iter([0.0, 1000.0])
+        report = roster.LostWorkerReporter(clock=lambda: next(times))
+
+        report()
+        report()
+        sentry_sdk.flush()
+
+        (event,) = transport.sent
+        message = event["logentry"]["message"]
+        assert "A worker stopped and did not come back" in message
+        assert message.endswith("queues=high,default,low")
 
     @pytest.mark.parametrize(
         ("message", "expected"),

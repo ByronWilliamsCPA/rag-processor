@@ -45,6 +45,17 @@ groups:
         annotations:
           summary: "No worker takes jobs from the {{ $labels.queue }} queue."
 
+      # A worker signs off when told to stop, so scaling down does not fire this.
+      - alert: RagProcessorWorkerLost
+        expr: max by (queues) (rag_processor_workers_lost) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: >-
+            {{ $value }} worker(s) for the queues {{ $labels.queues }} stopped
+            without being told to.
+
       - alert: RagProcessorQueueBacklog
         expr: max by (queue) (rag_processor_queue_oldest_job_age_seconds) > 900
         for: 5m

@@ -453,6 +453,41 @@
           "legendFormat": "{{directory}}"
         }
       ]
+    },
+    {
+      "id": 13,
+      "type": "stat",
+      "title": "Lost workers",
+      "description": "Workers that stopped without being told to.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 32
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (queues) (rag_processor_workers_lost)",
+          "legendFormat": "{{queues}}"
+        }
+      ]
     }
   ]
 }

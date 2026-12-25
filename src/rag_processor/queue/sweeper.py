@@ -1,4 +1,4 @@
-"""Periodic housekeeping: recover jobs whose worker died and remove old files.
+"""Periodic housekeeping: recover lost jobs, report lost workers, remove old files.
 
 The gateway runs this loop rather than the worker: a crashed or missing worker
 is exactly the case it has to notice.
@@ -14,6 +14,7 @@ from redis.exceptions import RedisError
 
 from rag_processor.queue.jobs import fail_stale_jobs
 from rag_processor.queue.retention import prune_batch_lists, remove_expired_files
+from rag_processor.queue.roster import LostWorkerReporter
 from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -35,6 +36,7 @@ class StaleJobSweeper:
     def __init__(self, interval_seconds: float) -> None:
         self._interval = interval_seconds
         self._task: asyncio.Task[None] | None = None
+        self._report_lost_workers = LostWorkerReporter()
 
     def start(self) -> None:
         """Start the loop. The first run happens immediately."""
@@ -55,6 +57,12 @@ class StaleJobSweeper:
         while True:
             await self._attempt(
                 fail_stale_jobs, "Stale job sweep", "Recovered stale jobs"
+            )
+            await self._attempt(
+                self._report_lost_workers,
+                "Worker check",
+                "Reported lost workers",
+                routine=True,
             )
             if time.monotonic() >= next_cleanup:
                 next_cleanup = time.monotonic() + CLEANUP_INTERVAL_SECONDS

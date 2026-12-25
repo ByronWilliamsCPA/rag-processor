@@ -94,8 +94,11 @@ _REPORTED = "_rag_processor_reported"
 _FIRST_PAIR = re.compile(r"(?<!\s)\s+[A-Za-z_]\w*=")
 
 # Fields of a structured log line that hold only IDs and fixed words.
-_SAFE_FIELDS = ("job_id", "batch_id", "error_code", "pipeline", "status", "queue")
-_SAFE_PAIR = re.compile(rf"\b({'|'.join(_SAFE_FIELDS)})=([\w.-]+)")
+_SAFE_FIELDS = (
+    *("job_id", "batch_id", "error_code", "pipeline", "status"),
+    *("queue", "queues"),
+)
+_SAFE_PAIR = re.compile(rf"\b({'|'.join(_SAFE_FIELDS)})=([\w.,-]+)")
 
 # Values that must not leave the process while the current work runs.
 _PERSONAL: ContextVar[tuple[str, ...]] = ContextVar("sentry_personal", default=())

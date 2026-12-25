@@ -48,6 +48,7 @@ from rag_processor.core.config import settings
 from rag_processor.job_outcomes import JOB_OUTCOMES_KEY, outcome_counts
 from rag_processor.queue.client import QUEUE_DEFAULT, QUEUE_HIGH, QUEUE_LOW
 from rag_processor.queue.redis_store import ACTIVE_JOBS_KEY
+from rag_processor.queue.roster import ROSTER_KEY, WORKER_ALIVE_SECONDS, count_lost
 from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -61,10 +62,6 @@ logger = get_logger(__name__)
 METRICS_PATH = "/metrics"
 
 QUEUES = (QUEUE_HIGH, QUEUE_DEFAULT, QUEUE_LOW)
-
-# An idle worker reports every 45 seconds and a busy one every 30, so one that
-# has been silent this long is gone.
-WORKER_ALIVE_SECONDS = 90
 
 _WORKER_STATES = ("busy", "idle", "other")
 
@@ -295,7 +292,9 @@ def _read_redis(client: redis.Redis) -> Iterator[Metric]:
         pipe.smembers(REDIS_WORKER_KEYS)
         for name in QUEUES:
             pipe.smembers(WORKERS_BY_QUEUE_KEY % name)
+        pipe.zrange(ROSTER_KEY, 0, -1, withscores=True)
         results = pipe.execute()
+    roll = cast("list[tuple[str, float]]", results.pop())
 
     queues = len(QUEUES)
     depths = cast("list[int]", results[0 : 2 * queues : 2])
@@ -347,6 +346,15 @@ def _read_redis(client: redis.Redis) -> Iterator[Metric]:
     yield from _worker_families(
         workers, cast("list[list[str | None]]", details[queues:]), by_queue
     )
+
+    lost = GaugeMetricFamily(
+        "rag_processor_workers_lost",
+        "Workers that stopped without being told to, by the queues they served.",
+        labels=["queues"],
+    )
+    for served, count in sorted(count_lost(roll, now).items()):
+        lost.add_metric([served], count)
+    yield lost
 
 
 def _worker_families(

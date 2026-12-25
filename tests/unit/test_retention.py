@@ -445,16 +445,20 @@ class TestScheduledCleanup:
 
             with (
                 patch.object(sweeper, "fail_stale_jobs", side_effect=sweep),
+                patch.object(sweeper, "LostWorkerReporter") as reporter,
                 patch.object(sweeper, "prune_batch_lists", return_value=2) as prune,
                 patch.object(
                     sweeper, "remove_expired_files", side_effect=OSError("disk")
                 ) as cleanup,
             ):
+                reporter.return_value.return_value = 0
                 task = sweeper.StaleJobSweeper(interval_seconds=0.01)
                 task.start()
                 await asyncio.wait_for(enough.wait(), timeout=5)
                 await task.stop()
             assert prune.call_count == 1
+            # Looked for lost workers on every sweep, not once an hour.
+            assert reporter.return_value.call_count >= 2
             return sweeps, cleanup.call_count
 
         sweeps, cleanups = asyncio.run(run())

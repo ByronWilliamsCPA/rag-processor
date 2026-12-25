@@ -3,7 +3,8 @@
 Use this instead of `rq worker`. It applies the application's logging and error
 reporting settings, refuses to start with a broken pipeline configuration, rides
 out a short Redis outage, and reports a job at once when its process is killed or
-another worker finds it abandoned.
+another worker finds it abandoned. It keeps itself on the roll of workers, so
+that one which stops without being told to is noticed (`queue/roster.py`).
 
 Several workers can run side by side. Each takes one job at a time.
 """
@@ -11,7 +12,9 @@ Several workers can run side by side. Each takes one job at a time.
 from __future__ import annotations
 
 import argparse
-from typing import TYPE_CHECKING
+import os
+import socket
+from typing import TYPE_CHECKING, Any
 
 from redis.backoff import ExponentialBackoff
 from redis.exceptions import RedisError
@@ -23,6 +26,7 @@ from rag_processor.core.config import settings
 from rag_processor.core.pipeline_config import get_pipeline_config
 from rag_processor.core.redis import get_redis_client
 from rag_processor.core.sentry import init_sentry, redacting
+from rag_processor.queue import roster
 from rag_processor.queue.client import QUEUE_DEFAULT, QUEUE_HIGH, QUEUE_LOW
 from rag_processor.queue.jobs import fail_lost_job
 from rag_processor.queue.redis_store import get_redis_store
@@ -172,10 +176,48 @@ def _personal_values(rq_job: RQJob) -> tuple[str, ...]:
 
 
 class PipelineWorker(Worker):
-    """An RQ worker with a heartbeat margin and redacted error reports."""
+    """An RQ worker with a heartbeat margin and redacted error reports.
+
+    Args:
+        *args (Any): As for `rq.Worker`.
+        on_roll (bool): Whether this worker is expected to keep running, so that
+            its silence counts as a loss.
+        **kwargs (Any): As for `rq.Worker`.
+    """
 
     # Set by main(). Reading a job's personal values costs two Redis calls.
     reports_errors: bool = False
+
+    def __init__(self, *args: Any, on_roll: bool = True, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_roll = on_roll
+        self._told_to_stop = False
+        self._member = roster.Member(
+            ",".join(self.queue_names()), socket.gethostname(), os.getpid()
+        )
+
+    def register_birth(self) -> None:
+        """Register with RQ, and take a dead predecessor off the roll."""
+        super().register_birth()
+        if self._on_roll:
+            roster.drop_predecessors(self.connection, self._member)
+
+    def handle_warm_shutdown_request(self) -> None:
+        """Sign off as soon as the worker is told to stop.
+
+        # #CRITICAL: Timing: a busy worker may be killed before it exits, for
+        # example by Docker after its grace period, and must not count as lost.
+        # #VERIFY: signed off here, in the signal handler, not on the way out;
+        # tests/e2e/test_worker_roll.py stops real workers.
+        """
+        super().handle_warm_shutdown_request()
+        self._told_to_stop = True
+        if not self._on_roll:
+            return
+        try:
+            roster.sign_off(self.connection, self._member.entry)
+        except RedisError:
+            logger.warning("Could not take this worker off the roll")
 
     def get_heartbeat_ttl(self, job: RQJob) -> int:
         """Give a running job longer before it counts as abandoned.
@@ -215,6 +257,13 @@ class PipelineWorker(Worker):
             record = {**self.serialize(), "state": self.get_state()}
             for field, value in record.items():
                 connection.hsetnx(self.key, field, value)
+        # The process that runs a job calls this too; only the worker is listed.
+        if self._on_roll and not self.is_horse:
+            if self._told_to_stop:
+                # A heartbeat under way when the stop arrived may have signed on.
+                roster.sign_off(connection, self._member.entry)
+            else:
+                roster.sign_on(connection, self._member)
 
     def perform_job(self, job: RQJob, queue: Queue) -> bool:
         """Run a job, keeping its personal data out of error reports.
@@ -286,6 +335,8 @@ def main(argv: list[str] | None = None) -> None:
         connection=get_redis_client(decode_responses=False),
         work_horse_killed_handler=on_work_horse_killed,
         exception_handlers=[on_job_failure],
+        # One that exits when the queues are empty is not expected to stay.
+        on_roll=not args.burst,
         worker_ttl=WORKER_TTL_SECONDS,
         maintenance_interval=MAINTENANCE_INTERVAL_SECONDS,
     )
