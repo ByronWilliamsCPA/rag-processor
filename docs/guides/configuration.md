@@ -126,7 +126,7 @@ settings, so without Docker the application does not read them from `.env`: expo
 | `PREPARE_AUDIO_LANGUAGE` | Language passed to Prepare-Audio | `en` |
 | `PREPARE_DOC_MAX_FILE_SIZE_MB` | Largest file Prepare-Doc accepts, its `IMGPREP_API_MAX_FILE_SIZE_MB` | `50` |
 | `PREPARE_AUDIO_MAX_FILE_SIZE_MB` | Largest file Prepare-Audio accepts, its `AUDIO_MAX_FILE_SIZE_MB` | `500` |
-| `PREPARE_AUDIO_MAX_DURATION_HOURS` | Longest recording Prepare-Audio accepts, its `AUDIO_MAX_DURATION_HOURS`, at least `0.1` | `4` |
+| `PREPARE_AUDIO_MAX_DURATION_HOURS` | Longest recording it accepts, its `AUDIO_MAX_DURATION_HOURS` | `4` |
 
 A job for a service without a URL fails with the error code `pipeline_not_configured`.
 
@@ -142,7 +142,7 @@ WebM), and a recording more than 5 seconds over the limit is refused. A file who
 accepted and left to Prepare-Audio, for example a fragmented MP4, a WebM saved straight from a browser recorder
 or a FLAC without a sample count. The figure is kept at or under what Prepare-Audio measures with FFprobe, so
 some files are accepted that the service then refuses: an MP3 without a frame count whose bit rate varies is
-one. To stop the check, set the variable higher than any recording.
+one. The variable takes `0.1` or more; to stop the check, set it higher than any recording.
 
 Time limits are set in `config/pipelines.yaml`. As shipped, Prepare-Doc has up to 900 seconds for a document and
 is asked up to three times, so a job can take 2760 seconds before it fails. Prepare-Audio has two hours for a
