@@ -243,6 +243,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **jobs**: a retried job keeps its earlier runs (`previous_attempts`), and failures say whether a retry can help
   (`retryable`).
 - **results**: the batch ZIP contains `metadata.json` describing every file, without e-mail addresses.
+- **docs**: a user guide and a troubleshooting page for the web page (`docs/guides/user-guide.md`,
+  `docs/guides/troubleshooting.md`).
 
 ### Changed
 
