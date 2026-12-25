@@ -1355,10 +1355,10 @@ def write_samples(samples: Sequence[Sample], folder: Path) -> None:
 def _quiet() -> Generator[None]:
     """Keep log lines off the terminal. They can quote what is in a file.
 
-    The PDF probe runs in a child process with its own logging, which writes to
-    standard output. The fork server that starts the children inherits the output
-    in place at the first probe, so that is redirected for the whole run.
-    Logging is put back as it was afterwards, for callers in the same process.
+    The PDF probe runs in a child process with its own logging. The fork server
+    that starts the children inherits standard output and standard error as they
+    are at the first probe, so both are redirected for the whole run. Logging is
+    put back as it was afterwards, for callers in the same process.
     """
     disabled = logging.root.manager.disable
     configured = structlog.is_configured()
@@ -1368,15 +1368,19 @@ def _quiet() -> Generator[None]:
         wrapper_class=structlog.make_filtering_bound_logger(logging.CRITICAL),
     )
     sys.stdout.flush()
-    saved = os.dup(1)
+    sys.stderr.flush()
+    saved = {descriptor: os.dup(descriptor) for descriptor in (1, 2)}
     try:
         with Path(os.devnull).open("w", encoding="utf-8") as sink:
-            os.dup2(sink.fileno(), 1)
+            for descriptor in saved:
+                os.dup2(sink.fileno(), descriptor)
             yield
     finally:
         sys.stdout.flush()
-        os.dup2(saved, 1)
-        os.close(saved)
+        sys.stderr.flush()
+        for descriptor, copy in saved.items():
+            os.dup2(copy, descriptor)
+            os.close(copy)
         logging.disable(disabled)
         if configured:
             structlog.configure(**previous)

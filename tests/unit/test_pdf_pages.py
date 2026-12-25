@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import random
+import subprocess
+import sys
 from functools import partial
 from pathlib import Path
 from unittest.mock import MagicMock, PropertyMock
@@ -383,8 +385,39 @@ class TestBrokenPages:
         assert (counter.painted, counter.unpainted) == (0, 0)
 
 
+def _complained_about(quoted: str) -> bytes:
+    """A PDF whose parser warning quotes a value from the page."""
+    pdf = measure._Pdf()
+    bad = f"({quoted}) w\n".encode()
+    pdf.page(bad + measure._text(72, 720, measure._prose(_rng(), 30)))
+    return pdf.build()
+
+
 class TestAcrossProcesses:
     """Uploads are read in a child process, which has to send the facts back."""
+
+    def test_parser_warnings_do_not_quote_the_file(self, tmp_path: Path) -> None:
+        """Run apart, so that the fork server inherits the captured output."""
+        path = tmp_path / "warns.part"
+        path.write_bytes(_complained_about("Salary-of-Jane-Doe"))
+        program = (
+            "import sys; from pathlib import Path; "
+            "from rag_processor.routing.pdf_probe import probe_pdf; "
+            "found = probe_pdf(Path(sys.argv[1]), max_pages=10, "
+            "timeout_seconds=30, memory_mb=1024); "
+            "print(found.total_pages)"
+        )
+
+        run = subprocess.run(  # noqa: S603 - fixed command, no user input
+            [sys.executable, "-c", program, str(path)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+
+        assert run.stdout.splitlines()[-1] == "1"
+        assert "Jane-Doe" not in run.stdout + run.stderr
 
     def test_picture_pages_cross_the_process_boundary(self, tmp_path: Path) -> None:
         path = tmp_path / "searchable.part"

@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,7 +19,7 @@ import structlog
 
 from rag_processor.core.config import settings
 from rag_processor.routing.mime import detect_mime_from_bytes
-from tests.unit.routing_set import measure
+from tests.unit.routing_set import SCRIPT, measure
 
 DOC = Path(__file__).resolve().parents[2] / "docs" / "guides" / "routing-accuracy.md"
 
@@ -194,6 +196,27 @@ class TestOwnFiles:
             "expected": "ocr",
             "predicted": "rejected",
         }
+
+    def test_command_prints_nothing_quoted_from_a_file(self, tmp_path: Path) -> None:
+        """The parser complains about this file and quotes a value from it.
+
+        Run as a command, because the children inherit the real standard error.
+        """
+        (tmp_path / "a.pdf").write_bytes(
+            measure._short_document(["x) Tj (Salary-of-Jane-Doe) w (x"])
+        )
+        labels = self._labels(tmp_path, "a.pdf,doc_processing,")
+
+        run = subprocess.run(  # noqa: S603 - fixed command, no user input
+            [sys.executable, str(SCRIPT), "--files", str(tmp_path), "--labels", labels],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+
+        assert "| all files |" in run.stdout
+        assert "Jane-Doe" not in run.stdout + run.stderr
 
     def test_read_error_is_reported_without_its_message(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

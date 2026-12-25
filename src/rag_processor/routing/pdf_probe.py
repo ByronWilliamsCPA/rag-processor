@@ -13,6 +13,7 @@ that is killed when it takes too long.
 from __future__ import annotations
 
 import contextlib
+import logging
 import multiprocessing
 import re
 import resource
@@ -290,6 +291,10 @@ def _run_child(
     # Only Linux has this file.
     with contextlib.suppress(OSError):
         Path("/proc/self/oom_score_adj").write_text("1000")
+    # #CRITICAL: Security: pdfminer's warnings quote values from the file, which
+    # is the user's, and nothing else in this process keeps them out of the logs.
+    # #VERIFY: test_parser_warnings_do_not_quote_the_file reads standard error.
+    logging.getLogger("pdfminer").setLevel(logging.CRITICAL)
     outcome: PdfText | str
     try:
         outcome = measure_text(path, max_pages)
