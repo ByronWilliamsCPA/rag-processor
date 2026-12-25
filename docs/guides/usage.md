@@ -3,13 +3,15 @@ title: "Usage"
 schema_type: common
 status: published
 owner: core-maintainer
-purpose: "Usage guide for RAG Processor."
+purpose: "Show developers how to install RAG Processor and reach it from code."
 tags:
   - guide
   - usage
 ---
 
-This guide covers common usage patterns for RAG Processor.
+To upload files through the web page, read the [User Guide](user-guide.md), and
+[Troubleshooting](troubleshooting.md) if something goes wrong. The rest of this page is for
+developers.
 
 ## Installation
 
@@ -21,11 +23,18 @@ cd rag-processor
 uv sync --all-extras
 ```
 
-## Library Usage
+To run the whole stack, see the [README](https://github.com/ByronWilliamsCPA/rag-processor#readme)
+and the [Configuration Guide](configuration.md).
 
-> **Status**: RAG Processor is a service used through its HTTP API (`POST /api/v1/ingest`, batch and job status
-> endpoints, `WS /ws/batch/{batch_id}`), not a published library. The snippets below only exercise the package
-> internals. See the [README](https://github.com/ByronWilliamsCPA/rag-processor#readme) for running the stack.
+## HTTP API
+
+RAG Processor is a service used through its HTTP API, not a published library: `POST /api/v1/ingest`,
+the batch and job status endpoints, and `WS /ws/batch/{batch_id}`. See the
+[API Reference](../api-reference.md).
+
+## Package internals
+
+The snippets below only exercise the package itself.
 
 ### Basic Import
 

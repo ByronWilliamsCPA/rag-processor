@@ -167,6 +167,8 @@ nav:
 
   - User Guide:
       - Overview: guides/overview.md
+      - User Guide: guides/user-guide.md
+      - Troubleshooting: guides/troubleshooting.md
       - Configuration: guides/configuration.md
       - Usage: guides/usage.md
       - Routing Accuracy: guides/routing-accuracy.md
