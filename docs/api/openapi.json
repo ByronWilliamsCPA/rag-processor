@@ -111,7 +111,7 @@
           "ingest"
         ],
         "summary": "Upload files for processing",
-        "description": "Upload one or more files for RAG pipeline processing. Each file is validated for size and MIME type, then assigned to a pipeline. Files that cannot be accepted are listed in `rejected`; the others are queued, or, if background processing is turned off, only stored: `status` is then `stored` and `tracked` is false. Requires Cloudflare Access authentication.",
+        "description": "Upload one or more files for RAG pipeline processing. Each file is validated for size, MIME type and, for a recording, length, then assigned to a pipeline. Files that cannot be accepted are listed in `rejected`; the others are queued, or, if background processing is turned off, only stored: `status` is then `stored` and `tracked` is false. Requires Cloudflare Access authentication.",
         "operationId": "ingest_files_api_v1_ingest_post",
         "parameters": [
           {

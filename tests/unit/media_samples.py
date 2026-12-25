@@ -274,7 +274,8 @@ def webm(
         scale: Nanoseconds per tick.
         ticks: Duration field as it is, instead of `seconds`.
     """
-    header = element(0x1A45DFA3, element(0x4282, b"webm"))
+    # libmagic reads the document type only behind a size of one byte.
+    header = element(0x1A45DFA3, b"\x42\x82\x84webm")
     info = element(0x2AD7B1, scale.to_bytes(4))
     if ticks is None and seconds is not None:
         ticks = seconds * 1e9 / scale

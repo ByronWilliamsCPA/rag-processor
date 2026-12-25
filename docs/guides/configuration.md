@@ -126,15 +126,23 @@ settings, so without Docker the application does not read them from `.env`: expo
 | `PREPARE_AUDIO_LANGUAGE` | Language passed to Prepare-Audio | `en` |
 | `PREPARE_DOC_MAX_FILE_SIZE_MB` | Largest file Prepare-Doc accepts, its `IMGPREP_API_MAX_FILE_SIZE_MB` | `50` |
 | `PREPARE_AUDIO_MAX_FILE_SIZE_MB` | Largest file Prepare-Audio accepts, its `AUDIO_MAX_FILE_SIZE_MB` | `500` |
+| `PREPARE_AUDIO_MAX_DURATION_HOURS` | Longest recording Prepare-Audio accepts, its `AUDIO_MAX_DURATION_HOURS`, at least `0.1` | `4` |
 
 A job for a service without a URL fails with the error code `pipeline_not_configured`.
 
-While background processing is on, an upload over the limit of the service that would process it is refused
-with a reason that names the limit. The API enforces this, so it needs the two size variables as well as the
-worker. `GET /api/v1/ingest/limits` reports the limits in force; the web page uses it.
+While background processing is on, an upload over a limit of the service that would process it is refused
+with a reason that names the limit. The API enforces this, so it needs these limit variables as well as the
+worker. `GET /api/v1/ingest/limits` reports the size limits in force; the web page uses it.
 
-Prepare-Audio applies its limit to the whole request, not to the file alone, so the largest recording that is accepted
-is a few hundred bytes under the limit.
+Prepare-Audio applies its size limit to the whole request, not to the file alone, so the largest recording that is
+accepted is a few hundred bytes under the limit.
+
+The length of a recording is read from the headers of the file (WAV, FLAC, MP3, Ogg, MP4, M4A, QuickTime and
+WebM), and a recording more than 5 seconds over the limit is refused. A file whose length cannot be told is
+accepted and left to Prepare-Audio, for example a fragmented MP4, a WebM saved straight from a browser recorder
+or a FLAC without a sample count. The figure is kept at or under what Prepare-Audio measures with FFprobe, so
+some files are accepted that the service then refuses: an MP3 without a frame count whose bit rate varies is
+one. To stop the check, set the variable higher than any recording.
 
 Time limits are set in `config/pipelines.yaml`. As shipped, Prepare-Doc has up to 900 seconds for a document and
 is asked up to three times, so a job can take 2760 seconds before it fails. Prepare-Audio has two hours for a

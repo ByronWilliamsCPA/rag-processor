@@ -75,6 +75,8 @@ class PipelineConfig(BaseModel):
         poll_timeout (int): The same for a status or result request.
         max_file_size_mb (int | None): Largest file the service accepts, as set
             in the service itself. None if it has no limit of its own.
+        max_duration_hours (float | None): Longest recording the service
+            accepts, as set in the service itself. None if it has no such limit.
         retries (RetryConfig): Retry behaviour.
         options (dict[str, str]): Extra request parameters for the service.
     """
@@ -88,6 +90,8 @@ class PipelineConfig(BaseModel):
     attempt_timeout: int | None = Field(default=None, ge=1)
     poll_timeout: int = Field(default=60, ge=1)
     max_file_size_mb: int | None = Field(default=None, ge=1)
+    # The service takes no smaller value either.
+    max_duration_hours: float | None = Field(default=None, ge=0.1, allow_inf_nan=False)
     retries: RetryConfig = RetryConfig()
     options: dict[str, str] = Field(default_factory=dict)
 

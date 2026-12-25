@@ -210,6 +210,12 @@ instead. A refused file is not stored and does not appear in the batch.
 
   Cut the recording into parts, or save it in a smaller format.
 
+- **"This recording lasts TIME. Audio and video files longer than 4 hours cannot be processed."**
+
+  Cut the recording into parts that are each under the limit, and upload those. Saving it in a
+  smaller format does not help, because its length counts, not its size. The limit can differ if
+  your operator changed it. A video counts too, since its sound is transcribed.
+
 ## After a successful upload
 
 - **"Successfully uploaded N file(s)"**
@@ -295,6 +301,11 @@ is the `error_code` in the batch ZIP's `metadata.json`.
 
   "What to do: Check that the file opens on your computer, then upload it again."
   There is no **Retry** button.
+
+  For a recording it can also mean that the transcription service measured it as longer than its
+  limit (4 hours by default) or shorter than one second. The length is checked at upload, but
+  cannot be read from every file. A WebM file saved straight from a browser recorder often states
+  no length, which the service takes as too short. Save such a file as M4A or MP3 and upload that.
 
 - **"The file is larger than the processing service accepts."** (`file_too_large`)
 

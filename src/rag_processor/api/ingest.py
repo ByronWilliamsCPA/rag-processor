@@ -44,10 +44,11 @@ from rag_processor.models.job import (
     Pipeline,
     Priority,
 )
-from rag_processor.pipelines.runner import size_limit, size_limits
+from rag_processor.pipelines.runner import duration_limit, size_limit, size_limits
 from rag_processor.queue.jobs import enqueue_batch_jobs
 from rag_processor.routing import FileRouter
 from rag_processor.routing.detector import MIME_EXTENSIONS
+from rag_processor.routing.media_duration import read_duration
 from rag_processor.routing.mime import detect_mime_from_path
 from rag_processor.routing.router import RoutingResult
 from rag_processor.utils.logging import get_logger
@@ -63,6 +64,10 @@ router = APIRouter(prefix="/ingest", tags=["ingest"], route_class=UploadLimitRou
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 
 _MIB = 1024 * 1024
+# How far over the service's length limit a recording may measure and still be
+# accepted. Newer FFprobe releases take off the padding an MP3 encoder adds,
+# under a second, which the headers read here include.
+_DURATION_MARGIN_SECONDS = 5
 # Spellings that people use besides the one a stored file is given.
 _OTHER_EXTENSIONS = {".jpg": (".jpeg",), ".tiff": (".tif",)}
 
@@ -269,6 +274,7 @@ def _inspect_file(
     if routing.rejection_reason:
         raise _FileRejectedError(routing.rejection_reason)
     _check_service_limit(path.stat().st_size, routing.pipeline, mime_type, filename)
+    _check_duration_limit(path, routing.pipeline)
     return mime_type, routing
 
 
@@ -304,6 +310,52 @@ def _check_service_limit(
     )
     msg = f"This file is {shown} MB. {rule}"
     raise _FileRejectedError(msg, too_large=True)
+
+
+def _check_duration_limit(path: Path, pipeline: Pipeline) -> None:
+    """Refuse a recording longer than the service which transcribes it takes.
+
+    A recording whose length cannot be told is accepted: the service measures it
+    again.
+
+    Args:
+        path (Path): Where the upload is stored.
+        pipeline (Pipeline): Pipeline the file is routed to.
+
+    Raises:
+        _FileRejectedError: If the recording is over the service's limit.
+    """
+    if not settings.enqueue_enabled:
+        return
+    hours = duration_limit(pipeline)
+    if hours is None:
+        return
+    # #ASSUME: External Resources: the configured limit is the one Prepare-Audio
+    # runs with, and it measures with FFprobe (services/audio_converter.py).
+    # #VERIFY: read_duration() stays at or under FFprobe's figure; compared in
+    # test_media_duration.py wherever FFprobe is installed.
+    seconds = read_duration(path)
+    if seconds is None or seconds <= hours * 3600 + _DURATION_MARGIN_SECONDS:
+        return
+    # Rounded up, so that the length shown is never within the limit
+    msg = (
+        f"This recording lasts {_in_words(math.ceil(seconds / 60))}. Audio and video "
+        f"files longer than {_in_words(round(hours * 60))} cannot be processed."
+    )
+    raise _FileRejectedError(msg)
+
+
+def _in_words(minutes: int) -> str:
+    """Say a length of time.
+
+    Args:
+        minutes (int): Whole minutes.
+
+    Returns:
+        str: For example "1 hour 30 minutes".
+    """
+    parts = zip(divmod(minutes, 60), ("hour", "minute"), strict=True)
+    return " ".join(f"{n} {unit}{'' if n == 1 else 's'}" for n, unit in parts if n)
 
 
 async def _store_file(
@@ -497,7 +549,8 @@ async def _persist_and_enqueue(
     summary="Upload files for processing",
     description=(
         "Upload one or more files for RAG pipeline processing. Each file is "
-        "validated for size and MIME type, then assigned to a pipeline. Files "
+        "validated for size, MIME type and, for a recording, length, then "
+        "assigned to a pipeline. Files "
         "that cannot be accepted are listed in `rejected`; the others are "
         "queued, or, if background processing is turned off, only stored: "
         "`status` is then `stored` and `tracked` is false. Requires Cloudflare "

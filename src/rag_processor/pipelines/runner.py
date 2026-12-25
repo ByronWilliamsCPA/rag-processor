@@ -101,6 +101,19 @@ def size_limit(pipeline: Pipeline, mime_type: str, filename: str) -> SizeLimit |
     return SizeLimit(label, config.max_file_size_mb, around)
 
 
+def duration_limit(pipeline: Pipeline) -> float | None:
+    """Return the longest recording that the service of a pipeline accepts.
+
+    Args:
+        pipeline (Pipeline): Pipeline the file is routed to.
+
+    Returns:
+        float | None: Hours, or None if the service has no such limit.
+    """
+    config = get_pipeline_config().pipelines.get(pipeline)
+    return config.max_duration_hours if config else None
+
+
 def size_limits(mime_types: Collection[str]) -> list[tuple[SizeLimit, list[str]]]:
     """List the services' size limits and the file types each applies to.
 
