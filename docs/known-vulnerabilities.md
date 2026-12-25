@@ -21,230 +21,56 @@ for the listed advisory IDs. Entries must be removed from both files once a fix 
 
 ## Active Entries
 
-### PYSEC-2022-42969
+### CVE-2026-137940
 
 | Field | Value |
 | --- | --- |
-| **Advisory ID** | PYSEC-2022-42969 |
-| **Package** | `py` 1.11.0 |
-| **Affected versions** | All released versions |
-| **Severity** | Medium |
-| **First documented** | 2026-05-11 |
-| **Reassess by** | 2026-07-11 |
-| **Status** | No fix available |
+| **Advisory ID** | CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9) |
+| **Package** | `pillow` 13.0.0 |
+| **Affected versions** | All releases up to and including 13.0.0 |
+| **Severity** | Moderate (local, availability only) |
+| **First documented** | 2026-12-25 |
+| **Reassess by** | 2027-02-23 |
+| **Status** | Fix merged upstream; no fixed release published |
 
-**Vulnerability summary**: The `py` library has a path traversal issue affecting its
-`svnwc.py` component. It is not used in this project for SVN operations; the dependency
-is pulled in transitively.
+**Vulnerability summary**: Pillow's `ImageMath` integer divide and modulo operators guard
+against a zero divisor but not against `INT32_MIN` divided by `-1`. That operation raises a
+hardware divide exception and crashes the process.
 
-**Why it cannot be fixed**: `py` 1.11.0 is a transitive dependency of `interrogate` 1.7.0
-(docstring coverage enforcement tool). `interrogate` is pinned to its latest release
-(1.7.0); no newer version exists that drops the `py` dependency or pins a patched version.
-Removing `interrogate` would eliminate docstring coverage gates from the development toolchain.
+**Why it cannot be fixed**: 13.0.0 is the latest release and is affected. The upstream fix
+([Pillow PR 10641](https://github.com/python-pillow/Pillow/pull/10641)) is merged but not released.
 
-**Exposure assessment**: `py`'s `svnwc.py` is not imported or invoked anywhere in this
-project. The vulnerable code path requires direct use of the SVN working-copy API, which
-this project does not perform. Risk is negligible in this context.
+**Exposure assessment**: `pillow` is a runtime dependency through `pdfplumber`, which
+`routing/classifier.py` uses to extract text from uploaded PDFs. Neither `rag_processor` nor
+`pdfplumber` imports `PIL.ImageMath` (checked by searching the installed environment on
+2026-12-25), and an uploaded file cannot cause it to be called. The vulnerable path is unreachable.
 
 **Reassessment checklist**:
 
-- [ ] Check for a new `interrogate` release that removes `py` as a dependency
-- [ ] Check PyPI for a patched `py` release
-- [ ] Re-run `uv run pip-audit` to confirm whether the advisory still applies
-- [ ] Update or remove this entry and the `pyproject.toml` ignore entry accordingly
+- [ ] Check PyPI for a Pillow release newer than 13.0.0 and upgrade
+- [ ] Confirm nothing in `src/` or its runtime dependencies imports `PIL.ImageMath`
+- [ ] Remove this entry, the `pyproject.toml` ignore entry and the `osv-scanner.toml` entry together
 
 ---
 
-### PYSEC-2025-183
+### CVE-2026-126190, CVE-2026-126191, CVE-2026-126193
 
 | Field | Value |
 | --- | --- |
-| **Advisory ID** | PYSEC-2025-183 |
-| **Package** | `pyjwt` 2.12.1 |
-| **Affected versions** | All released versions (range: introduced from 0, no fix event) |
-| **Severity** | Disputed |
-| **First documented** | 2026-05-20 |
-| **Reassess by** | 2026-07-19 |
-| **Status** | Disputed by vendor; no fix planned |
+| **Advisory ID** | CVE-2026-126190, CVE-2026-126191, CVE-2026-126193 |
+| **Package** | `soupsieve` 2.10 (locked for Python below 3.11.5 only) |
+| **Affected versions** | Below 4.0.0 |
+| **First documented** | 2026-12-25 |
+| **Reassess by** | 2027-02-23 |
+| **Status** | Fixed for Python 3.11.5 and newer (`soupsieve` 4.1.6); no fix for 3.11.0 to 3.11.4 |
 
-**Vulnerability summary**: Per the OSV record (CVE-2025-45768): "pyjwt v2.10.1 was
-discovered to contain weak encryption. NOTE: this is disputed by the Supplier
-because the key length is chosen by the application that uses the library
-(admittedly, library users may benefit from a minimum value and a mechanism
-for opting in to strict enforcement)."
+**Why it cannot be fixed**: `soupsieve` 4 requires Python 3.11.5 or newer, and this project declares
+`requires-python = ">=3.11"`. `uv.lock` therefore carries 2.10 for 3.11.0 to 3.11.4 and 4.1.6 for
+everything else. Raising the floor to 3.11.5 would remove the old version.
 
-**Why it cannot be fixed**: There is no upstream fix because the vendor disputes
-that this is a vulnerability. Key length is the caller's responsibility, not
-the library's. `pyjwt` 2.12.1 is the latest released version.
-
-**Exposure assessment**: Authentication flows in this project use pyjwt for
-JWT signing and verification. The cited "weak encryption" concern is about
-short symmetric keys, which the caller controls. This project does not expose
-key-length selection to untrusted input; keys come from configured secrets.
-Risk is not applicable.
-
-**Reassessment checklist**:
-
-- [ ] Check whether OSV/NVD has withdrawn or reclassified the advisory
-- [ ] Verify pyjwt continues to be maintained and does not introduce an
-      opt-in minimum-key-length feature that would require adoption
-- [ ] Re-run `uv run pip-audit` to confirm the advisory still applies
-- [ ] Update or remove this entry and the `pyproject.toml` ignore entry accordingly
-
----
-
-### PYSEC-2026-89
-
-| Field | Value |
-| --- | --- |
-| **Advisory ID** | PYSEC-2026-89 (CVE-2025-69534, GHSA-5wmx-573v-2qwq) |
-| **Package** | `markdown` 3.10 |
-| **Affected versions** | OSV record asserts "all versions" (events: introduced=0, no fix event) |
-| **Severity** | Medium (DoS in apps parsing untrusted Markdown) |
-| **First documented** | 2026-05-20 |
-| **Reassess by** | 2026-07-19 |
-| **Status** | Stale OSV record; fix already in our installed version |
-
-**Vulnerability summary**: Per the OSV record: "Python-Markdown version 3.8
-contain a vulnerability where malformed HTML-like sequences can cause
-html.parser.HTMLParser to raise an unhandled AssertionError during Markdown
-parsing... The issue was acknowledged by the vendor and fixed in version 3.8.1."
-
-**Why it cannot be fixed (and why ignoring is correct)**: The advisory text
-explicitly states the fix landed in `markdown` 3.8.1. This project has
-`markdown` 3.10 installed, which is newer than the documented fix. However,
-the structured `events` field in the OSV record is malformed (the second
-event is `{}` instead of `{"fixed": "3.8.1"}`), so pip-audit's range
-comparison incorrectly flags every version as vulnerable. There is no
-package change that resolves this; the database entry itself is broken.
-
-**Exposure assessment**: The vulnerable code path (parsing untrusted Markdown)
-does not apply: this project uses `markdown` only as a transitive dependency
-of `mkdocs-material` for building documentation from trusted in-repo content.
-No untrusted Markdown is parsed at runtime.
-
-**Reassessment checklist**:
-
-- [ ] Check whether the OSV record's `events` field has been corrected to
-      include `{"fixed": "3.8.1"}` (which would cause pip-audit to clear
-      the flag automatically)
-- [ ] Re-run `uv run pip-audit` to confirm the advisory still applies
-- [ ] Update or remove this entry and the `pyproject.toml` ignore entry accordingly
-
----
-
-### PYSEC-2024-277
-
-| Field | Value |
-| --- | --- |
-| **Advisory ID** | PYSEC-2024-277 |
-| **Package** | `joblib` 1.5.2 |
-| **Affected versions** | All released versions (range: introduced from 0, no fix event) |
-| **Severity** | Disputed |
-| **First documented** | 2026-05-20 |
-| **Reassess by** | 2026-07-19 |
-| **Status** | Disputed by vendor; no fix planned |
-
-**Vulnerability summary**: Per the OSV record: "joblib v1.4.2 was discovered to
-contain a deserialization vulnerability via the component
-joblib.numpy_pickle::NumpyArrayWrapper().read_array(). NOTE: this is disputed
-by the supplier because NumpyArrayWrapper is only used during caching of
-trusted content."
-
-**Why it cannot be fixed**: The vendor disputes that this is a vulnerability;
-`NumpyArrayWrapper` is only invoked on caller-controlled cache data, not on
-attacker-supplied input. There is no upstream patch to upgrade to.
-
-**Exposure assessment**: `joblib` is a transitive dependency of `nltk`, which
-is itself transitive via `safety` (a development-time vulnerability scanner).
-Neither `nltk` nor `joblib` is imported anywhere in `src/`. The vulnerable
-deserialization path is never reached by this project.
-
-**Reassessment checklist**:
-
-- [ ] Check whether OSV/NVD has withdrawn or reclassified the advisory
-- [ ] Confirm `joblib` remains a transitive-only dev dependency (`safety` ->
-      `nltk` -> `joblib`) and is still unused in `src/`
-- [ ] Re-run `uv run pip-audit` to confirm the advisory still applies
-- [ ] Update or remove this entry and the `pyproject.toml` ignore entry accordingly
-
----
-
-### PYSEC-2026-97
-
-| Field | Value |
-| --- | --- |
-| **Advisory ID** | PYSEC-2026-97 |
-| **Package** | `nltk` 3.9.4 |
-| **Affected versions** | All released versions (range: introduced from 0, no fix event) |
-| **Severity** | Medium (arbitrary file read when `filestring()` receives untrusted input) |
-| **First documented** | 2026-05-20 |
-| **Reassess by** | 2026-07-19 |
-| **Status** | No fix available; not exposed in this project |
-
-**Vulnerability summary**: Per the OSV record: "A vulnerability in the
-`filestring()` function of the `nltk.util` module in nltk version 3.9.2 allows
-arbitrary file read due to improper validation of input paths. The function
-directly opens files specified by user input without sanitization, enabling
-attackers to access sensitive system files by providing absolute paths or
-traversal paths."
-
-**Why it cannot be fixed**: `nltk` 3.9.4 is the latest released version and
-the advisory has no fix event recorded. There is no newer version to upgrade
-to that resolves this issue.
-
-**Exposure assessment**: `nltk` is a transitive dependency of `safety` (a
-development-time vulnerability scanner) and is not imported anywhere in
-`src/`. The vulnerable `nltk.util.filestring()` function is not called by
-this project. Exploitation requires application code to pass attacker-
-controlled paths into `filestring()`, which does not occur here.
-
-**Reassessment checklist**:
-
-- [ ] Check PyPI for an `nltk` release that addresses CVE-equivalent issues
-      in `filestring()` (or removes the function)
-- [ ] Confirm `nltk` remains a transitive-only dev dependency via `safety`
-      and is still unused in `src/`
-- [ ] Re-run `uv run pip-audit` to confirm the advisory still applies
-- [ ] Update or remove this entry and the `pyproject.toml` ignore entry accordingly
-
----
-
-### PYSEC-2026-161
-
-| Field | Value |
-| --- | --- |
-| **Advisory ID** | PYSEC-2026-161 |
-| **Package** | `starlette` 0.50.0 |
-| **Affected versions** | < 1.0.1 |
-| **Severity** | Medium |
-| **First documented** | 2026-05-23 |
-| **Reassess by** | 2026-07-22 |
-| **Status** | Fix available (1.0.1) but blocked on FastAPI compatibility |
-
-**Vulnerability summary**: The OSV advisory PYSEC-2026-161 affects starlette
-versions below 1.0.1. The upstream fix landed in starlette 1.0.1. This project
-runs starlette 0.50.0, which is flagged as vulnerable.
-
-**Why it cannot be fixed**: Upgrading starlette from 0.50.0 to 1.0.1 is a
-major-version bump. FastAPI (0.123.9) has tight internal coupling to starlette
-(routing, middleware, request/response classes). The current FastAPI release
-does not declare a starlette >= 1.0.1 requirement; upgrading starlette
-independently risks silent runtime incompatibility in routing or middleware.
-We must wait until FastAPI publishes a version that explicitly supports
-starlette >= 1.0.1, then upgrade both packages together.
-
-**Exposure assessment**: Risk is scoped to whatever attack surface PYSEC-2026-161
-describes; full details available at [osv.dev/vulnerability/PYSEC-2026-161](https://osv.dev/vulnerability/PYSEC-2026-161).
-No application-level mitigations are available until the FastAPI-compatible
-starlette upgrade path exists.
-
-**Reassessment checklist**:
-
-- [ ] Check whether FastAPI has released a version that requires starlette >= 1.0.1
-- [ ] If yes, upgrade both `fastapi` and `starlette` together and run the full test suite
-- [ ] Re-run `uv run pip-audit` to confirm the advisory clears after upgrade
-- [ ] Update or remove this entry and the `pyproject.toml` ignore entry accordingly
+**Exposure assessment**: `soupsieve` is a development-only dependency (`jupyter` -> `nbconvert` ->
+`beautifulsoup4`) and is not in the production image. CI and the image run Python 3.12, which gets the
+fixed version. No scanner ignore entry is needed or present.
 
 ---
 
@@ -285,3 +111,12 @@ secret type, scope, and necessity remain appropriate.
 | CVE-2026-1703 | `pip` 25.3 | `pip` 26.1.1 | 2026-05-11 |
 | CVE-2026-3219 | `pip` 25.3 | `pip` 26.1.1 | 2026-05-11 |
 | CVE-2026-6357 | `pip` 25.3 | `pip` 26.1.1 | 2026-05-11 |
+| PYSEC-2022-42969 | `py` 1.11.0 | Advisory no longer reported by OSV or pip-audit | 2026-12-25 |
+| PYSEC-2025-183 | `pyjwt` 2.12.1 | Advisory no longer reported for `pyjwt` 2.15.1 | 2026-12-25 |
+| PYSEC-2026-89 | `markdown` 3.10 | Advisory no longer reported for `markdown` 3.10.3 | 2026-12-25 |
+| PYSEC-2026-161 | `starlette` 0.50.0 | `starlette` 1.6.0 (with FastAPI 0.141.1) | 2026-12-25 |
+| PYSEC-2024-277 | `joblib` 1.5.2 | Package no longer in `uv.lock` | 2026-12-25 |
+| PYSEC-2026-97 | `nltk` 3.9.4 | Package no longer in `uv.lock` | 2026-12-25 |
+| CVE-2026-144333 and 29 related | `filelock` 4.2.5 | `filelock` 4.7.0 | 2026-12-25 |
+| CVE-2026-126192 | `soupsieve` 2.9.2 | `soupsieve` 2.10 / 4.1.6 | 2026-12-25 |
+| CVE-2026-126347 | `tornado` 6.6 | `tornado` 6.6.2 | 2026-12-25 |
