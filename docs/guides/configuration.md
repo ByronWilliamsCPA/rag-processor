@@ -90,7 +90,7 @@ listed. Requests without an `Origin` header, such as from `curl`, are not affect
 | `RAG_PROCESSOR_RESULT_DIR` | Where the worker writes what the downstream services return. Must be writable | `/data/results` |
 | `RAG_PROCESSOR_MAX_FILE_SIZE_MB` | Largest accepted file, 1 to 500 | `100` |
 | `RAG_PROCESSOR_MAX_FILES_PER_UPLOAD` | Most files in one upload, at least 1 | `100` |
-| `RAG_PROCESSOR_MAX_UPLOAD_TOTAL_MB` | Largest combined size of the files in one upload, at least 1 | `500` |
+| `RAG_PROCESSOR_MAX_UPLOAD_TOTAL_MB` | Largest combined size of the files in one upload, at least 1. A request more than 1 MB over it is refused before it is received | `500` |
 | `RAG_PROCESSOR_ALLOWED_MIME_TYPES` | Accepted file types | PDF, images, audio, video, Office, text |
 
 ### PDF classification
@@ -120,8 +120,28 @@ settings, so without Docker the application does not read them from `.env`: expo
 | `PREPARE_DOC_URL`, `PREPARE_DOC_API_KEY` | Prepare-Doc, which processes PDFs and images | empty: not set up |
 | `PREPARE_AUDIO_URL`, `PREPARE_AUDIO_API_KEY` | Prepare-Audio, which transcribes audio and video | empty: not set up |
 | `PREPARE_AUDIO_LANGUAGE` | Language passed to Prepare-Audio | `en` |
+| `PREPARE_DOC_MAX_FILE_SIZE_MB` | Largest file Prepare-Doc accepts, its `IMGPREP_API_MAX_FILE_SIZE_MB` | `50` |
+| `PREPARE_AUDIO_MAX_FILE_SIZE_MB` | Largest file Prepare-Audio accepts, its `AUDIO_MAX_FILE_SIZE_MB` | `500` |
 
 A job for a service without a URL fails with the error code `pipeline_not_configured`.
+
+While background processing is on, an upload over the limit of the service that would process it is refused
+with a reason that names the limit. The API enforces this, so it needs the two size variables as well as the
+worker. `GET /api/v1/ingest/limits` reports the limits in force; the web page uses it.
+
+Prepare-Audio applies its limit to the whole request, not to the file alone, so the largest recording that is accepted
+is a few hundred bytes under the limit.
+
+Time limits are set in `config/pipelines.yaml`. As shipped, Prepare-Doc has up to 900 seconds for a document and
+is asked up to three times, so a job can take 2760 seconds before it fails. Prepare-Audio has two hours for a
+recording. A status request that gets no answer within 60 seconds is repeated; the recording is not sent again.
+
+Prepare-Doc processes only the first 100 pages of a PDF, unless its own setting
+`IMGPREP_API_MAX_PDF_PAGES_PER_REQUEST` says otherwise. The limit cannot be raised per request. A job for a longer
+document is `completed` with a `pages_truncated` warning that says how many pages are missing.
+
+Of a TIFF with several pages, Prepare-Doc processes only the first and does not say so. The worker counts the pages
+itself and adds the same warning.
 
 ## Error reporting
 

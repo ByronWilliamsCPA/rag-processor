@@ -178,6 +178,33 @@
         ]
       }
     },
+    "/api/v1/ingest/limits": {
+      "get": {
+        "tags": [
+          "ingest"
+        ],
+        "summary": "Get the upload limits",
+        "description": "The largest file and upload that are accepted, including the smaller limits of the services that process some file types.",
+        "operationId": "upload_limits_api_v1_ingest_limits_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadLimits"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CloudflareAccessJwt": []
+          }
+        ]
+      }
+    },
     "/api/v1/ingest/health": {
       "get": {
         "tags": [
@@ -341,7 +368,7 @@
           "batch"
         ],
         "summary": "Download batch results",
-        "description": "Download the results of every completed job as one ZIP archive.",
+        "description": "Download the results of every completed job as one ZIP archive. Its `metadata.json` lists every file of the batch with its status, error code, warnings, trace ID and folder in the archive.",
         "operationId": "get_batch_results_api_v1_batch__batch_id__results_get",
         "parameters": [
           {
@@ -604,6 +631,11 @@
             "title": "Failed Files",
             "default": 0
           },
+          "warning_files": {
+            "type": "integer",
+            "title": "Warning Files",
+            "default": 0
+          },
           "created_at": {
             "type": "string",
             "title": "Created At"
@@ -625,7 +657,7 @@
           "created_at"
         ],
         "title": "BatchDetailResponse",
-        "description": "Response model for batch details.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    created_by_email (str): Email of the user who created the batch.\n    status (BatchStatus): Current batch status.\n    total_files (int): Total number of files in the batch.\n    completed_files (int): Number of completed files.\n    failed_files (int): Number of failed files.\n    created_at (str): When the batch was created.\n    jobs (list[JobDetailResponse]): List of jobs in the batch."
+        "description": "Response model for batch details.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    created_by_email (str): Email of the user who created the batch.\n    status (BatchStatus): Current batch status.\n    total_files (int): Total number of files in the batch.\n    completed_files (int): Number of completed files.\n    failed_files (int): Number of failed files.\n    warning_files (int): Completed files whose result is missing something.\n    created_at (str): When the batch was created.\n    jobs (list[JobDetailResponse]): List of jobs in the batch."
       },
       "BatchListResponse": {
         "properties": {
@@ -693,6 +725,11 @@
             "type": "integer",
             "title": "Failed Files"
           },
+          "warning_files": {
+            "type": "integer",
+            "title": "Warning Files",
+            "default": 0
+          },
           "created_at": {
             "type": "string",
             "title": "Created At"
@@ -713,7 +750,7 @@
           "updated_at"
         ],
         "title": "BatchSummaryResponse",
-        "description": "One batch in the list.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    status (BatchStatus): Current batch status.\n    total_files (int): Total number of files in the batch.\n    completed_files (int): Number of completed files.\n    failed_files (int): Number of failed files.\n    created_at (str): When the batch was created.\n    updated_at (str): When the batch last changed."
+        "description": "One batch in the list.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    status (BatchStatus): Current batch status.\n    total_files (int): Total number of files in the batch.\n    completed_files (int): Number of completed files.\n    failed_files (int): Number of failed files.\n    warning_files (int): Completed files whose result is missing something.\n    created_at (str): When the batch was created.\n    updated_at (str): When the batch last changed."
       },
       "Body_ingest_files_api_v1_ingest_post": {
         "properties": {
@@ -845,6 +882,73 @@
         "title": "IngestResponse",
         "description": "Response model for file ingestion.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    status (BatchStatus): Batch status.\n    total_files (int): Total number of files uploaded.\n    jobs (list[JobResponse]): List of created jobs.\n    tracked (bool): Whether the batch was queued, so its status can be\n        followed. False when background processing is turned off.\n    rejected (list[RejectedFile]): Files that were not accepted, with the reason.\n    message (str): Human-readable message."
       },
+      "JobAttempt": {
+        "properties": {
+          "attempt": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Attempt"
+          },
+          "trace_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Trace Id"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "completed_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "attempt",
+          "trace_id"
+        ],
+        "title": "JobAttempt",
+        "description": "An earlier, failed run of a job that was then retried.\n\nAttributes:\n    attempt (int): Number of the run, starting at 1.\n    trace_id (UUID): Identifies the run in the logs of every service.\n    error_code (str | None): Machine-readable failure reason.\n    error_message (str | None): What the user was told.\n    started_at (datetime | None): When processing started.\n    completed_at (datetime | None): When the run failed."
+      },
       "JobDetailResponse": {
         "properties": {
           "job_id": {
@@ -921,10 +1025,29 @@
             "title": "Has Result",
             "default": false
           },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/JobWarning"
+            },
+            "type": "array",
+            "title": "Warnings"
+          },
           "retry_count": {
             "type": "integer",
             "title": "Retry Count",
             "default": 0
+          },
+          "retryable": {
+            "type": "boolean",
+            "title": "Retryable",
+            "default": false
+          },
+          "previous_attempts": {
+            "items": {
+              "$ref": "#/components/schemas/JobAttempt"
+            },
+            "type": "array",
+            "title": "Previous Attempts"
           },
           "created_at": {
             "type": "string",
@@ -967,7 +1090,7 @@
           "created_at"
         ],
         "title": "JobDetailResponse",
-        "description": "Response model for job details.\n\nAttributes:\n    job_id (UUID): Unique job identifier.\n    batch_id (UUID): Parent batch identifier.\n    trace_id (UUID): Identifies the processing run in the logs of every service.\n    filename (str): Original filename.\n    file_type (str): MIME type of the file.\n    file_size_bytes (int): Size in bytes.\n    classification (FileClassification): File classification.\n    pipeline (Pipeline): Target processing pipeline.\n    status (JobStatus): Current job status.\n    error_code (str | None): Machine-readable failure reason.\n    error_message (str | None): Error message if failed.\n    suggested_action (str | None): What the user can do about the failure.\n    has_result (bool): Whether there is a result to download.\n    retry_count (int): Number of retry attempts.\n    created_at (str): When the job was created.\n    started_at (str | None): When processing started.\n    completed_at (str | None): When processing completed."
+        "description": "Response model for job details.\n\nAttributes:\n    job_id (UUID): Unique job identifier.\n    batch_id (UUID): Parent batch identifier.\n    trace_id (UUID): Identifies the processing run in the logs of every service.\n    filename (str): Original filename.\n    file_type (str): MIME type of the file.\n    file_size_bytes (int): Size in bytes.\n    classification (FileClassification): File classification.\n    pipeline (Pipeline): Target processing pipeline.\n    status (JobStatus): Current job status.\n    error_code (str | None): Machine-readable failure reason.\n    error_message (str | None): Error message if failed.\n    suggested_action (str | None): What the user can do about the failure.\n    has_result (bool): Whether there is a result to download.\n    warnings (list[JobWarning]): What the result is missing. A completed job\n        with warnings is not complete.\n    retry_count (int): Number of retry attempts.\n    retryable (bool): Whether the job failed for a reason that running it\n        again could overcome.\n    previous_attempts (list[JobAttempt]): Failed runs before this one, oldest\n        first.\n    created_at (str): When the job was created.\n    started_at (str | None): When processing started.\n    completed_at (str | None): When processing completed."
       },
       "JobResponse": {
         "properties": {
@@ -1021,6 +1144,57 @@
         ],
         "title": "JobStatus",
         "description": "Status of an individual job.\n\nAttributes:\n    QUEUED: Job is queued for processing.\n    PROCESSING: Job is currently being processed.\n    COMPLETED: Job completed successfully.\n    FAILED: Job failed after all retries."
+      },
+      "JobWarning": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code",
+            "description": "Machine-readable reason"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "description": "What is missing from the result"
+          },
+          "suggested_action": {
+            "type": "string",
+            "title": "Suggested Action",
+            "description": "What the user can do about it"
+          },
+          "pages_processed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pages Processed",
+            "description": "Pages that are in the result"
+          },
+          "pages_missing": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pages Missing",
+            "description": "Pages that are not in the result"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "suggested_action"
+        ],
+        "title": "JobWarning",
+        "description": "One thing a result is missing.\n\nAttributes:\n    code (str): Machine-readable reason (see `JobWarningCode`).\n    message (str): What is missing, in words a user understands.\n    suggested_action (str): What the user can do about it.\n    pages_processed (int | None): Pages that are in the result, if known.\n    pages_missing (int | None): Pages that are not in the result, if known."
       },
       "Pipeline": {
         "type": "string",
@@ -1117,6 +1291,64 @@
         ],
         "title": "RejectedFile",
         "description": "A file of an upload that was not accepted.\n\nAttributes:\n    filename (str): Original filename.\n    reason (str): Why the file was refused, in words meant for the user."
+      },
+      "TypeLimit": {
+        "properties": {
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "extensions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Extensions"
+          },
+          "max_file_size_mb": {
+            "type": "integer",
+            "title": "Max File Size Mb"
+          }
+        },
+        "type": "object",
+        "required": [
+          "label",
+          "extensions",
+          "max_file_size_mb"
+        ],
+        "title": "TypeLimit",
+        "description": "A smaller size limit that applies to some file types.\n\nAttributes:\n    label (str): What the user calls these files.\n    extensions (list[str]): Filename endings the limit applies to.\n    max_file_size_mb (int): Largest accepted file, in units of 1024 * 1024 bytes."
+      },
+      "UploadLimits": {
+        "properties": {
+          "max_file_size_mb": {
+            "type": "integer",
+            "title": "Max File Size Mb"
+          },
+          "max_files_per_upload": {
+            "type": "integer",
+            "title": "Max Files Per Upload"
+          },
+          "max_upload_total_mb": {
+            "type": "integer",
+            "title": "Max Upload Total Mb"
+          },
+          "type_limits": {
+            "items": {
+              "$ref": "#/components/schemas/TypeLimit"
+            },
+            "type": "array",
+            "title": "Type Limits"
+          }
+        },
+        "type": "object",
+        "required": [
+          "max_file_size_mb",
+          "max_files_per_upload",
+          "max_upload_total_mb"
+        ],
+        "title": "UploadLimits",
+        "description": "What an upload may contain.\n\nAttributes:\n    max_file_size_mb (int): Largest accepted file of any type.\n    max_files_per_upload (int): Most files in one upload.\n    max_upload_total_mb (int): Largest combined size of one upload.\n    type_limits (list[TypeLimit]): Smaller limits for some file types."
       },
       "UserResponse": {
         "properties": {

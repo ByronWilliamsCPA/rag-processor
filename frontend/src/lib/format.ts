@@ -27,6 +27,7 @@ interface FileCounts {
   total_files: number
   completed_files: number
   failed_files: number
+  warning_files?: number
 }
 
 /** Files that are done, whether they succeeded or failed. */
@@ -34,10 +35,12 @@ export function countFinished(batch: FileCounts): number {
   return Math.min(batch.completed_files + batch.failed_files, batch.total_files)
 }
 
-/** Progress in words, e.g. `3 of 5 finished, 1 failed`. */
+/** Progress in words, e.g. `3 of 5 finished, 1 failed, 1 incomplete`. */
 export function formatProgress(batch: FileCounts): string {
-  const finished = `${countFinished(batch)} of ${batch.total_files} finished`
-  return batch.failed_files > 0 ? `${finished}, ${batch.failed_files} failed` : finished
+  const parts = [`${countFinished(batch)} of ${batch.total_files} finished`]
+  if (batch.failed_files > 0) parts.push(`${batch.failed_files} failed`)
+  if (batch.warning_files) parts.push(`${batch.warning_files} incomplete`)
+  return parts.join(', ')
 }
 
 const DATE_TIME = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' })

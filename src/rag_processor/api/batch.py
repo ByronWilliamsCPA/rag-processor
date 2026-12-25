@@ -7,6 +7,7 @@ retries failed jobs.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import TYPE_CHECKING, Annotated
 from uuid import UUID
 
@@ -35,10 +36,12 @@ from rag_processor.models.batch import (
 from rag_processor.models.job import (
     FileClassification,
     Job,
+    JobAttempt,
     JobStatus,
     Pipeline,
 )
-from rag_processor.models.job_errors import suggested_action_for
+from rag_processor.models.job_errors import is_retryable, suggested_action_for
+from rag_processor.models.job_warnings import JobWarning
 from rag_processor.queue.jobs import (
     get_batch_status_async,
     get_job_status_async,
@@ -47,9 +50,15 @@ from rag_processor.queue.jobs import (
 from rag_processor.queue.redis_store import get_redis_store
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
+    from rag_processor.models.batch import Batch
+
 router = APIRouter(prefix="/batch", tags=["batch"])
+
+# Describes the files of a batch archive. No result folder can have this name.
+METADATA_NAME = "metadata.json"
 
 
 class JobDetailResponse(BaseModel):
@@ -69,7 +78,13 @@ class JobDetailResponse(BaseModel):
         error_message (str | None): Error message if failed.
         suggested_action (str | None): What the user can do about the failure.
         has_result (bool): Whether there is a result to download.
+        warnings (list[JobWarning]): What the result is missing. A completed job
+            with warnings is not complete.
         retry_count (int): Number of retry attempts.
+        retryable (bool): Whether the job failed for a reason that running it
+            again could overcome.
+        previous_attempts (list[JobAttempt]): Failed runs before this one, oldest
+            first.
         created_at (str): When the job was created.
         started_at (str | None): When processing started.
         completed_at (str | None): When processing completed.
@@ -88,7 +103,10 @@ class JobDetailResponse(BaseModel):
     error_message: str | None = None
     suggested_action: str | None = None
     has_result: bool = False
+    warnings: list[JobWarning] = Field(default_factory=list)
     retry_count: int = 0
+    retryable: bool = False
+    previous_attempts: list[JobAttempt] = Field(default_factory=list)
     created_at: str
     started_at: str | None = None
     completed_at: str | None = None
@@ -117,7 +135,10 @@ class JobDetailResponse(BaseModel):
             error_message=job.error_message,
             suggested_action=suggested_action_for(job.error_code),
             has_result=has_result(job),
+            warnings=job.warnings,
             retry_count=job.retry_count,
+            retryable=(job.status is JobStatus.FAILED and is_retryable(job.error_code)),
+            previous_attempts=job.previous_attempts,
             created_at=job.created_at.isoformat(),
             started_at=job.started_at.isoformat() if job.started_at else None,
             completed_at=job.completed_at.isoformat() if job.completed_at else None,
@@ -134,6 +155,7 @@ class BatchDetailResponse(BaseModel):
         total_files (int): Total number of files in the batch.
         completed_files (int): Number of completed files.
         failed_files (int): Number of failed files.
+        warning_files (int): Completed files whose result is missing something.
         created_at (str): When the batch was created.
         jobs (list[JobDetailResponse]): List of jobs in the batch.
     """
@@ -144,6 +166,7 @@ class BatchDetailResponse(BaseModel):
     total_files: int
     completed_files: int = 0
     failed_files: int = 0
+    warning_files: int = 0
     created_at: str
     jobs: list[JobDetailResponse] = Field(default_factory=list)
 
@@ -157,6 +180,7 @@ class BatchSummaryResponse(BaseModel):
         total_files (int): Total number of files in the batch.
         completed_files (int): Number of completed files.
         failed_files (int): Number of failed files.
+        warning_files (int): Completed files whose result is missing something.
         created_at (str): When the batch was created.
         updated_at (str): When the batch last changed.
     """
@@ -166,6 +190,7 @@ class BatchSummaryResponse(BaseModel):
     total_files: int
     completed_files: int
     failed_files: int
+    warning_files: int = 0
     created_at: str
     updated_at: str
 
@@ -232,6 +257,7 @@ async def list_batches(
                 total_files=batch.total_files,
                 completed_files=batch.completed_files,
                 failed_files=batch.failed_files,
+                warning_files=batch.warning_files,
                 created_at=batch.created_at.isoformat(),
                 updated_at=batch.updated_at.isoformat(),
             )
@@ -289,21 +315,73 @@ def _attachment(path: Path, filename: str, media_type: str) -> FileResponse:
 
 
 async def _zip_attachment(
-    entries: list[tuple[str, Path]], filename: str
+    entries: list[tuple[str, Path]],
+    filename: str,
+    texts: Mapping[str, str] | None = None,
 ) -> FileResponse:
     """Package files and send the archive, deleting it afterwards.
 
     Args:
         entries (list[tuple[str, Path]]): Name in the archive and source file.
         filename (str): Name to save the archive as.
+        texts (Mapping[str, str] | None): Further members given as text.
 
     Returns:
         FileResponse: The response.
     """
-    archive = await asyncio.to_thread(write_zip, entries)
+    archive = await asyncio.to_thread(write_zip, entries, texts)
     response = _attachment(archive, filename, "application/zip")
     response.background = BackgroundTask(archive.unlink, missing_ok=True)
     return response
+
+
+def _describe_job(
+    job: Job, folder: str | None, result_names: list[str]
+) -> dict[str, object]:
+    """Describe one file of a batch for the archive's metadata.
+
+    Args:
+        job (Job): The job.
+        folder (str | None): Its folder in the archive, or None if it has none.
+        result_names (list[str]): Names of its results in the archive.
+
+    Returns:
+        dict[str, object]: The entry.
+    """
+    details = JobDetailResponse.from_job(job)
+    return {
+        "name": details.filename,
+        "status": details.status.value,
+        "error_code": details.error_code,
+        "warnings": [warning.model_dump() for warning in details.warnings],
+        "trace_id": str(details.trace_id),
+        "started_at": details.started_at,
+        "completed_at": details.completed_at,
+        "path": folder,
+        "result_files": result_names,
+    }
+
+
+def _batch_metadata(batch: Batch, files: list[dict[str, object]]) -> str:
+    """Write the description of a batch archive.
+
+    Personal data about the uploader stays out: the archive is often passed on.
+
+    Args:
+        batch (Batch): The batch.
+        files (list[dict[str, object]]): One entry per file, in upload order.
+
+    Returns:
+        str: JSON.
+    """
+    metadata = {
+        "batch_id": str(batch.batch_id),
+        "status": batch.status.value,
+        "created_at": batch.created_at.isoformat(),
+        "updated_at": batch.updated_at.isoformat(),
+        "files": files,
+    }
+    return json.dumps(metadata, indent=2, ensure_ascii=False)
 
 
 @router.get(
@@ -351,7 +429,11 @@ async def get_job_result(
     "/{batch_id}/results",
     response_class=FileResponse,
     summary="Download batch results",
-    description="Download the results of every completed job as one ZIP archive.",
+    description=(
+        "Download the results of every completed job as one ZIP archive. Its "
+        "`metadata.json` lists every file of the batch with its status, error "
+        "code, warnings, trace ID and folder in the archive."
+    ),
     responses={404: {"description": "Batch or results not found"}},
 )
 async def get_batch_results(
@@ -365,7 +447,8 @@ async def get_batch_results(
         user (Annotated[CloudflareUser, Depends(get_current_user)]): Authenticated user.
 
     Returns:
-        FileResponse: ZIP with one folder per completed job.
+        FileResponse: ZIP with one folder per completed job and a description
+        of all jobs.
 
     Raises:
         HTTPException: 404 if the caller has no such batch or it has no results.
@@ -380,17 +463,24 @@ async def get_batch_results(
 
     ordered = sorted(jobs, key=lambda job: (job.created_at, str(job.job_id)))
     entries: list[tuple[str, Path]] = []
+    described: list[dict[str, object]] = []
     for number, job in enumerate(ordered, start=1):
         # The number keeps folders apart when two uploads share a name.
         folder = f"{number:03d}-{safe_stem(job.filename)}"
         files = await asyncio.to_thread(result_files, job)
-        entries.extend((f"{folder}/{path.name}", path) for path in files)
+        names = [f"{folder}/{path.name}" for path in files]
+        entries.extend(zip(names, files, strict=True))
+        described.append(_describe_job(job, folder if names else None, names))
     if not entries:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, detail="This batch has no results"
         )
 
-    return await _zip_attachment(entries, f"batch-{str(batch_id)[:8]}-results.zip")
+    return await _zip_attachment(
+        entries,
+        f"batch-{str(batch_id)[:8]}-results.zip",
+        {METADATA_NAME: _batch_metadata(batch, described)},
+    )
 
 
 @router.post(
@@ -490,6 +580,7 @@ async def get_batch(
         total_files=batch.total_files,
         completed_files=batch.completed_files,
         failed_files=batch.failed_files,
+        warning_files=batch.warning_files,
         created_at=batch.created_at.isoformat(),
         jobs=[JobDetailResponse.from_job(job) for job in jobs],
     )

@@ -1,7 +1,8 @@
-"""Deletion of uploaded files and results whose records have expired."""
+"""Removal of what is left behind once records have expired."""
 
 from __future__ import annotations
 
+import os
 import shutil
 import time
 from pathlib import Path
@@ -78,7 +79,8 @@ def remove_expired_files() -> int:
     store.mark_folders(recorded)
     expired = store.finished_folders() - recorded.referenced
     removed = 0
-    for root in {Path(settings.upload_dir), Path(settings.result_dir)}:
+    roots = {Path(settings.upload_dir), Path(settings.result_dir)}
+    for root in roots:
         if not root.is_dir():
             continue
         for folder in root.iterdir():
@@ -93,6 +95,27 @@ def remove_expired_files() -> int:
                     error=str(exc),
                 )
                 continue
-            store.forget_folder(folder.name)
+            store.forget_folders(folder.name)
             removed += 1
+    # Failed work leaves no result folder, and folders can be removed by hand.
+    # #EDGE: Data integrity: with a directory missing, its folders only look gone.
+    # #VERIFY: forget nothing then. A forgotten folder is never deleted, so a
+    # mistake here keeps files.
+    if all(root.is_dir() for root in roots):
+        store.forget_folders(
+            *(
+                name
+                for name in expired
+                if not any(os.path.lexists(root / name) for root in roots)
+            )
+        )
     return removed
+
+
+def prune_batch_lists() -> int:
+    """Remove expired batches from the lists of the users who uploaded them.
+
+    Returns:
+        int: Number of entries removed.
+    """
+    return get_redis_store().prune_batch_lists()

@@ -134,6 +134,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **routing**: slides, short letters and other documents with little text and nothing else to read are no longer
   taken for scans.
 - **ingest**: PDFs with white space before their header are no longer refused at upload.
+- **results**: a PDF of which only the first 100 pages were processed, or a multi-page TIFF of which only the first
+  page was, is no longer presented as complete.
+- **ingest**: files over a processing service's size limit are refused at upload with a reason that names the limit.
+- **pipelines**: a request that times out is retried where that is safe.
+- **web**: upload errors and the API status box no longer show raw status codes.
+- **storage**: Redis bookkeeping for file cleanup and per-user batch lists no longer grows without limit.
 
 ### Security
 
@@ -168,6 +174,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **frontend**: nginx writes request paths to its log without the query string, which can carry an access token on a
   WebSocket URL.
 - **routing**: warnings from the PDF parser no longer write text from uploaded files to the logs.
+- **ingest**: oversized uploads are refused with 413 before being stored, unread when the length is declared.
 
 ### Added
 
@@ -229,6 +236,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **routing**: `scripts/measure_routing.py` measures routing accuracy on a generated labelled set, or on a local
   folder of files with a labels CSV, and `docs/guides/routing-accuracy.md` records the result: 88.0% on the
   generated set, short of the 95% target. A test fails when a correctly routed sample regresses.
+- **results**: jobs and batches report warnings (`pages_truncated`, `warning_files`) in the API, the web page and
+  the stored result.
+- **ingest**: `GET /api/v1/ingest/limits` and the settings `PREPARE_DOC_MAX_FILE_SIZE_MB` (default 50) and
+  `PREPARE_AUDIO_MAX_FILE_SIZE_MB` (default 500).
+- **jobs**: a retried job keeps its earlier runs (`previous_attempts`), and failures say whether a retry can help
+  (`retryable`).
+- **results**: the batch ZIP contains `metadata.json` describing every file, without e-mail addresses.
 
 ### Changed
 
@@ -266,6 +280,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **tests**: the coverage floor is no longer part of the pytest options (run `pytest --cov-fail-under=80` to enforce
   it), and the `unit` and `integration` markers follow the test directory.
 - **ci**: pull request checks now fail on dead code and on broken links between documentation files.
+- **pipelines**: Prepare-Doc jobs have a 2760 s deadline (was 900 s) with up to 900 s per attempt, and status and
+  result requests are repeated after 60 s without an answer.
+- **pipelines**: a service's "file too large" answer is reported as `file_too_large` instead of `file_rejected`.
+- **web**: Retry is offered only for failures that a retry can overcome.
 
 ### Removed
 

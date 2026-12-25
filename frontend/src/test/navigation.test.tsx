@@ -13,6 +13,8 @@ import { mockApi, mockNetworkDown, restoreApi, type MockRequest } from './mockAp
 
 vi.mock('@/components/ApiStatus', () => ({ ApiStatus: () => null }))
 vi.mock('@/components/Header', () => ({ Header: () => null }))
+// The server's limits are tested in uploadLimits.test.tsx
+vi.mock('@/hooks/useUploadLimits', () => ({ useUploadLimits: () => null }))
 
 const LIST = 'GET /api/v1/batch'
 const INGEST = 'POST /api/v1/ingest'

@@ -21,6 +21,16 @@ function isHealthReport(data: unknown): data is HealthReport {
   return typeof data === 'object' && data !== null && 'status' in data && data.status === 'ok'
 }
 
+/** Say what is wrong, without the status codes and library messages. */
+function describeFailure(err: unknown): string {
+  const response = axios.isAxiosError(err) ? err.response : undefined
+  if (!response) return 'The server could not be reached. Check your connection.'
+  if (response.status === 401 || response.status === 403) {
+    return 'You are signed out. Reload the page to sign in again.'
+  }
+  return 'The server is not available right now.'
+}
+
 async function fetchApiState(signal: AbortSignal): Promise<ApiState> {
   try {
     const { data } = await axios.get<unknown>(apiUrl('/health/live'), {
@@ -31,10 +41,7 @@ async function fetchApiState(signal: AbortSignal): Promise<ApiState> {
       ? { kind: 'connected', health: data }
       : { kind: 'offline', reason: 'The server did not return a health report' }
   } catch (err) {
-    return {
-      kind: 'offline',
-      reason: err instanceof Error ? err.message : 'Failed to connect to API',
-    }
+    return { kind: 'offline', reason: describeFailure(err) }
   }
 }
 

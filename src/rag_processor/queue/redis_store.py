@@ -16,7 +16,13 @@ import redis
 from rag_processor.core.config import settings
 from rag_processor.core.redis import get_redis_client
 from rag_processor.models.batch import TERMINAL_BATCH_STATUSES, Batch, BatchStatus
-from rag_processor.models.job import TERMINAL_JOB_STATUSES, Job, JobStatus
+from rag_processor.models.job import (
+    TERMINAL_JOB_STATUSES,
+    Job,
+    JobAttempt,
+    JobStatus,
+    add_attempt,
+)
 from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -396,11 +402,12 @@ class RedisStore:
                 pipe.multi()
                 return None
 
-            statuses = [
-                pipe.hget(f"{JOB_KEY_PREFIX}{job_id}", "status")
-                for job_id in pipe.smembers(jobs_key)
+            job_keys = [
+                f"{JOB_KEY_PREFIX}{job_id}" for job_id in pipe.smembers(jobs_key)
             ]
+            statuses = [pipe.hget(key, "status") for key in job_keys]
             known = [s for s in statuses if s is not None]
+            with_warnings = sum(bool(pipe.hget(key, "warnings")) for key in job_keys)
             completed = known.count(JobStatus.COMPLETED.value)
             failed = known.count(JobStatus.FAILED.value)
             status = _batch_status_from_counts(
@@ -417,6 +424,7 @@ class RedisStore:
                     "status": status.value,
                     "completed_files": str(completed),
                     "failed_files": str(failed),
+                    "warning_files": str(with_warnings),
                     "updated_at": datetime.now(tz=UTC).isoformat(),
                 },
             )
@@ -493,6 +501,7 @@ class RedisStore:
         error_code: str | None = None,
         error_message: str | None = None,
         result_path: str | None = None,
+        warnings: str | None = None,
         retry_count: int | None = None,
         started_at: str | None = None,
         completed_at: str | None = None,
@@ -509,6 +518,8 @@ class RedisStore:
             error_code (str | None): Machine-readable failure reason.
             error_message (str | None): Error message if failed.
             result_path (str | None): Folder that holds the results.
+            warnings (str | None): What the result is missing, as written by
+                `dump_warnings`.
             retry_count (int | None): Updated retry count.
             started_at (str | None): Processing start time (ISO format).
             completed_at (str | None): Processing completion time (ISO format).
@@ -524,6 +535,7 @@ class RedisStore:
             "error_code": error_code,
             "error_message": error_message,
             "result_path": result_path,
+            "warnings": warnings,
             "retry_count": retry_count,
             "started_at": started_at,
             "completed_at": completed_at,
@@ -663,13 +675,40 @@ class RedisStore:
         """
         return self._members(FINISHED_FOLDERS_KEY)
 
-    def forget_folder(self, name: str) -> None:
-        """Drop a deleted folder from the finished ones.
+    def forget_folders(self, *names: str) -> None:
+        """Drop folders that no longer exist from the finished ones.
 
         Args:
-            name (str): Folder name.
+            *names (str): Folder names.
         """
-        self._redis.srem(FINISHED_FOLDERS_KEY, name)
+        if names:
+            self._redis.srem(FINISHED_FOLDERS_KEY, *names)
+
+    def prune_batch_lists(self) -> int:
+        """Remove expired batches from every user's list of batches.
+
+        A list lives as long as its user uploads, so without this it keeps the
+        entries of expired batches until the user looks at it.
+
+        Returns:
+            int: Number of entries removed.
+        """
+        removed = 0
+        for index in self._redis.scan_iter(match=f"{USER_BATCHES_KEY_PREFIX}*"):
+            batch_ids = cast("list[str]", self._redis.zrevrange(index, 0, -1))
+            pipe = self._redis.pipeline(transaction=False)
+            for batch_id in batch_ids:
+                pipe.exists(f"{BATCH_KEY_PREFIX}{batch_id}")
+            # A batch is written before it is listed, so a missing one is gone
+            gone = [
+                batch_id
+                for batch_id, found in zip(batch_ids, pipe.execute(), strict=True)
+                if not found
+            ]
+            if gone:
+                self._redis.zrem(index, *gone)
+                removed += len(gone)
+        return removed
 
     def get_batches_by_email(self, email: str) -> list[Batch]:
         """List the batches that were uploaded under an email address.
@@ -710,6 +749,8 @@ class RedisStore:
     def requeue_failed_job(self, job_id: UUID | str, trace_id: UUID) -> bool:
         """Reset a failed job so that it can be run again.
 
+        The failed run is kept in the job's history.
+
         Args:
             job_id (UUID | str): Job identifier.
             trace_id (UUID): Identifier for the new run.
@@ -726,6 +767,23 @@ class RedisStore:
                 return False
             retries = int(pipe.hget(key, "retry_count") or 0)
             batch_id = _hget_optional(pipe, key, "batch_id")
+            previous = JobAttempt.model_validate(
+                {
+                    "attempt": retries + 1,
+                    # Jobs written before runs had a trace ID used their own
+                    "trace_id": _hget_optional(pipe, key, "trace_id") or str(job_id),
+                    **{
+                        name: _hget_optional(pipe, key, name) or None
+                        for name in (
+                            "error_code",
+                            "error_message",
+                            "started_at",
+                            "completed_at",
+                        )
+                    },
+                }
+            )
+            attempts = add_attempt(_hget_optional(pipe, key, "attempts"), previous)
             pipe.multi()
             # The uploads are needed again. Not left to the next cleanup run,
             # which may come only after the records have expired.
@@ -737,9 +795,11 @@ class RedisStore:
                     "status": JobStatus.QUEUED.value,
                     "trace_id": str(trace_id),
                     "retry_count": str(retries + 1),
+                    "attempts": attempts,
                     "error_code": "",
                     "error_message": "",
                     "result_path": "",
+                    "warnings": "",
                     "started_at": "",
                     "completed_at": "",
                     "updated_at": datetime.now(tz=UTC).isoformat(),

@@ -9,8 +9,13 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter
 
+from rag_processor.models.job_warnings import (
+    JobWarning,
+    dump_warnings,
+    load_warnings,
+)
 from rag_processor.utils.time_utils import parse_iso_datetime as _parse_iso_datetime
 
 UTC = timezone.utc  # noqa: UP017
@@ -90,6 +95,46 @@ class Pipeline(StrEnum):
     NONE = "none"
 
 
+class JobAttempt(BaseModel):
+    """An earlier, failed run of a job that was then retried.
+
+    Attributes:
+        attempt (int): Number of the run, starting at 1.
+        trace_id (UUID): Identifies the run in the logs of every service.
+        error_code (str | None): Machine-readable failure reason.
+        error_message (str | None): What the user was told.
+        started_at (datetime | None): When processing started.
+        completed_at (datetime | None): When the run failed.
+    """
+
+    attempt: int = Field(..., ge=1)
+    trace_id: UUID
+    error_code: str | None = None
+    error_message: str | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+
+
+# Older attempts are dropped, so that a job retried over and over stays small.
+MAX_STORED_ATTEMPTS = 20
+_ATTEMPTS = TypeAdapter(list[JobAttempt])
+
+
+def add_attempt(stored: str | None, attempt: JobAttempt) -> str:
+    """Add a run to a job's stored history.
+
+    Args:
+        stored (str | None): The history as stored, or nothing.
+        attempt (JobAttempt): The run to add.
+
+    Returns:
+        str: The new history, as JSON.
+    """
+    attempts = _ATTEMPTS.validate_json(stored) if stored else []
+    attempts.append(attempt)
+    return _ATTEMPTS.dump_json(attempts[-MAX_STORED_ATTEMPTS:]).decode()
+
+
 class Job(BaseModel):
     """A single file processing job.
 
@@ -110,7 +155,9 @@ class Job(BaseModel):
         error_message (str | None): Error message if failed.
         result_path (str | None): Folder with the results, relative to
             `settings.result_dir`. Set once the job is completed.
+        warnings (list[JobWarning]): What a completed job's result is missing.
         retry_count (int): Number of retry attempts.
+        previous_attempts (list[JobAttempt]): Runs before this one, oldest first.
         max_retries (int): Maximum retry attempts allowed.
         created_at (datetime): When the job was created.
         updated_at (datetime): When the job was last updated.
@@ -142,8 +189,14 @@ class Job(BaseModel):
     result_path: str | None = Field(
         default=None, description="Result folder, relative to the result directory"
     )
+    warnings: list[JobWarning] = Field(
+        default_factory=list, description="What the result is missing"
+    )
     retry_count: int = Field(default=0, ge=0, description="Current retry count")
     max_retries: int = Field(default=3, ge=0, description="Maximum retries")
+    previous_attempts: list[JobAttempt] = Field(
+        default_factory=list, description="Runs before this one, oldest first"
+    )
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(tz=UTC),
         description="Job creation timestamp",
@@ -219,8 +272,14 @@ class Job(BaseModel):
             "error_code": self.error_code or "",
             "error_message": self.error_message or "",
             "result_path": self.result_path or "",
+            "warnings": dump_warnings(self.warnings),
             "retry_count": str(self.retry_count),
             "max_retries": str(self.max_retries),
+            "attempts": (
+                _ATTEMPTS.dump_json(self.previous_attempts).decode()
+                if self.previous_attempts
+                else ""
+            ),
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
             "started_at": self.started_at.isoformat() if self.started_at else "",
@@ -254,8 +313,14 @@ class Job(BaseModel):
             error_code=data.get("error_code") or None,
             error_message=data["error_message"] or None,
             result_path=data.get("result_path") or None,
+            warnings=load_warnings(data.get("warnings")),
             retry_count=int(data["retry_count"]),
             max_retries=int(data["max_retries"]),
+            previous_attempts=(
+                _ATTEMPTS.validate_json(data["attempts"])
+                if data.get("attempts")
+                else []
+            ),
             created_at=_parse_iso_datetime(data["created_at"]),
             updated_at=_parse_iso_datetime(data["updated_at"]),
             started_at=(

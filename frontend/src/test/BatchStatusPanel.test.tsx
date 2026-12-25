@@ -105,6 +105,47 @@ describe('BatchStatusPanel', () => {
     })
   })
 
+  describe('incomplete results', () => {
+    const warning = {
+      code: 'pages_truncated',
+      message:
+        'Only the first 100 of 130 pages were processed. The other 30 page(s) are not in the result.',
+      suggested_action: 'Split the document into smaller files and upload them again.',
+    }
+
+    it('says what a completed file is missing and keeps the download', async () => {
+      reply = {
+        body: batch([job({ status: 'completed', has_result: true, warnings: [warning] })], {
+          status: 'completed',
+          warning_files: 1,
+        }),
+      }
+      mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+
+      expect(screen.getByRole('status')).toHaveTextContent('1 of 1 finished, 1 incomplete')
+      expect(row('report.pdf')).toHaveTextContent(`Incomplete result: ${warning.message}`)
+      expect(row('report.pdf')).toHaveTextContent(warning.suggested_action)
+      expect(
+        screen.getByRole('button', { name: 'Download result for report.pdf' })
+      ).toBeInTheDocument()
+    })
+
+    it('says nothing about a complete result', async () => {
+      reply = {
+        body: batch([job({ status: 'completed', has_result: true })], {
+          status: 'completed',
+          warning_files: 0,
+        }),
+      }
+      mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+
+      expect(row('report.pdf')).not.toHaveTextContent('Incomplete result')
+      expect(screen.getByRole('status')).not.toHaveTextContent('incomplete')
+    })
+  })
+
   describe('updates', () => {
     it('polls every 5 seconds until the socket is connected', async () => {
       const requests = mockApi({ [GET_BATCH]: () => reply })
@@ -496,6 +537,52 @@ describe('BatchStatusPanel', () => {
         'There is nothing to download'
       )
       expect(saved).toHaveLength(0)
+    })
+  })
+
+  describe('after a failure', () => {
+    it('offers no retry when it would fail the same way again', async () => {
+      reply = {
+        body: batch(
+          [
+            failedJob({
+              filename: 'sheet.xlsx',
+              retryable: false,
+              error_code: 'unsupported_file_type',
+              error_message: 'This type of file cannot be processed yet.',
+              suggested_action: 'Convert the file to PDF and upload it again.',
+            }),
+          ],
+          { status: 'failed' }
+        ),
+      }
+      mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+
+      expect(row('sheet.xlsx')).toHaveTextContent('Convert the file to PDF and upload it again.')
+      expect(screen.queryByRole('button', { name: 'Retry sheet.xlsx' })).not.toBeInTheDocument()
+    })
+
+    it('shows what happened in earlier attempts', async () => {
+      const attempt = {
+        attempt: 1,
+        trace_id: 'trace-1',
+        error_code: 'service_unavailable',
+        error_message: 'The processing service is not available right now.',
+        started_at: '2026-12-25T10:00:00Z',
+        completed_at: '2026-12-25T10:01:00Z',
+      }
+      reply = {
+        body: batch([failedJob({ retry_count: 1, previous_attempts: [attempt] })], {
+          status: 'failed',
+        }),
+      }
+      mockApi({ [GET_BATCH]: () => reply })
+      await renderPanel()
+
+      expect(row('report.pdf')).toHaveTextContent('Earlier attempts (1)')
+      expect(row('report.pdf')).toHaveTextContent(attempt.error_message)
+      expect(screen.getByRole('button', { name: 'Retry report.pdf' })).toBeInTheDocument()
     })
   })
 

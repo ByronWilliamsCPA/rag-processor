@@ -14,6 +14,7 @@ from uuid import UUID
 from rag_processor.models.job_errors import JobErrorCode
 from rag_processor.pipelines.client import json_object
 from rag_processor.pipelines.errors import PipelineError
+from rag_processor.pipelines.outcome import AdapterResult
 from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -32,9 +33,7 @@ FIRST_POLL_SECONDS = 2.0
 MAX_POLL_SECONDS = 15.0
 
 
-def run(
-    job: Job, client: ServiceClient, options: Mapping[str, str]
-) -> dict[str, bytes]:
+def run(job: Job, client: ServiceClient, options: Mapping[str, str]) -> AdapterResult:
     """Have Prepare-Audio transcribe a recording.
 
     Args:
@@ -43,7 +42,7 @@ def run(
         options (Mapping[str, str]): Extra form fields, for example `language`.
 
     Returns:
-        dict[str, bytes]: Result files by name.
+        AdapterResult: The result files.
 
     Raises:
         PipelineError: If the recording could not be transcribed.
@@ -74,7 +73,7 @@ def run(
             if exc.status != 404:
                 raise
             logger.warning("Artifact not available", artifact=name, problem=exc.detail)
-    return files
+    return AdapterResult(files)
 
 
 def _get_accepted_job(client: ServiceClient, path: str) -> httpx.Response:

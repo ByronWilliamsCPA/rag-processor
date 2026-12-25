@@ -118,7 +118,7 @@ def _audio_job(tmp_path: Path) -> Job:
 
 
 def _run(job: Job, handler: Handler) -> str:
-    return run_pipeline(job, transport=httpx.MockTransport(handler))
+    return run_pipeline(job, transport=httpx.MockTransport(handler)).result_path
 
 
 def _failure(job: Job, handler: Handler) -> PipelineError:
@@ -175,7 +175,7 @@ class TestPrepareDoc:
         ("response", "code"),
         [
             (httpx.Response(400, json={}), JobErrorCode.FILE_REJECTED),
-            (httpx.Response(413), JobErrorCode.FILE_REJECTED),
+            (httpx.Response(413), JobErrorCode.FILE_TOO_LARGE),
             (httpx.Response(422, json={}), JobErrorCode.PROCESSING_FAILED),
             (
                 httpx.Response(200, json={"status": "failed", "error": "x"}),

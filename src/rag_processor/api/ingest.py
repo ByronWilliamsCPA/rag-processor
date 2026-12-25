@@ -6,6 +6,7 @@ Provides endpoints for uploading files for RAG pipeline processing.
 from __future__ import annotations
 
 import asyncio
+import math
 import shutil
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -30,6 +31,11 @@ from rag_processor.api.idempotency import IdempotencyKey, run_once
 from rag_processor.auth.dependencies import get_current_user
 from rag_processor.auth.models import CloudflareUser
 from rag_processor.core.config import settings
+from rag_processor.middleware.upload_limit import (
+    UploadLimitRoute,
+    total_size_problem,
+    upload_too_large,
+)
 from rag_processor.models.batch import Batch, BatchStatus
 from rag_processor.models.job import (
     FileClassification,
@@ -38,6 +44,7 @@ from rag_processor.models.job import (
     Pipeline,
     Priority,
 )
+from rag_processor.pipelines.runner import size_limit, size_limits
 from rag_processor.queue.jobs import enqueue_batch_jobs
 from rag_processor.routing import FileRouter
 from rag_processor.routing.detector import MIME_EXTENSIONS
@@ -50,10 +57,14 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-router = APIRouter(prefix="/ingest", tags=["ingest"])
+router = APIRouter(prefix="/ingest", tags=["ingest"], route_class=UploadLimitRoute)
 
 # How much of an upload is held in memory at a time.
 UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+_MIB = 1024 * 1024
+# Spellings that people use besides the one a stored file is given.
+_OTHER_EXTENSIONS = {".jpg": (".jpeg",), ".tiff": (".tif",)}
 
 
 class JobResponse(BaseModel):
@@ -111,6 +122,36 @@ class IngestResponse(BaseModel):
     tracked: bool = False
     rejected: list[RejectedFile] = Field(default_factory=list)
     message: str = Field(default="Files uploaded successfully")
+
+
+class TypeLimit(BaseModel):
+    """A smaller size limit that applies to some file types.
+
+    Attributes:
+        label (str): What the user calls these files.
+        extensions (list[str]): Filename endings the limit applies to.
+        max_file_size_mb (int): Largest accepted file, in units of 1024 * 1024 bytes.
+    """
+
+    label: str
+    extensions: list[str]
+    max_file_size_mb: int
+
+
+class UploadLimits(BaseModel):
+    """What an upload may contain.
+
+    Attributes:
+        max_file_size_mb (int): Largest accepted file of any type.
+        max_files_per_upload (int): Most files in one upload.
+        max_upload_total_mb (int): Largest combined size of one upload.
+        type_limits (list[TypeLimit]): Smaller limits for some file types.
+    """
+
+    max_file_size_mb: int
+    max_files_per_upload: int
+    max_upload_total_mb: int
+    type_limits: list[TypeLimit] = Field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -211,7 +252,42 @@ def _inspect_file(
     routing = file_router.route_from_path(path, filename, mime_type=mime_type)
     if routing.rejection_reason:
         raise _FileRejectedError(routing.rejection_reason)
+    _check_service_limit(path.stat().st_size, routing.pipeline, mime_type, filename)
     return mime_type, routing
+
+
+def _check_service_limit(
+    size: int, pipeline: Pipeline, mime_type: str, filename: str
+) -> None:
+    """Refuse a file that the service which processes it would refuse.
+
+    Accepting it would only produce a job that always fails. Without background
+    processing no service is called, so there is nothing to check.
+
+    Args:
+        size (int): Size of the file in bytes.
+        pipeline (Pipeline): Pipeline the file is routed to.
+        mime_type (str): MIME type of the file.
+        filename (str): Name the file is sent to the service with.
+
+    Raises:
+        _FileRejectedError: If the file is over the service's limit.
+    """
+    if not settings.enqueue_enabled:
+        return
+    limit = size_limit(pipeline, mime_type, filename)
+    if limit is None or size <= limit.max_file_bytes:
+        return
+    # Rounded up, so that the size shown is never under the limit
+    shown = math.ceil(size * 10 / _MIB) / 10
+    rule = (
+        f"{limit.label} must be smaller than {limit.max_file_size_mb} MB to be "
+        "processed."
+        if limit.form_bytes
+        else f"{limit.label} over {limit.max_file_size_mb} MB cannot be processed."
+    )
+    msg = f"This file is {shown} MB. {rule}"
+    raise _FileRejectedError(msg, too_large=True)
 
 
 async def _store_file(
@@ -345,10 +421,8 @@ def _check_upload_limits(files: list[UploadFile]) -> None:
     Raises:
         HTTPException: 413 if a limit is exceeded.
     """
-    # #ASSUME: External Resources: Starlette has written the whole request to its
-    # own temp files and counted the bytes before this code runs, so this keeps an
-    # upload out of the upload directory but not out of the system temp directory.
-    # #VERIFY: cap the request body in front of the application as well.
+    # UploadLimitRoute has refused what is far over the limit before it was read.
+    # This counts the files themselves.
     problem: str | None = None
     if len(files) > settings.max_files_per_upload:
         problem = (
@@ -356,14 +430,9 @@ def _check_upload_limits(files: list[UploadFile]) -> None:
             f"the maximum is {settings.max_files_per_upload}"
         )
     elif sum(file.size or 0 for file in files) > settings.max_upload_total_bytes:
-        problem = (
-            f"Upload exceeds the maximum total size of {settings.max_upload_total_mb}MB"
-        )
+        problem = total_size_problem(settings.max_upload_total_mb)
     if problem:
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail={"message": "Upload is too large", "errors": [problem]},
-        )
+        raise upload_too_large(problem)
 
 
 async def _persist_and_enqueue(
@@ -621,6 +690,44 @@ async def _create_batch(
         rejected=rejected,
         message=message,
     )
+
+
+@router.get(
+    "/limits",
+    status_code=status.HTTP_200_OK,
+    summary="Get the upload limits",
+    description=(
+        "The largest file and upload that are accepted, including the smaller "
+        "limits of the services that process some file types."
+    ),
+)
+async def upload_limits() -> UploadLimits:
+    """Report what an upload may contain, so a client can check before sending.
+
+    Returns:
+        UploadLimits: The limits in force.
+    """
+    limits = UploadLimits(
+        max_file_size_mb=settings.max_file_size_mb,
+        max_files_per_upload=settings.max_files_per_upload,
+        max_upload_total_mb=settings.max_upload_total_mb,
+    )
+    if not settings.enqueue_enabled:
+        return limits
+    for limit, mime_types in size_limits(settings.allowed_mime_types):
+        if limit.max_file_size_mb >= settings.max_file_size_mb:
+            continue
+        extensions = {MIME_EXTENSIONS[t] for t in mime_types if t in MIME_EXTENSIONS}
+        for extension in list(extensions):
+            extensions.update(_OTHER_EXTENSIONS.get(extension, ()))
+        limits.type_limits.append(
+            TypeLimit(
+                label=limit.label,
+                extensions=sorted(extensions),
+                max_file_size_mb=limit.max_file_size_mb,
+            )
+        )
+    return limits
 
 
 @router.get(

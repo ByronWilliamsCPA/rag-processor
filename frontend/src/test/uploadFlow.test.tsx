@@ -11,6 +11,9 @@ import { useUploadStore } from '@/store/uploadStore'
 import type { IngestResponse } from '@/types/upload'
 import { mockApi, NoAnswer, restoreApi, type MockReply, type MockRequest } from './mockApi'
 
+// The server's limits are tested in uploadLimits.test.tsx
+vi.mock('@/hooks/useUploadLimits', () => ({ useUploadLimits: () => null }))
+
 const INGEST = 'POST /api/v1/ingest'
 
 const ingestResponse = {
@@ -166,6 +169,25 @@ describe('uploading files', () => {
 
     const expected = typeof detail === 'string' ? detail : detail.message
     expect(await screen.findByRole('alert')).toHaveTextContent(expected)
+  })
+
+  it.each([
+    [500, { error: 'InternalServerError', message: 'Internal server error' }, /had a problem/],
+    [502, '<html><body>502 Bad Gateway</body></html>', /not reachable right now/],
+    [504, '', /not reachable right now/],
+    [429, { error: 'Too Many Requests', message: 'Rate limit exceeded' }, /Too many requests/],
+    [422, { detail: [{ loc: ['body', 'files'], msg: 'Field required' }] }, /did not accept/],
+    [404, { detail: 'Not Found' }, /did not accept/],
+    [400, undefined, /did not accept/],
+  ])('explains a %i without a reason in plain words', async (status, body, expected) => {
+    mockApi({ [INGEST]: { status, body } })
+    renderUpload()
+    await selectFiles(file('report.pdf', 'application/pdf'))
+    fireEvent.click(screen.getByRole('button', { name: 'Upload Files' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent(expected)
+    expect(alert).not.toHaveTextContent(/status code|Not Found|\b[45]\d\d\b/)
   })
 
   it.each([

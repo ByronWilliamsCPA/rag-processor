@@ -23,6 +23,7 @@ class JobErrorCode(StrEnum):
         UNSUPPORTED_FILE_TYPE: No service can process this type of file.
         FILE_MISSING: The stored upload is gone.
         FILE_REJECTED: The service refused the file itself.
+        FILE_TOO_LARGE: The file is over the service's size limit.
         PROCESSING_FAILED: The service accepted the file but could not process it.
         SERVICE_UNAVAILABLE: The service did not answer, or kept failing.
     """
@@ -34,6 +35,7 @@ class JobErrorCode(StrEnum):
     UNSUPPORTED_FILE_TYPE = "unsupported_file_type"
     FILE_MISSING = "file_missing"
     FILE_REJECTED = "file_rejected"
+    FILE_TOO_LARGE = "file_too_large"
     PROCESSING_FAILED = "processing_failed"
     SERVICE_UNAVAILABLE = "service_unavailable"
 
@@ -45,10 +47,13 @@ class JobErrorInfo:
     Attributes:
         message (str): What went wrong, in plain language.
         suggested_action (str): What the user can do about it.
+        retryable (bool): Whether running the job again could succeed. False if
+            the file itself is the problem.
     """
 
     message: str
     suggested_action: str
+    retryable: bool = True
 
 
 _CATALOG: dict[JobErrorCode, JobErrorInfo] = {
@@ -76,16 +81,27 @@ _CATALOG: dict[JobErrorCode, JobErrorInfo] = {
     JobErrorCode.UNSUPPORTED_FILE_TYPE: JobErrorInfo(
         message="This type of file cannot be processed yet.",
         suggested_action="Convert the file to PDF and upload it again.",
+        retryable=False,
     ),
     JobErrorCode.FILE_MISSING: JobErrorInfo(
         message="The uploaded file is no longer stored.",
         suggested_action="Upload the file again.",
+        retryable=False,
     ),
     JobErrorCode.FILE_REJECTED: JobErrorInfo(
         message="The file could not be read. It may be damaged, too large or empty.",
         suggested_action=(
             "Check that the file opens on your computer, then upload it again."
         ),
+        retryable=False,
+    ),
+    JobErrorCode.FILE_TOO_LARGE: JobErrorInfo(
+        message="The file is larger than the processing service accepts.",
+        suggested_action=(
+            "Split the file into smaller parts and upload them again, or ask your"
+            " administrator to raise the service's size limit."
+        ),
+        retryable=False,
     ),
     JobErrorCode.PROCESSING_FAILED: JobErrorInfo(
         message="The file was read, but processing it failed.",
@@ -113,19 +129,45 @@ def describe_job_error(code: JobErrorCode) -> JobErrorInfo:
     return _CATALOG[code]
 
 
-def suggested_action_for(code: str | None) -> str | None:
-    """Return the suggested action for a stored code.
+def _catalog_entry(code: str | None) -> JobErrorInfo | None:
+    """Look up a code read back from storage.
 
     Args:
-        code (str | None): Code read back from storage. May be missing, or
-            unknown if it was written by a different version of the service.
+        code (str | None): The code. May be missing, or unknown if it was written
+            by a different version of the service.
 
     Returns:
-        str | None: The suggested action, or None if there is none.
+        JobErrorInfo | None: The entry, or None if there is none.
     """
     if not code:
         return None
     try:
-        return _CATALOG[JobErrorCode(code)].suggested_action
+        return _CATALOG[JobErrorCode(code)]
     except ValueError:
         return None
+
+
+def suggested_action_for(code: str | None) -> str | None:
+    """Return the suggested action for a stored code.
+
+    Args:
+        code (str | None): Code read back from storage.
+
+    Returns:
+        str | None: The suggested action, or None if there is none.
+    """
+    info = _catalog_entry(code)
+    return info.suggested_action if info else None
+
+
+def is_retryable(code: str | None) -> bool:
+    """Tell whether running a failed job again could succeed.
+
+    Args:
+        code (str | None): Code read back from storage.
+
+    Returns:
+        bool: False only for a known failure that would happen again.
+    """
+    info = _catalog_entry(code)
+    return info.retryable if info else True

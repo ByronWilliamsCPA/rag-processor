@@ -15,6 +15,9 @@ vi.mock('react-dropzone', () => ({
   })),
 }))
 
+// The server's limits are tested in uploadLimits.test.tsx
+vi.mock('@/hooks/useUploadLimits', () => ({ useUploadLimits: () => null }))
+
 // Mock the upload store
 vi.mock('@/store/uploadStore')
 

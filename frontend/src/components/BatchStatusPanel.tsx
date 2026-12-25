@@ -15,7 +15,7 @@ import {
   shortId,
 } from '@/lib/format'
 import { PIPELINE_LABELS } from '@/lib/labels'
-import { isBatchFinished, type BatchDetail, type BatchJob } from '@/types/batch'
+import { isBatchFinished, type BatchDetail, type BatchJob, type JobAttempt } from '@/types/batch'
 import './BatchStatusPanel.css'
 
 function describeDownloadError(status: number | undefined): string {
@@ -131,6 +131,27 @@ function DownloadAllButton({ batchId }: { batchId: string }) {
   )
 }
 
+function AttemptHistory({ attempts }: { attempts: JobAttempt[] }) {
+  return (
+    <details className="batch-job__history">
+      <summary>Earlier attempts ({attempts.length})</summary>
+      <ol>
+        {attempts.map((attempt) => (
+          <li key={attempt.attempt} value={attempt.attempt}>
+            {attempt.completed_at && (
+              <>
+                <time dateTime={attempt.completed_at}>{formatDateTime(attempt.completed_at)}</time>
+                {': '}
+              </>
+            )}
+            {attempt.error_message ?? 'This file could not be processed.'}
+          </li>
+        ))}
+      </ol>
+    </details>
+  )
+}
+
 interface JobRowProps {
   job: BatchJob
   onRetried: (job: BatchJob) => void
@@ -141,6 +162,7 @@ interface JobRowProps {
 function JobRow({ job, onRetried, onOutdated }: JobRowProps) {
   const rowRef = useRef<HTMLLIElement>(null)
   const isFailed = job.status === 'failed'
+  const canRetry = isFailed && job.retryable !== false
 
   const download = useAsyncAction(() => downloadJobResult(job), describeDownloadError)
   const retry = useAsyncAction(async () => {
@@ -170,6 +192,19 @@ function JobRow({ job, onRetried, onOutdated }: JobRowProps) {
 
       <StatusBadge status={job.status} />
 
+      {job.warnings && job.warnings.length > 0 && (
+        <div className="batch-job__warning">
+          {job.warnings.map((warning) => (
+            <div key={warning.code}>
+              <p>
+                <strong>Incomplete result:</strong> {warning.message}
+              </p>
+              <p>What to do: {warning.suggested_action}</p>
+            </div>
+          ))}
+        </div>
+      )}
+
       {isFailed && (
         <div className="batch-job__problem">
           <p>{job.error_message ?? 'This file could not be processed.'}</p>
@@ -177,7 +212,11 @@ function JobRow({ job, onRetried, onOutdated }: JobRowProps) {
         </div>
       )}
 
-      {(isFailed || job.has_result) && (
+      {job.previous_attempts && job.previous_attempts.length > 0 && (
+        <AttemptHistory attempts={job.previous_attempts} />
+      )}
+
+      {(canRetry || job.has_result) && (
         <div className="batch-job__actions">
           {job.has_result && (
             <button
@@ -190,7 +229,7 @@ function JobRow({ job, onRetried, onOutdated }: JobRowProps) {
               {download.isPending ? 'Downloading...' : 'Download result'}
             </button>
           )}
-          {isFailed && (
+          {canRetry && (
             <button
               type="button"
               className="btn btn-secondary btn-sm"
