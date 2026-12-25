@@ -69,6 +69,10 @@ class PipelineConfig(BaseModel):
         url (str): Base URL. Empty if the service is not set up.
         api_key_env (str): Environment variable that holds the API key.
         timeout (int): Seconds one job may take in total.
+        attempt_timeout (int | None): Seconds one upload of the file may wait
+            for the answer before it counts as timed out. None gives it all the
+            time the job has left, so that it cannot be tried again.
+        poll_timeout (int): The same for a status or result request.
         max_file_size_mb (int | None): Largest file the service accepts, as set
             in the service itself. None if it has no limit of its own.
         retries (RetryConfig): Retry behaviour.
@@ -81,6 +85,8 @@ class PipelineConfig(BaseModel):
     url: str = ""
     api_key_env: str = ""
     timeout: int = Field(default=900, ge=1)
+    attempt_timeout: int | None = Field(default=None, ge=1)
+    poll_timeout: int = Field(default=60, ge=1)
     max_file_size_mb: int | None = Field(default=None, ge=1)
     retries: RetryConfig = RetryConfig()
     options: dict[str, str] = Field(default_factory=dict)

@@ -129,6 +129,10 @@ While background processing is on, an upload over the limit of the service that 
 with a reason that names the limit. The API enforces this, so it needs the two size variables as well as the
 worker. `GET /api/v1/ingest/limits` reports the limits in force; the web page uses it.
 
+Time limits are set in `config/pipelines.yaml`. As shipped, Prepare-Doc has up to 900 seconds for a document and
+is asked up to three times, so a job can take 2760 seconds before it fails. Prepare-Audio has two hours for a
+recording. A status request that gets no answer within 60 seconds is repeated; the recording is not sent again.
+
 Prepare-Doc processes only the first 100 pages of a PDF, unless its own setting
 `IMGPREP_API_MAX_PDF_PAGES_PER_REQUEST` says otherwise. The limit cannot be raised per request. A job for a longer
 document is `completed` with a `pages_truncated` warning that says how many pages are missing.

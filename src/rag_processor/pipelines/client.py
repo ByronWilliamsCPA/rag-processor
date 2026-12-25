@@ -26,6 +26,8 @@ _MAX_LOGGED_BODY = 500
 # take it.
 _NOT_ACCEPTED_STATUSES = frozenset({429, 503})
 _NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+# The service had the request and did not answer in time.
+_NO_ANSWER_IN_TIME = (httpx.ReadTimeout, httpx.WriteTimeout)
 
 # Any other error status means that something other than the expected service
 # answered, or that it does not know us: wrong URL, login redirect, bad key.
@@ -44,17 +46,20 @@ class _Failure(NamedTuple):
         problem (str): What went wrong, for the logs.
         may_retry (bool): Whether the request may be sent again.
         min_wait (float): Seconds the service asked us to wait.
+        timed_out (bool): Whether the service did not finish the file in time.
     """
 
     problem: str
     may_retry: bool
     min_wait: float = 0.0
+    timed_out: bool = False
 
 
 class ServiceClient:
     """Talks to one downstream service on behalf of one job.
 
-    Retries temporary failures and gives up when the job's time is used up.
+    Retries temporary failures, including timeouts, and gives up when the job's
+    time is used up.
 
     Args:
         config (PipelineConfig): The service to talk to.
@@ -217,7 +222,12 @@ class ServiceClient:
                 or attempt >= retries.max_attempts
                 or wait >= self._remaining()
             ):
-                raise PipelineError(JobErrorCode.SERVICE_UNAVAILABLE, problem)
+                code = (
+                    JobErrorCode.TIMEOUT
+                    if outcome.timed_out
+                    else JobErrorCode.SERVICE_UNAVAILABLE
+                )
+                raise PipelineError(code, f"{problem} (attempt {attempt})")
             logger.warning(
                 "Service request failed; retrying",
                 service=self._config.name,
@@ -260,6 +270,12 @@ class ServiceClient:
             return _Failure(
                 f"{type(exc).__name__}: {exc}",
                 may_retry=repeatable or isinstance(exc, _NOT_SENT_ERRORS),
+                # A repeatable upload (Prepare-Doc) is processed while the request
+                # waits, so silence means the file takes too long. A submit or a
+                # status request only asks; silence there is an unavailable service.
+                timed_out=file is not None
+                and repeatable
+                and isinstance(exc, _NO_ANSWER_IN_TIME),
             )
         status = response.status_code
         if status != 429 and not response.is_server_error:
@@ -288,10 +304,16 @@ class ServiceClient:
         Returns:
             httpx.Response: The response, whatever its status.
         """
+        # #CRITICAL: Timing: a request given all the time that is left can only be
+        # tried once, and one given too little turns a slow success into a
+        # failure. #VERIFY: each kind of request has its own cap, never beyond the
+        # job's deadline. These are limits on silence, not on the whole transfer.
         remaining = max(self._remaining(), 0.001)
-        timeout = httpx.Timeout(
-            remaining, connect=min(CONNECT_TIMEOUT_SECONDS, remaining)
+        cap = (
+            self._config.poll_timeout if file is None else self._config.attempt_timeout
         )
+        allowed = remaining if cap is None else min(cap, remaining)
+        timeout = httpx.Timeout(allowed, connect=min(CONNECT_TIMEOUT_SECONDS, allowed))
         if file is None:
             return self._client.request(method, path, timeout=timeout, **kwargs)
         source, filename, mime_type = file
