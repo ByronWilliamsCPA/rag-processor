@@ -89,6 +89,8 @@ SIZE_FLOOR_BYTES = 100_000
 # is longer than its start (over 8 hours, twice the limit as shipped).
 LENGTH_BAND_SECONDS = 30
 LENGTH_BANDS = 11
+# Shorter recordings are noted as this long: entries keep three decimals.
+_LEAST_AUDIO_SECONDS = 0.001
 
 # Set of file folders whose work was seen finished. It never expires: it is what
 # allows a folder to be deleted once its records are gone.
@@ -1264,6 +1266,10 @@ class RedisStore:
         """
         key = entry = None
         if audio_seconds is not None:
+            # #CRITICAL: Data Integrity: the estimate divides by this length and
+            # takes its logarithm; a WAV of one sample would be noted as 0.000.
+            # #VERIFY: never below _LEAST_AUDIO_SECONDS; tests/unit/test_estimate.py.
+            audio_seconds = max(audio_seconds, _LEAST_AUDIO_SECONDS)
             band = length_band(audio_seconds)
             key = f"{RECORDING_TIMES_KEY_PREFIX}{pipeline}:{mime_type}:{band}"
             entry = f"{seconds:.3f}:{audio_seconds:.3f}:{self.server_time():.0f}"

@@ -578,7 +578,13 @@ def estimate_time_remaining(
         return None
     try:
         return _estimate(mine, jobs, store, queue_lists)
-    except (RedisError, ConfigurationError, ValueError, KeyError) as exc:
+    except (
+        RedisError,
+        ConfigurationError,
+        ArithmeticError,
+        ValueError,
+        KeyError,
+    ) as exc:
         logger.warning(
             "Could not estimate the time a batch needs",
             batch_id=str(batch.batch_id),

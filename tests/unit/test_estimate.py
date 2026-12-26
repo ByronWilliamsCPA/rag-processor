@@ -931,6 +931,22 @@ class TestRecordings:
         ]
         assert system.estimate(system.recording(600)) == (35, 35)
 
+    def test_a_recording_of_a_single_sample_does_not_break_the_estimate(
+        self, system: System
+    ) -> None:
+        """Its length of 125 microseconds must not be noted as nothing."""
+        system.worker()
+        pipeline = Pipeline.TRANSCRIPTION.value
+        system.store.record_recording_time(pipeline, WAV, 1 / 8000, 2)
+        # As polling makes them: the line through these starts below nothing
+        for length, seconds in [(60, 2), (600, 40)] * MIN_RUNS:
+            system.store.record_recording_time(pipeline, WAV, length, seconds)
+
+        history = system.store.get_run_times([], [(pipeline, WAV)])
+
+        assert all(run.audio_seconds > 0 for run in history.by_length[pipeline, WAV])
+        assert system.estimate(system.recording(600)) == (40, 40)
+
     def test_a_run_of_unknown_length_only_says_that_the_service_works(
         self, system: System
     ) -> None:
