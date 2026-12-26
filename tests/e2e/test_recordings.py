@@ -25,9 +25,9 @@ from tests.e2e.conftest import (
     DOC_KEY,
     PROJECT_ROOT,
     Process,
-    clean_environment,
     _free_port,
     _wait_until_ready,
+    clean_environment,
     wait_for,
 )
 from tests.unit import file_samples as samples
