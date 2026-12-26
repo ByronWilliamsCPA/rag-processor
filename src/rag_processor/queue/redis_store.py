@@ -73,13 +73,15 @@ WAITING_JOBS_KEY = "jobs:waiting"
 USER_BATCHES_KEY_PREFIX = "user_batches:"
 
 # How long recent runs took, for the time estimate (`queue/estimate.py`): one
-# list per pipeline and file type, newest first, and one key per pipeline whose
-# last run failed for a reason that was not the file's. Neither belongs to a
-# batch; both expire by themselves.
+# list per pipeline, file type and size band, newest first, and one key per
+# pipeline whose last run failed for a reason that was not the file's. Neither
+# belongs to a batch; both expire by themselves.
 RUN_TIMES_KEY_PREFIX = "eta:runs:"
 FAILING_KEY_PREFIX = "eta:failing:"
 RUN_TIMES_KEPT = 20
 RUN_TIMES_MAX_AGE_SECONDS = 7 * 24 * 3600
+# Files below this count as this large: their size hardly matters.
+SIZE_FLOOR_BYTES = 100_000
 
 # Set of file folders whose work was seen finished. It never expires: it is what
 # allows a folder to be deleted once its records are gone.
@@ -195,6 +197,22 @@ class WaitingRun:
     status: str | None
     missing_since: float
     held: bool
+
+
+def size_band(size_bytes: int) -> int:
+    """Name the range of file sizes that run times are kept for together.
+
+    Each band is twice as wide as the one before. Keeping them apart means that
+    many small files do not push out what is known about large ones.
+
+    Args:
+        size_bytes (int): Size of the file.
+
+    Returns:
+        int: 0 up to twice `SIZE_FLOOR_BYTES`, one more for each doubling.
+    """
+    size = max(size_bytes, SIZE_FLOOR_BYTES)
+    return (size // SIZE_FLOOR_BYTES).bit_length() - 1
 
 
 @dataclass(frozen=True)
@@ -1154,7 +1172,7 @@ class RedisStore:
             size_bytes (int): Size of the file.
             seconds (float): How long the run took.
         """
-        key = f"{RUN_TIMES_KEY_PREFIX}{pipeline}:{mime_type}"
+        key = f"{RUN_TIMES_KEY_PREFIX}{pipeline}:{mime_type}:{size_band(size_bytes)}"
         pipe = self._redis.pipeline(transaction=False)
         pipe.lpush(key, f"{seconds:.3f}:{size_bytes}:{self.server_time():.0f}")
         pipe.ltrim(key, 0, RUN_TIMES_KEPT - 1)
@@ -1175,28 +1193,27 @@ class RedisStore:
         )
 
     def get_run_times(
-        self, kinds: Sequence[tuple[str, str]]
-    ) -> tuple[dict[tuple[str, str], list[RunTime]], set[str]]:
+        self, kinds: Sequence[tuple[str, str, int]]
+    ) -> tuple[dict[tuple[str, str, int], list[RunTime]], set[str]]:
         """Read recent run times, in one round trip.
 
         Args:
-            kinds (Sequence[tuple[str, str]]): Pipeline and MIME type of each list
-                to read.
+            kinds (Sequence[tuple[str, str, int]]): Pipeline, MIME type and size
+                band of each list to read.
 
         Returns:
-            tuple[dict[tuple[str, str], list[RunTime]], set[str]]: The runs of
-                each kind, and the pipelines whose last run failed.
+            tuple[dict[tuple[str, str, int], list[RunTime]], set[str]]: The runs
+                of each kind, and the pipelines whose last run failed.
         """
-        pipelines = sorted({pipeline for pipeline, _ in kinds})
+        pipelines = sorted({pipeline for pipeline, _, _ in kinds})
         pipe = self._redis.pipeline(transaction=False)
-        for pipeline, mime_type in kinds:
-            pipe.lrange(
-                f"{RUN_TIMES_KEY_PREFIX}{pipeline}:{mime_type}", 0, RUN_TIMES_KEPT - 1
-            )
+        for pipeline, mime_type, band in kinds:
+            key = f"{RUN_TIMES_KEY_PREFIX}{pipeline}:{mime_type}:{band}"
+            pipe.lrange(key, 0, RUN_TIMES_KEPT - 1)
         for pipeline in pipelines:
             pipe.exists(f"{FAILING_KEY_PREFIX}{pipeline}")
         replies = cast("list[Any]", pipe.execute())
-        runs: dict[tuple[str, str], list[RunTime]] = {}
+        runs: dict[tuple[str, str, int], list[RunTime]] = {}
         for kind, entries in zip(kinds, replies, strict=False):
             read: list[RunTime] = []
             for entry in cast("list[str]", entries):

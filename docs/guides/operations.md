@@ -117,9 +117,9 @@ shows. It is null when it cannot be said honestly. The code is `src/rag_processo
 
 It is based on:
 
-- **Run times.** Workers note how long each successful run took, by pipeline and file type (`eta:runs:*` in Redis,
-  the latest 20 of each, for up to 7 days). A file is compared with runs of files from half to twice its size, and at
-  least 5 are needed. The range is their 10th to 90th percentile.
+- **Run times.** Workers note how long each successful run took, by pipeline, file type and size band (`eta:runs:*` in
+  Redis; a band covers a doubling of size; the latest 20 of each, for up to 7 days). A file is compared with runs of
+  files from half to twice its size, and at least 5 are needed. The range is their 10th to 90th percentile.
 - **The queues.** The first 200 entries of each queue.
 - **The workers.** Those heard from in the last 90 seconds, with the queues each takes from and the job it is on.
 

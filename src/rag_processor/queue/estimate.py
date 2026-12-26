@@ -3,8 +3,8 @@
 What the estimate is based on:
 
 * **How long recent runs took.** Each worker notes the duration of every
-  successful run, by pipeline and file type. A file is compared only with runs of
-  files between half and twice its size.
+  successful run, by pipeline, file type and size band. A file is compared only
+  with runs of files between half and twice its size.
 * **What is ahead.** The entries of the queues, and the job each worker is on.
 * **Who does the work.** The workers that are alive, and the queues each takes
   from.
@@ -15,7 +15,7 @@ once with the short end of each job's likely duration and once with the long end
 so the result is a range. It assumes that nothing further is uploaded.
 
 No estimate is given, rather than a doubtful one, when any job that stands
-between the batch and its end has no duration to go by:
+between the batch and its end has no duration to go by.
 
 * fewer than `MIN_RUNS` recent runs of its pipeline, file type and size, or runs
   that differ too much to say (recordings of very different length, for example);
@@ -57,7 +57,12 @@ from rag_processor.models.batch import TERMINAL_BATCH_STATUSES
 from rag_processor.models.job import JobStatus, Pipeline
 from rag_processor.queue.client import parse_run_id, run_id
 from rag_processor.queue.jobs import seconds_running
-from rag_processor.queue.redis_store import JOB_KEY_PREFIX, RUN_TIMES_MAX_AGE_SECONDS
+from rag_processor.queue.redis_store import (
+    JOB_KEY_PREFIX,
+    RUN_TIMES_MAX_AGE_SECONDS,
+    SIZE_FLOOR_BYTES,
+    size_band,
+)
 from rag_processor.queue.roster import WORKER_ALIVE_SECONDS
 from rag_processor.utils.logging import get_logger
 
@@ -74,9 +79,7 @@ logger = get_logger(__name__)
 MIN_RUNS = 5
 
 # A run is comparable if its file is at most this many times larger or smaller.
-# Files below the floor count as that large: their size hardly matters.
 SIZE_FACTOR = 2.0
-SIZE_FLOOR_BYTES = 100_000
 
 # Comparable runs are too different to say anything if the long ones take more
 # than this many times as long as the short ones, and more than the slack longer.
@@ -157,8 +160,14 @@ class _Record:
     size_bytes: int
 
     @property
-    def kind(self) -> tuple[str, str]:
-        return (self.pipeline, self.file_type)
+    def run_lists(self) -> list[tuple[str, str, int]]:
+        """Pipeline, type and size band of the lists that may hold runs like it."""
+        size = max(self.size_bytes, SIZE_FLOOR_BYTES)
+        first = size_band(int(size / SIZE_FACTOR))
+        last = size_band(int(size * SIZE_FACTOR))
+        return [
+            (self.pipeline, self.file_type, band) for band in range(first, last + 1)
+        ]
 
 
 @dataclass(frozen=True)
@@ -473,9 +482,14 @@ def _durations(
         for job_id, record in records.items()
         if record.status in _UNFINISHED
     }
-    runs, failing = store.get_run_times(sorted({r.kind for r in unfinished.values()}))
+    wanted = {key for record in unfinished.values() for key in record.run_lists}
+    runs, failing = store.get_run_times(sorted(wanted))
     predicted = {
-        job_id: predict(runs[record.kind], record.size_bytes, now)
+        job_id: predict(
+            [run for key in record.run_lists for run in runs[key]],
+            record.size_bytes,
+            now,
+        )
         for job_id, record in unfinished.items()
         if record.pipeline not in failing
     }

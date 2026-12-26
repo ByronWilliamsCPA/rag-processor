@@ -46,6 +46,7 @@ from rag_processor.queue.redis_store import (
     RUN_TIMES_MAX_AGE_SECONDS,
     RedisStore,
     RunTime,
+    size_band,
 )
 
 if TYPE_CHECKING:
@@ -99,6 +100,16 @@ def _slot(*queues: str, busy: float = 0, takes_more: bool = True) -> Slot:
 
 def _entry(seconds: float | None = 10, *, wanted: bool = True) -> Entry:
     return Entry(None if seconds is None else TimeRange(seconds, seconds), wanted)
+
+
+def test_sizes_are_banded_by_doubling() -> None:
+    assert [size_band(n) for n in (0, 199_999, 200_000, 399_999, 400_000)] == [
+        0,
+        0,
+        1,
+        1,
+        2,
+    ]
 
 
 class TestPlayingTheQueuesForward:
@@ -453,6 +464,24 @@ class TestFromRedis:
 
         assert system.estimate(system.upload(4)) is None
 
+    def test_many_small_files_do_not_push_out_what_is_known_of_large_ones(
+        self, system: System
+    ) -> None:
+        system.worker()
+        system.ran(60, size=20 * MB)
+        system.ran(1, size=MB // 2, times=RUN_TIMES_KEPT)
+
+        assert system.estimate(system.upload(size=20 * MB)) == (60, 60)
+
+    def test_runs_of_somewhat_smaller_and_larger_files_count_together(
+        self, system: System
+    ) -> None:
+        system.worker()
+        for size, times in ((MB * 6 // 10, 2), (MB, 1), (MB * 19 // 10, 2)):
+            system.ran(10, size=size, times=times)
+
+        assert system.estimate(system.upload(size=MB)) == (10, 10)
+
     def test_nothing_for_a_finished_batch(self, system: System) -> None:
         batch = system.upload()
         batch.status = BatchStatus.COMPLETED
@@ -488,13 +517,13 @@ class TestFromRedis:
 
     def test_only_the_latest_runs_are_kept(self, system: System) -> None:
         system.ran(10, times=RUN_TIMES_KEPT + 5)
-        kind = (Pipeline.DOC_PROCESSING.value, PDF)
+        kind = (Pipeline.DOC_PROCESSING.value, PDF, size_band(MB))
 
         runs, failing = system.store.get_run_times([kind])
 
         assert len(runs[kind]) == RUN_TIMES_KEPT
         assert not failing
-        key = f"eta:runs:{kind[0]}:{kind[1]}"
+        key = f"eta:runs:{kind[0]}:{kind[1]}:{kind[2]}"
         assert 0 < system.redis.ttl(key) <= RUN_TIMES_MAX_AGE_SECONDS
 
 
@@ -512,7 +541,7 @@ class TestWorkersRecordRunTimes:
             return jobs_module.process_job_task(str(job.job_id))["status"]
 
     def _noted(self, system: System) -> tuple[list[RunTime], set[str]]:
-        kind = (Pipeline.DOC_PROCESSING.value, PDF)
+        kind = (Pipeline.DOC_PROCESSING.value, PDF, size_band(MB))
         runs, failing = system.store.get_run_times([kind])
         return runs[kind], failing
 
