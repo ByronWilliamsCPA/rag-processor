@@ -145,12 +145,18 @@ services:
     # AOF persistence with everysec fsync for durability without performance hit.
     # noeviction: this instance holds the job queue and job state, so running out
     # of memory must reject new uploads rather than silently drop queued jobs.
+    # maxmemory: 3 to 6 KB for each file is kept for
+    # RAG_PROCESSOR_JOB_RETENTION_DAYS, so seven days at 1,000 files an hour
+    # take 0.5 to 1 GB (docs/guides/operations.md, "Redis memory").
+    # save "": startup loads the append-only file, so snapshots would only cost
+    # memory and disk.
     command: >
       redis-server
       --appendonly yes
       --appendfsync everysec
+      --save ""
       --requirepass ${REDIS_PASSWORD:-redispassword}
-      --maxmemory 256mb
+      --maxmemory ${REDIS_MAXMEMORY:-2gb}
       --maxmemory-policy noeviction
 
     volumes:

@@ -37,6 +37,19 @@ groups:
         annotations:
           summary: The gateway cannot read Redis, so uploads are not processed.
 
+      # A full Redis refuses writes but still answers reads, so it stays "up".
+      - alert: RagProcessorRedisMemoryHigh
+        expr: >
+          max(rag_processor_redis_memory_used_bytes)
+          / max(rag_processor_redis_memory_limit_bytes) > 0.8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: >-
+            Redis has used {{ $value | humanizePercentage }} of its memory limit.
+            When it is full, uploads fail and workers stop.
+
       - alert: RagProcessorQueueHasNoWorker
         expr: max by (queue) (rag_processor_queue_workers) == 0
         for: 5m

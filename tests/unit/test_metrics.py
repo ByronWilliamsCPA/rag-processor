@@ -380,6 +380,50 @@ class TestQueuesAndWorkers:
         assert kwargs["retry"].get_retries() == 0
 
 
+class TestRedisMemory:
+    """A full Redis still answers reads, so its memory is reported."""
+
+    USED = "rag_processor_redis_memory_used_bytes"
+    LIMIT = "rag_processor_redis_memory_limit_bytes"
+
+    @pytest.mark.parametrize(
+        ("info", "expected"),
+        [
+            ({"used_memory": 900, "maxmemory": 1000}, {USED: 900, LIMIT: 1000}),
+            ({"used_memory": 900, "maxmemory": 0}, {USED: 900}),
+        ],
+        ids=["limited", "no limit"],
+    )
+    def test_memory_and_its_limit(
+        self,
+        redis_server: fakeredis.FakeServer,
+        client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        info: dict[str, int],
+        expected: dict[str, int],
+    ) -> None:
+        monkeypatch.setattr(fakeredis.FakeRedis, "info", lambda *_: info)
+
+        samples = _scrape(client)
+
+        assert {
+            name: value
+            for (name, _), value in samples.items()
+            if name in (self.USED, self.LIMIT)
+        } == expected
+
+    def test_left_out_when_the_server_does_not_tell(
+        self, redis_server: fakeredis.FakeServer, client: TestClient
+    ) -> None:
+        """fakeredis, like a server that forbids it, does not answer INFO."""
+        samples = _scrape(client)
+
+        assert _value(samples, "rag_processor_redis_up") == 1
+        assert not any(
+            name.startswith("rag_processor_redis_memory") for name, _ in samples
+        )
+
+
 class TestWhoCanReachIt:
     @pytest.mark.parametrize(
         "header", ["X-Forwarded-For", "CF-Connecting-IP", "CF-Ray", "Forwarded"]

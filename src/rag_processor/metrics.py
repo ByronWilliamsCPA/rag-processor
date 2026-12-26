@@ -36,7 +36,7 @@ from prometheus_client import (
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
 from prometheus_client.registry import Collector
 from redis.backoff import NoBackoff
-from redis.exceptions import RedisError
+from redis.exceptions import RedisError, ResponseError
 from redis.retry import Retry
 from rq import Queue
 from rq.job import Job as RQJob
@@ -343,6 +343,8 @@ def _read_redis(client: redis.Redis) -> Iterator[Metric]:
         finished.add_metric([outcome, code], count)
     yield finished
 
+    yield from _memory_families(client)
+
     yield from _worker_families(
         workers, cast("list[list[str | None]]", details[queues:]), by_queue
     )
@@ -355,6 +357,36 @@ def _read_redis(client: redis.Redis) -> Iterator[Metric]:
     for served, count in sorted(count_lost(roll, now).items()):
         lost.add_metric([served], count)
     yield lost
+
+
+def _memory_families(client: redis.Redis) -> Iterator[Metric]:
+    """Say how full Redis is, if the server tells.
+
+    A full Redis refuses writes while every read still works, so nothing else
+    here would show it.
+
+    Args:
+        client (redis.Redis): Client that decodes responses.
+
+    Yields:
+        Metric: Memory in use, then the limit if there is one.
+    """
+    try:
+        memory = cast("dict[str, int]", client.info("memory"))
+    except ResponseError:  # A server that does not allow INFO
+        return
+    used = GaugeMetricFamily(
+        "rag_processor_redis_memory_used_bytes", "Memory Redis has in use."
+    )
+    used.add_metric([], memory["used_memory"])
+    yield used
+    if memory.get("maxmemory"):  # 0 means no limit
+        limit = GaugeMetricFamily(
+            "rag_processor_redis_memory_limit_bytes",
+            "Memory Redis may use before it refuses writes.",
+        )
+        limit.add_metric([], memory["maxmemory"])
+        yield limit
 
 
 def _worker_families(
