@@ -321,7 +321,7 @@ class TestChildProcess:
             probe_pdf(path, max_pages=3, timeout_seconds=30, memory_mb=1024)
 
     def test_slow_pdf_is_killed(self, tmp_path: Path) -> None:
-        """A 2 KB file must not occupy a worker for ten seconds."""
+        """A file of a few KB must not occupy a worker for half a minute."""
         # The first probe also starts the fork server, which is not timed here.
         warm_up = self._store(tmp_path, samples.text_pdf())
         probe_pdf(warm_up, max_pages=1, timeout_seconds=30, memory_mb=1024)
