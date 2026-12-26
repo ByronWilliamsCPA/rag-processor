@@ -129,6 +129,37 @@ CPU.
 events, failed jobs by error code, and error entries in the logs. The exit code is 0 only if every file completed and
 there were no errors. A missed target or a Caution does not change it.
 
+## Results on 2026-12-26
+
+`main` after pull request 152, on a machine with 4 CPUs and 15 GB of memory, with the gateway pinned to one CPU, two
+workers for all queues, one for documents only and 2 s of stand-in processing for each file. Two runs used the default
+pacing, in which the 100 users upload all 1,000 files within about two minutes: some 30 times the specified rate. A
+third spread them out (`--ramp-up 600 --think-seconds 1000`).
+
+| Measure | Target | Default pacing, two runs | Spread out |
+| --- | --- | --- | --- |
+| Upload of a 10 MB file, p95 | Under 2 s | 9.7 and 10.3 s, **missed** | 0.2 s |
+| Status change to user's screen, p95 | Under 2 s | 0.32 and 0.33 s | 0.93 s |
+| Users at the same time | 100 | 100, none failed | 100, none failed |
+| Files per hour | 1,000 | 4,761 and 4,772 | 978 in the first hour, as offered |
+| Gateway processor use, busiest 10 s | Under 70% | 100% and 101%, **missed** | 29% |
+| Gateway memory use, peak | Under 512 MB | 355 and 358 MB | 283 MB |
+
+Spread out, so that about 1,000 files arrive in the first hour, the targets for the gateway are met with room to spare.
+The tool reports files per hour as missed for this run, 699 over its 86 minutes: the users' last pauses stretched it.
+The service was not the limit, as no more than 18 jobs ever waited and the queue was empty 2 s after the last upload.
+
+Redis used about 11 MB at its peak. Measured key by key during a run (376 files in 105 batches), about 4 KB for each
+file stays longer than an hour: the job itself about half of it, then the batch's events, the upload's
+`Idempotency-Key` response and the batch records. That is what grows until `RAG_PROCESSOR_JOB_RETENTION_DAYS` removes
+it; see [Redis memory](operations.md#redis-memory).
+
+What the misses of the default pacing mean: every upload waits for the gateway to read the PDFs ahead of it, on one CPU.
+Reading them inside the upload request is, by estimate, the largest cost there (it was not measured separately). The
+specification gives a rate for an hour and no burst. To keep the 2 s target under such a burst would take one of:
+classifying after the upload has been answered, which changes what that answer can say; more CPU for the gateway; or
+an agreed largest burst. That is for a maintainer to decide.
+
 ## How it differs from production
 
 - One gateway runs; `docker-compose.prod.yml` runs two replicas.

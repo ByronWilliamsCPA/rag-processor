@@ -160,7 +160,9 @@ The `trace_id` is also sent to the processing service as `X-Correlation-ID`.
 
 ## 7. Performance targets
 
-None of these has been measured yet. The load test is item O9 in the [project plan](./PROJECT-PLAN.md).
+The load test (item O9 in the [project plan](./PROJECT-PLAN.md)) checks them. Its
+[latest results](../guides/load-testing.md#results-on-2026-12-26) miss two of them when all files arrive at once. The
+specification does not say how large a burst has to be met.
 
 | Measure | Target |
 | --- | --- |
