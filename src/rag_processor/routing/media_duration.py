@@ -10,6 +10,10 @@ where headers disagree, the shorter reading is taken; where that cannot be done,
 the answer is None. A caller that refuses only recordings measured well over the
 limit therefore does not refuse one that Prepare-Audio takes.
 
+Such a shorter reading is not the length of the recording, only a floor under it.
+`Length.whole` says which of the two a figure is, for a caller that needs the
+length itself (the time estimate does).
+
 Read are WAV, FLAC, MPEG audio (MP3), Ogg (Vorbis, Opus, Speex, FLAC), MP4,
 M4A and QuickTime, and WebM or Matroska. Nothing is decoded.
 
@@ -65,6 +69,7 @@ class _Source:
         self._reads = 0
         self._bytes = 0
         self.table_entries = _MAX_STTS_ENTRIES  # still allowed to be added up
+        self.floor_only = False  # set where the reading may be well short
 
     def at(self, offset: int, length: int) -> bytes:
         """Read at an offset.
@@ -107,8 +112,22 @@ class _Source:
         return data
 
 
-def read_duration(path: Path) -> float | None:
-    """Read how many seconds a recording lasts.
+class Length(NamedTuple):
+    """What the headers say about how long a recording lasts.
+
+    Attributes:
+        seconds (float): The reading, never meant to be above FFprobe's.
+        whole (bool): False if it is only a floor: the recording may well last
+            longer (an MP3 of varying bit rate that states no frame count, or a
+            fragmented MP4 that lists its first fragment in front).
+    """
+
+    seconds: float
+    whole: bool
+
+
+def read_length(path: Path) -> Length | None:
+    """Read how long a recording lasts.
 
     Blocks on file access, so it must not run on the event loop.
 
@@ -116,19 +135,19 @@ def read_duration(path: Path) -> float | None:
         path (Path): The recording.
 
     Returns:
-        float | None: Seconds, or None if that cannot be told.
+        Length | None: The reading, or None if nothing can be told.
     """
     try:
         with path.open("rb") as stream:
-            return measure_duration(stream, os.fstat(stream.fileno()).st_size)
+            return measure_length(stream, os.fstat(stream.fileno()).st_size)
     except Exception:
         # Whatever went wrong in here, it must not get the file refused.
         logger.warning("Cannot read the length of a recording", exc_info=True)
         return None
 
 
-def measure_duration(stream: BinaryIO, size: int) -> float | None:
-    """Read how many seconds an open recording lasts.
+def measure_length(stream: BinaryIO, size: int) -> Length | None:
+    """Read how long an open recording lasts.
 
     The format is told from the content, as FFprobe does, not from the name.
 
@@ -137,7 +156,7 @@ def measure_duration(stream: BinaryIO, size: int) -> float | None:
         size (int): Its size in bytes.
 
     Returns:
-        float | None: Seconds, or None if that cannot be told.
+        Length | None: The reading, or None if nothing can be told.
     """
     source = _Source(stream, size)
     try:
@@ -160,7 +179,7 @@ def measure_duration(stream: BinaryIO, size: int) -> float | None:
     # Not-a-number fails both comparisons.
     if seconds is None or not 0 < seconds <= _IMPLAUSIBLE_SECONDS:
         return None
-    return seconds
+    return Length(seconds, not source.floor_only)
 
 
 # --- ID3 ----------------------------------------------------------------------
@@ -248,11 +267,18 @@ def _wav(source: _Source, start: int, *, rf64: bool) -> float | None:
         frame = max(block_align, channels * ((bits + 7) // 8))
         return chunks.audio_bytes / frame / rate if bits else None
     return _compressed_wav(
-        chunks, tag=tag, bits=bits, channels=channels, rate=rate, byte_rate=byte_rate
+        source,
+        chunks,
+        tag=tag,
+        bits=bits,
+        channels=channels,
+        rate=rate,
+        byte_rate=byte_rate,
     )
 
 
 def _compressed_wav(
+    source: _Source,
     chunks: _WavChunks,
     *,
     tag: int,
@@ -264,6 +290,7 @@ def _compressed_wav(
     """Measure the compressed audio of a WAV file.
 
     Args:
+        source (_Source): The file.
         chunks (_WavChunks): The parts of the file.
         tag (int): Codec tag of the format chunk.
         bits (int): Bits per sample.
@@ -286,7 +313,14 @@ def _compressed_wav(
         held = chunks.audio_bytes * 2 / channels
     else:
         held = chunks.audio_bytes / byte_rate * rate if byte_rate else 0
-    return min(chunks.samples, held) / rate if held else None
+    if not held:
+        return None
+    # #EDGE: Data Integrity: the two differ by the padding of the last block and
+    # by the block headers. Far apart, one is wrong, and which cannot be told.
+    # #VERIFY: the shorter is then only a floor; test_media_duration.py.
+    apart = abs(chunks.samples - held)
+    source.floor_only = apart > max(chunks.samples, held) / 16 + rate
+    return min(chunks.samples, held) / rate
 
 
 def _wav_chunks(source: _Source, start: int, *, rf64: bool) -> _WavChunks | None:
@@ -888,8 +922,10 @@ def _mp4(source: _Source, start: int) -> float | None:
     header declares and not beyond what the edit list plays. The duration in the
     movie header is not used by it, nor here.
 
-    A fragmented file lists its samples piece by piece; its length is left
-    unknown.
+    A fragmented file lists its samples piece by piece, and only those in front
+    are added up here: none, which leaves the length unknown, or the first
+    fragment, which makes the reading a floor. It is a floor too where the media
+    header and the samples of a track disagree.
 
     Args:
         source (_Source): The file.
@@ -906,16 +942,26 @@ def _mp4(source: _Source, start: int) -> float | None:
         return None
     movie_scale = 0
     traks: list[_Box] = []
+    # #CRITICAL: Data Integrity: `frag_keyframe` without `empty_moov` leaves the
+    # first fragment's samples in `moov`: seconds of a recording of hours.
+    # #VERIFY: `mvex`, which a fragmented file has to carry, marks the reading
+    # as a floor; test_media_duration.py.
     for box in _boxes(source, moov.body, moov.end):
         if box.kind == b"mvhd":
             movie_scale = _timing(source, box)[0]
         elif box.kind == b"trak" and len(traks) < _MAX_TRACKS:
             traks.append(box)
+        elif box.kind == b"mvex":
+            source.floor_only = True
     longest: float | None = None
     for trak in traks:
         track = _track(source, trak)
         if track.handler not in _PLAYED_TRACKS or not track.scale:
             continue
+        # A table cut off, or a header that says less than the samples do
+        apart = abs(track.declared - track.sampled)
+        if apart > max(track.declared, track.sampled) // 16:
+            source.floor_only = True
         seconds = min(track.declared, track.sampled) / track.scale
         if track.edited and movie_scale:
             seconds = min(seconds, track.edited / movie_scale)
@@ -1096,8 +1142,8 @@ def _info_tag(data: bytes, first: _Frame) -> tuple[int, int]:
     return 0, 0
 
 
-def _highest_bitrate(source: _Source, start: int, end: int, head: bytes) -> int:
-    """Return the highest bit rate among frames at the start and further on.
+def _bitrates(source: _Source, start: int, end: int, head: bytes) -> set[int]:
+    """Return the bit rates of frames at the start and further on.
 
     Args:
         source (_Source): The file.
@@ -1106,10 +1152,10 @@ def _highest_bitrate(source: _Source, start: int, end: int, head: bytes) -> int:
         head (bytes): The file from the first frame.
 
     Returns:
-        int: Bits per second.
+        set[int]: Bits per second, at least one.
     """
     first = list(_frames(head, 0, _HEAD_FRAMES))
-    highest = max(frame.bitrate for frame in first)
+    found = {frame.bitrate for frame in first}
     for place in _SAMPLE_PLACES:
         piece = source.at(start + int((end - start) * place), _SAMPLE_WINDOW)
         offset = _find_sync(piece)
@@ -1117,8 +1163,8 @@ def _highest_bitrate(source: _Source, start: int, end: int, head: bytes) -> int:
             continue
         for frame in _frames(piece, offset, _SAMPLE_FRAMES):
             if frame.stream == first[0].stream:
-                highest = max(highest, frame.bitrate)
-    return highest
+                found.add(frame.bitrate)
+    return found
 
 
 def _mpeg_audio(source: _Source, start: int) -> float | None:
@@ -1155,12 +1201,23 @@ def _mpeg_audio(source: _Source, start: int) -> float | None:
         return None
     count, length = _info_tag(head, first)
     audio = end - start
-    from_bitrate = audio * 8 / _highest_bitrate(source, start, end, head)
+    bitrates = _bitrates(source, start, end, head)
+    from_bitrate = audio * 8 / max(bitrates)
+    # #EDGE: Data Integrity: where the rate varies and no frame count is given,
+    # size over the highest rate is short of the length, by half or more.
+    # #VERIFY: marked as a floor, so that no time is estimated from it.
     if not count:
+        source.floor_only = len(bitrates) > 1
         return from_bitrate
     # A header can claim any number of frames: not more than the lowest bit rate
     # would allow.
-    seconds = min(count * first.samples / first.rate, audio * 8 / _LOWEST_BITRATE)
+    counted = count * first.samples / first.rate
+    seconds = min(counted, audio * 8 / _LOWEST_BITRATE)
+    # A count that the file cannot hold, or a file of another size than the header
+    # states, leaves the length open.
+    source.floor_only = seconds < counted or bool(
+        length and abs(audio - length) > length // 16
+    )
     if length and audio > length + length // 16:
         # Longer than its header says, as joined files are. FFprobe then goes by
         # the bit rate.

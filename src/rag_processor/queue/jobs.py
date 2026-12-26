@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
 
     from redis.client import Pipeline
 
+    from rag_processor.models.job import Pipeline as ProcessingPipeline
     from rag_processor.queue.client import HoldingKeys, QueueClient
     from rag_processor.queue.redis_store import BatchProgress, RedisStore
 
@@ -72,8 +74,37 @@ def _job_timeout(job: Job) -> int:
     Returns:
         int: Seconds.
     """
-    config = get_pipeline_config().pipelines.get(job.routed_to)
+    return _pipeline_timeout(job.routed_to)
+
+
+def _pipeline_timeout(pipeline: ProcessingPipeline) -> int:
+    """Return how long RQ lets a job of a pipeline run.
+
+    Args:
+        pipeline (ProcessingPipeline): The pipeline.
+
+    Returns:
+        int: Seconds.
+    """
+    config = get_pipeline_config().pipelines.get(pipeline)
     return (config.timeout if config else 0) + JOB_TIMEOUT_MARGIN_SECONDS
+
+
+def seconds_running(pipeline: ProcessingPipeline, deadline: float, now: float) -> float:
+    """Tell how long a running job has been running.
+
+    Read back from the deadline that its worker recorded as it claimed the job,
+    which is by the clock of the Redis server (see `RedisStore.server_time`).
+
+    Args:
+        pipeline (ProcessingPipeline): Pipeline of the job.
+        deadline (float): The job's deadline.
+        now (float): Current time, from the Redis server.
+
+    Returns:
+        float: Seconds since the job was claimed.
+    """
+    return now - (deadline - _pipeline_timeout(pipeline) - LOST_JOB_GRACE_SECONDS)
 
 
 def _publish(event: BatchEvent) -> None:
@@ -486,6 +517,7 @@ def process_job_task(job_id: str) -> dict[str, str]:
     )
     update_batch_progress(job.batch_id)
 
+    started = time.monotonic()
     try:
         outcome = run_pipeline(job)
     except Exception as exc:
@@ -524,6 +556,8 @@ def process_job_task(job_id: str) -> dict[str, str]:
                 job_id=job_id,
                 batch_id=str(job.batch_id),
             )
+        if code not in _FILE_FAILURES:
+            _note_run(store, job, None)
         return {"status": "failed", "job_id": job_id, "error": str(exc)}
 
     completed = store.update_job_status(
@@ -548,6 +582,8 @@ def process_job_task(job_id: str) -> dict[str, str]:
         )
         return {"status": "skipped", "job_id": job_id, "error": "Job not processing"}
 
+    # Before the announcement, so that the request it causes sees this run.
+    _note_run(store, job, time.monotonic() - started)
     _publish(
         create_job_event(
             EventType.JOB_COMPLETED,
@@ -570,6 +606,49 @@ def process_job_task(job_id: str) -> dict[str, str]:
     logger.info("Job completed", job_id=job_id, batch_id=str(job.batch_id))
 
     return {"status": "completed", "job_id": job_id}
+
+
+# Failures that the file caused. They say nothing about how the service is doing.
+_FILE_FAILURES = frozenset(
+    {
+        JobErrorCode.FILE_MISSING,
+        JobErrorCode.FILE_REJECTED,
+        JobErrorCode.FILE_TOO_LARGE,
+        JobErrorCode.PROCESSING_FAILED,
+        JobErrorCode.UNSUPPORTED_FILE_TYPE,
+    }
+)
+
+
+def _note_run(store: RedisStore, job: Job, seconds: float | None) -> None:
+    """Keep what a run says about the speed of its service, for time estimates.
+
+    Never fails the job: without the note there is only no estimate, or one from
+    older runs.
+
+    Args:
+        store (RedisStore): Redis store.
+        job (Job): The job that ran.
+        seconds (float | None): How long it took, or None if the service failed.
+    """
+    try:
+        if seconds is None:
+            store.record_pipeline_failure(job.routed_to.value)
+        elif job.is_recording:
+            # By the length of the audio, never the size of the file
+            store.record_recording_time(
+                job.routed_to.value, job.file_type, job.duration_seconds, seconds
+            )
+        else:
+            store.record_run_time(
+                job.routed_to.value, job.file_type, job.file_size_bytes, seconds
+            )
+    except RedisError as exc:
+        logger.warning(
+            "Could not record how long a job took",
+            job_id=str(job.job_id),
+            error=str(exc),
+        )
 
 
 def _current_run() -> str | None:

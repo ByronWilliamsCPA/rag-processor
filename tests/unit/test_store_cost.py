@@ -17,13 +17,18 @@ from fastapi.testclient import TestClient
 from redis.client import Pipeline
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import OutOfMemoryError, ResponseError
+from rq import Worker
 
 from rag_processor.core.config import settings
 from rag_processor.main import app
 from rag_processor.models.batch import Batch, BatchStatus
 from rag_processor.models.job import Job, JobStatus
+from rag_processor.models.job import Pipeline as ProcessingPipeline
 from rag_processor.models.job_warnings import JobWarning
+from rag_processor.queue import estimate as estimate_module
 from rag_processor.queue import jobs as jobs_module
+from rag_processor.queue.client import QueueClient
+from rag_processor.queue.estimate import MIN_RUNS, estimate_time_remaining
 from rag_processor.queue.redis_store import (
     ACTIVE_JOBS_KEY,
     SCAN_CHUNK_SIZE,
@@ -200,6 +205,92 @@ def test_a_scan_of_more_records_than_one_read_holds_misses_none(
     assert {str(batch.batch_id) for batch in batches} <= recorded.referenced
     # Each job names the folder of its run
     assert len(recorded.referenced) == 2 + 2 * SCAN_CHUNK_SIZE
+
+
+@pytest.mark.parametrize(("files", "ahead", "workers"), [(1, 1, 1), (90, 100, 8)])
+@pytest.mark.parametrize(
+    "pipeline", [ProcessingPipeline.OCR, ProcessingPipeline.TRANSCRIPTION]
+)
+def test_estimating_takes_four_round_trips_whatever_is_queued(
+    files: int, ahead: int, workers: int, pipeline: ProcessingPipeline
+) -> None:
+    """The status page asks for the estimate with every request."""
+    server = fakeredis.FakeServer()
+    store = RedisStore(fakeredis.FakeRedis(server=server, decode_responses=True))
+    raw = fakeredis.FakeRedis(server=server)
+    client = QueueClient(redis_client=raw)
+    for number in range(workers):
+        queues = list(client.queue_lists())
+        Worker(queues, connection=raw, name=str(number)).register_birth()
+    for _ in range(MIN_RUNS):
+        store.record_run_time(ProcessingPipeline.OCR.value, "application/pdf", 10, 1.0)
+        # Recordings go by their length, kept on their records
+        store.record_recording_time(
+            ProcessingPipeline.TRANSCRIPTION.value, "application/pdf", 60, 1.0
+        )
+    with (
+        patch.object(jobs_module, "get_redis_store", return_value=store),
+        patch.object(jobs_module, "get_queue_client", return_value=client),
+    ):
+        for size in (ahead, files):
+            batch, jobs = _new_batch(*[JobStatus.QUEUED] * size)
+            for job in jobs:
+                job.routed_to = pipeline
+                job.duration_seconds = 60
+            if jobs:
+                jobs_module.enqueue_batch_jobs(batch, jobs)
+
+    with round_trips() as sent:
+        found = estimate_time_remaining(batch, jobs, store, client.queue_lists())
+
+    assert found is not None
+    # The queues, the workers, the other jobs' records, and the past run times
+    assert sent[0] == 4
+
+
+def test_many_hashes_are_read_at_once_with_gaps_left_as_none(
+    store: RedisStore,
+) -> None:
+    store._redis.hset("one", mapping={"a": "1", "b": "2"})
+    store._redis.hset("three", mapping={"b": "3"})
+
+    with round_trips() as sent:
+        rows = store.get_hash_fields(["one", "two", "three"], ("a", "b"))
+        none = store.get_hash_fields([], ("a", "b"))
+
+    assert rows == [["1", "2"], [None, None], [None, "3"]]
+    assert none == []
+    assert sent[0] == 1
+
+
+@pytest.mark.parametrize("files", [6, 60])
+def test_runs_are_readied_once_for_each_kind_however_many_files_wait(
+    files: int,
+) -> None:
+    """Predicting is done for every file that waits, on every status request."""
+    server = fakeredis.FakeServer()
+    store = RedisStore(fakeredis.FakeRedis(server=server, decode_responses=True))
+    raw = fakeredis.FakeRedis(server=server)
+    client = QueueClient(redis_client=raw)
+    Worker(list(client.queue_lists()), connection=raw, name="one").register_birth()
+    for _ in range(MIN_RUNS):
+        store.record_run_time(ProcessingPipeline.OCR.value, "application/pdf", 10, 1.0)
+    batch, jobs = _new_batch(*[JobStatus.QUEUED] * files)
+    for job in jobs:
+        job.routed_to = ProcessingPipeline.OCR
+    with (
+        patch.object(jobs_module, "get_redis_store", return_value=store),
+        patch.object(jobs_module, "get_queue_client", return_value=client),
+    ):
+        jobs_module.enqueue_batch_jobs(batch, jobs)
+
+    with patch.object(
+        estimate_module, "_comparable", wraps=estimate_module._comparable
+    ) as readied:
+        found = estimate_time_remaining(batch, jobs, store, client.queue_lists())
+
+    assert found is not None
+    assert readied.call_count == 1
 
 
 # --- Status of a batch -----------------------------------------------------

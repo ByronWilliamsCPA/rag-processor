@@ -45,6 +45,15 @@ export interface BatchJob {
   completed_at: string | null
 }
 
+/**
+ * How long an unfinished batch is expected to take from now: a range, from how
+ * long recent files like these took and what is queued ahead.
+ */
+export interface TimeRemaining {
+  low_seconds: number
+  high_seconds: number
+}
+
 export interface BatchDetail {
   batch_id: string
   created_by_email: string
@@ -56,6 +65,8 @@ export interface BatchDetail {
   warning_files?: number
   created_at: string
   jobs: BatchJob[]
+  /** Null when it cannot be said; absent on a server that does not estimate */
+  time_remaining?: TimeRemaining | null
 }
 
 export interface BatchSummary {

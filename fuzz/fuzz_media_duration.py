@@ -16,7 +16,7 @@ import atheris
 
 # Instrumented, so that coverage guides the fuzzer in a plain local run too.
 with atheris.instrument_imports(include=["rag_processor.routing.media_duration"]):
-    from rag_processor.routing.media_duration import measure_duration
+    from rag_processor.routing.media_duration import measure_length
 
 # One signature per parser, so that the fuzzer gets past each of them quickly.
 _PREFIXES = (
@@ -32,15 +32,15 @@ _PREFIXES = (
 
 
 def test_one_input(data: bytes) -> None:
-    """Fuzz target for measure_duration().
+    """Fuzz target for measure_length().
 
     Args:
         data (bytes): Random byte sequence from the fuzzer.
     """
-    # `read_duration` would swallow a bug, so the parsers are called without it.
+    # `read_length` would swallow a bug, so the parsers are called without it.
     for prefix in _PREFIXES:
         content = prefix + data
-        measure_duration(io.BytesIO(content), len(content))
+        measure_length(io.BytesIO(content), len(content))
 
 
 def main() -> None:

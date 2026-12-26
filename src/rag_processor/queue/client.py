@@ -252,6 +252,18 @@ class QueueClient:
             ),
         )
 
+    def queue_lists(self) -> dict[str, tuple[str, str]]:
+        """Name the lists of jobs that wait for a worker.
+
+        Returns:
+            dict[str, tuple[str, str]]: By queue name, the list of jobs that a
+                worker is taking off it, and the queue itself.
+        """
+        return {
+            name: (queue.intermediate_queue_key, queue.key)
+            for name, queue in self._queues.items()
+        }
+
     def get_queue_lengths(self) -> dict[str, int]:
         """Get the length of all queues.
 

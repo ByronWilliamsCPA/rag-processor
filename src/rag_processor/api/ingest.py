@@ -48,7 +48,7 @@ from rag_processor.pipelines.runner import duration_limit, size_limit, size_limi
 from rag_processor.queue.jobs import enqueue_batch_jobs
 from rag_processor.routing import FileRouter
 from rag_processor.routing.detector import MIME_EXTENSIONS
-from rag_processor.routing.media_duration import read_duration
+from rag_processor.routing.media_duration import read_length
 from rag_processor.routing.mime import detect_mime_from_path
 from rag_processor.routing.router import RoutingResult
 from rag_processor.utils.logging import get_logger
@@ -186,6 +186,7 @@ class StoredUpload:
         mime_type (str): Canonical MIME type.
         size_bytes (int): Size in bytes.
         routing (RoutingResult): Classification and target pipeline.
+        duration_seconds (float | None): Length of a recording, if it is known.
     """
 
     job_id: UUID
@@ -194,6 +195,7 @@ class StoredUpload:
     mime_type: str
     size_bytes: int
     routing: RoutingResult
+    duration_seconds: float | None = None
 
 
 class _FileRejectedError(Exception):
@@ -249,7 +251,7 @@ def _inspect_file(
     path: Path,
     filename: str,
     file_router: FileRouter,
-) -> tuple[str, RoutingResult]:
+) -> tuple[str, RoutingResult, float | None]:
     """Check what a stored file is and which pipeline takes it.
 
     Blocks on file access, and for a PDF as long as the configured probe timeout,
@@ -261,7 +263,8 @@ def _inspect_file(
         file_router (FileRouter): Classifies the file and picks its pipeline.
 
     Returns:
-        tuple[str, RoutingResult]: Canonical MIME type and routing decision.
+        tuple[str, RoutingResult, float | None]: Canonical MIME type, routing
+            decision, and for a recording its length if that is known.
 
     Raises:
         _FileRejectedError: If the type is not allowed or the file is unusable.
@@ -274,8 +277,7 @@ def _inspect_file(
     if routing.rejection_reason:
         raise _FileRejectedError(routing.rejection_reason)
     _check_service_limit(path.stat().st_size, routing.pipeline, mime_type, filename)
-    _check_duration_limit(path, routing.pipeline)
-    return mime_type, routing
+    return mime_type, routing, _check_recording(path, routing.pipeline)
 
 
 def _check_service_limit(
@@ -312,42 +314,49 @@ def _check_service_limit(
     raise _FileRejectedError(msg, too_large=True)
 
 
-def _check_duration_limit(path: Path, pipeline: Pipeline) -> None:
-    """Refuse a recording longer than the service which transcribes it takes.
+def _check_recording(path: Path, pipeline: Pipeline) -> float | None:
+    """Read the length of a recording, and refuse one that is too long.
 
-    A recording whose length cannot be told is accepted: the service measures it
+    A recording is refused if it is longer than the service which transcribes it
+    takes. One whose length cannot be told is accepted: the service measures it
     again.
 
     Args:
         path (Path): Where the upload is stored.
         pipeline (Pipeline): Pipeline the file is routed to.
 
+    Returns:
+        float | None: Seconds, or None for a file that is no recording, or whose
+            length is not known. A reading that is only a floor under the length
+            may refuse the file, but is not returned as its length.
+
     Raises:
         _FileRejectedError: If the recording is over the service's limit.
     """
-    if not settings.enqueue_enabled:
-        return
-    hours = duration_limit(pipeline)
-    if hours is None:
-        return
+    if not settings.enqueue_enabled or pipeline is not Pipeline.TRANSCRIPTION:
+        return None
+    length = read_length(path)
+    if length is None:
+        return None
     # #ASSUME: External Resources: the configured limit is the one Prepare-Audio
     # runs with, and it measures with FFprobe (services/audio_converter.py).
-    # #VERIFY: read_duration() stays at or under FFprobe's figure; compared in
+    # #VERIFY: read_length() stays at or under FFprobe's figure; compared in
     # test_media_duration.py wherever FFprobe is installed.
-    seconds = read_duration(path)
-    if seconds is None or seconds <= hours * 3600 + _DURATION_MARGIN_SECONDS:
-        return
-    # Whole minutes as a player shows them, and the seconds too where whole
-    # minutes would read as within the limit
-    limit = round(hours * 3600)
-    length = int(seconds // 60) * 60
-    if length <= limit:
-        length = int(seconds)
-    msg = (
-        f"This recording lasts {_in_words(length)}. Audio and video files longer "
-        f"than {_in_words(limit)} cannot be processed."
-    )
-    raise _FileRejectedError(msg)
+    hours = duration_limit(pipeline)
+    seconds = length.seconds
+    if hours is not None and seconds > hours * 3600 + _DURATION_MARGIN_SECONDS:
+        # Whole minutes as a player shows them, and the seconds too where whole
+        # minutes would read as within the limit
+        limit = round(hours * 3600)
+        shown = int(seconds // 60) * 60
+        if shown <= limit:
+            shown = int(seconds)
+        msg = (
+            f"This recording lasts {_in_words(shown)}. Audio and video files longer "
+            f"than {_in_words(limit)} cannot be processed."
+        )
+        raise _FileRejectedError(msg)
+    return seconds if length.whole else None
 
 
 def _in_words(seconds: int) -> str:
@@ -389,7 +398,7 @@ async def _store_file(
     temp_path = batch_dir / f"{job_id}.part"
     try:
         await _copy_to_disk(file, temp_path)
-        mime_type, routing = await asyncio.to_thread(
+        mime_type, routing, duration = await asyncio.to_thread(
             _inspect_file, temp_path, filename, file_router
         )
     except _FileRejectedError:
@@ -407,6 +416,7 @@ async def _store_file(
         mime_type=mime_type,
         size_bytes=path.stat().st_size,
         routing=routing,
+        duration_seconds=duration,
     )
 
 
@@ -701,6 +711,7 @@ async def _create_batch(
                 file_path=str(upload.path),
                 file_type=upload.mime_type,
                 file_size_bytes=upload.size_bytes,
+                duration_seconds=upload.duration_seconds,
                 priority=priority,
                 classification=upload.routing.classification,
                 routed_to=upload.routing.pipeline,
@@ -716,6 +727,7 @@ async def _create_batch(
             filename=job.filename,
             file_type=job.file_type,
             file_size=job.file_size_bytes,
+            duration_seconds=job.duration_seconds,
             classification=job.classification.value,
             pipeline=job.routed_to.value,
             user_email=user.email,

@@ -31,6 +31,7 @@ from rag_processor.auth.dependencies import (
 from rag_processor.auth.models import CloudflareUser
 from rag_processor.core.config import settings
 from rag_processor.models.batch import (
+    TERMINAL_BATCH_STATUSES,
     BatchStatus,
 )
 from rag_processor.models.job import (
@@ -42,6 +43,8 @@ from rag_processor.models.job import (
 )
 from rag_processor.models.job_errors import is_retryable, suggested_action_for
 from rag_processor.models.job_warnings import JobWarning
+from rag_processor.queue.client import get_queue_client
+from rag_processor.queue.estimate import estimate_time_remaining, rounded
 from rag_processor.queue.jobs import (
     get_batch_status_async,
     get_job_status_async,
@@ -145,6 +148,23 @@ class JobDetailResponse(BaseModel):
         )
 
 
+class TimeRemaining(BaseModel):
+    """How long an unfinished batch is expected to take from now.
+
+    A range, from how long recent files took (documents of the same type and
+    similar size; recordings of the same type, by the length of their audio),
+    what is queued ahead and which workers are there (`queue/estimate.py`). It
+    assumes that nothing further is uploaded.
+
+    Attributes:
+        low_seconds (int): Seconds if things go quickly.
+        high_seconds (int): Seconds if they go slowly.
+    """
+
+    low_seconds: int
+    high_seconds: int
+
+
 class BatchDetailResponse(BaseModel):
     """Response model for batch details.
 
@@ -158,6 +178,9 @@ class BatchDetailResponse(BaseModel):
         warning_files (int): Completed files whose result is missing something.
         created_at (str): When the batch was created.
         jobs (list[JobDetailResponse]): List of jobs in the batch.
+        time_remaining (TimeRemaining | None): When the last file is expected to
+            be done. Null for a finished batch, and whenever that cannot be said
+            from what is known.
     """
 
     batch_id: UUID
@@ -169,6 +192,7 @@ class BatchDetailResponse(BaseModel):
     warning_files: int = 0
     created_at: str
     jobs: list[JobDetailResponse] = Field(default_factory=list)
+    time_remaining: TimeRemaining | None = None
 
 
 class BatchSummaryResponse(BaseModel):
@@ -293,6 +317,26 @@ async def _owned_job(job_id: UUID, user: CloudflareUser) -> Job:
         batch, batch_id=job.batch_id, user=user, not_found_detail=not_found
     )
     return job
+
+
+def _time_remaining(batch: Batch, jobs: list[Job]) -> TimeRemaining | None:
+    """Estimate how long a batch still needs.
+
+    Args:
+        batch (Batch): The batch.
+        jobs (list[Job]): Its jobs.
+
+    Returns:
+        TimeRemaining | None: The range, or None if there is nothing to wait for
+            or no honest estimate.
+    """
+    estimate = estimate_time_remaining(
+        batch, jobs, get_redis_store(), get_queue_client().queue_lists()
+    )
+    if estimate is None:
+        return None
+    low, high = rounded(estimate)
+    return TimeRemaining(low_seconds=low, high_seconds=high)
 
 
 def _attachment(path: Path, filename: str, media_type: str) -> FileResponse:
@@ -536,8 +580,9 @@ async def retry_job(
     summary="Get batch status",
     description=(
         "Get the status and details of a batch including all of its jobs, "
-        "file metadata, and timestamps. Requires Cloudflare Access "
-        "authentication."
+        "file metadata, and timestamps. While it is unfinished, "
+        "`time_remaining` says how long it is expected to take, or is null when "
+        "that cannot be estimated. Requires Cloudflare Access authentication."
     ),
     responses={
         404: {"description": "Batch not found"},
@@ -583,6 +628,12 @@ async def get_batch(
         warning_files=batch.warning_files,
         created_at=batch.created_at.isoformat(),
         jobs=[JobDetailResponse.from_job(job) for job in jobs],
+        # A finished batch, or one that nothing works on, costs no thread
+        time_remaining=(
+            await asyncio.to_thread(_time_remaining, batch, jobs)
+            if settings.enqueue_enabled and batch.status not in TERMINAL_BATCH_STATUSES
+            else None
+        ),
     )
 
 

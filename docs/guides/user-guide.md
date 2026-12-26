@@ -144,6 +144,42 @@ processed, both update by themselves and say "Updating live." or "Checking for u
 regularly." With several batches open, each is updated less often, so that the page stays
 within the server's request limit.
 
+### Time left
+
+While a batch is unfinished, the panel may say how long it still needs, for example "About 3 to
+5 minutes left, judging by similar files processed recently." It is a range, not a promise. It is
+worked out from:
+
+- for audio and video, how long the recording plays, and how long recordings of the same type took
+  lately for their length, however large or small the files are;
+- for other files, how long recent files of the same type and similar size took;
+- what is waiting in the queue before your files;
+- how many workers are there to take them.
+
+It assumes that nothing further is uploaded. A file of high priority that someone uploads after
+yours can push your time back.
+
+It can also be plainly wrong. A document that takes much longer than others of its size did, for
+example, cannot be foreseen. Nor is the time to send a very large recording to the transcription
+service counted apart from its length. The estimate is too short until that file has run over its
+usual time, and then it disappears.
+
+Often there is no estimate at all. That is deliberate: none is shown rather than a doubtful one.
+For example:
+
+- fewer than five files like one of those waiting (yours or ahead of yours) were processed in the
+  last week;
+- files like it took very different times;
+- the length of a recording waiting could not be read from the file (for example a WebM saved
+  straight from a browser recorder, or an MP3 whose bit rate varies and that does not say how long
+  it is), or the recording was uploaded before lengths were kept;
+- a recording is much longer or much shorter than any transcribed lately;
+- a file is taking longer than usual, or the processing service just failed;
+- the worker that had one of your files stopped, or no worker is running to take the rest;
+- very many files are waiting ahead of yours.
+
+No estimate does not mean that something is wrong.
+
 ### File status
 
 | Status | Symbol | Meaning | What to do |

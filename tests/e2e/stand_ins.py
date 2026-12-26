@@ -103,6 +103,7 @@ class StandIn:
         self.uploads: list[Upload] = []
         self._faults: dict[str, deque[int]] = {}
         self._holds: dict[str, Hold] = {}
+        self._seconds: dict[str, float] = {}
 
     def fail_next(self, filename: str, *statuses: int) -> None:
         """Answer the next uploads of a file with these statuses.
@@ -135,6 +136,26 @@ class StandIn:
             Hold: Tells when the request arrived, and lets it continue.
         """
         return self._holds.setdefault(filename, Hold())
+
+    def take(self, filename: str, seconds: float) -> None:
+        """Make the work on a file last a known time.
+
+        Args:
+            filename (str): Name the service will see.
+            seconds (float): How long.
+        """
+        self._seconds[filename] = seconds
+
+    def seconds_for(self, filename: str) -> float:
+        """Return how long the work on a file is to last.
+
+        Args:
+            filename (str): Name the service sees.
+
+        Returns:
+            float: Seconds, 0 unless the test said otherwise.
+        """
+        return self._seconds.get(filename, 0.0)
 
     def release_all(self) -> None:
         """Let every held request finish."""
@@ -339,6 +360,7 @@ def doc_app(stand_in: StandIn) -> FastAPI:
             return refusal
 
         upload.status = 200
+        await asyncio.sleep(stand_in.seconds_for(filename))
         # DOC api/routes/process.py:742, api/models.py:149
         return JSONResponse(
             {
@@ -410,6 +432,39 @@ class AudioStandIn(StandIn):
         self.status_polls: list[str] = []  # statuses reported, in order
         self._steps: dict[str, deque[str]] = {}
         self.without_artifacts: set[str] = set()  # filenames
+        self._done_at: dict[str, float] = {}  # job ID to time.monotonic()
+        # Filename to fixed seconds and seconds per second of audio
+        self._speeds: dict[str, tuple[float, float]] = {}
+
+    def take_by_length(self, filename: str, fixed: float, per_second: float) -> None:
+        """Make the work on a recording last according to its length.
+
+        Args:
+            filename (str): Name the service will see.
+            fixed (float): Seconds for any recording.
+            per_second (float): Seconds more for each second of its audio.
+        """
+        self._speeds[filename] = (fixed, per_second)
+
+    def accept(self, filename: str, content: bytes) -> str:
+        """Take a recording on as a new job.
+
+        Args:
+            filename (str): Name of the file.
+            content (bytes): The recording.
+
+        Returns:
+            str: The job's ID.
+        """
+        job_id = str(uuid.uuid4())
+        self.jobs[job_id] = filename
+        self.statuses[job_id] = "queued"
+        seconds = self.seconds_for(filename)
+        if filename in self._speeds:
+            fixed, per_second = self._speeds[filename]
+            seconds = fixed + per_second * _wav_seconds(content)
+        self._done_at[job_id] = time.monotonic() + seconds
+        return job_id
 
     def report_steps(self, filename: str, *statuses: str) -> None:
         """Report these statuses, one per poll, before `completed`.
@@ -434,9 +489,28 @@ class AudioStandIn(StandIn):
         """
         steps = self._steps.get(self.jobs[job_id])
         status = steps.popleft() if steps else "completed"
+        if status == "completed" and time.monotonic() < self._done_at.get(job_id, 0):
+            status = "processing"
         self.statuses[job_id] = status
         self.status_polls.append(status)
         return status
+
+
+def _wav_seconds(content: bytes) -> float:
+    """Read the length of a WAV file.
+
+    Args:
+        content (bytes): File content.
+
+    Returns:
+        float: Seconds of audio.
+
+    Raises:
+        wave.Error: If it is not a WAV file.
+        EOFError: If it is cut short.
+    """
+    with wave.open(io.BytesIO(content)) as recording:
+        return recording.getnframes() / recording.getframerate()
 
 
 def _audio_refusal(content: bytes) -> tuple[int, str] | None:
@@ -449,8 +523,7 @@ def _audio_refusal(content: bytes) -> tuple[int, str] | None:
         tuple[int, str] | None: Status and `detail`, or None if accepted.
     """
     try:
-        with wave.open(io.BytesIO(content)) as recording:
-            seconds = recording.getnframes() / recording.getframerate()
+        seconds = _wav_seconds(content)
     except (wave.Error, EOFError):
         # AUDIO services/audio_converter.py:175: a file ffprobe cannot read raises
         # AudioProcessorError, which api/routes.py:375-383 turns into a 500.
@@ -507,9 +580,7 @@ def _add_submit_route(router: APIRouter, stand_in: AudioStandIn) -> None:
             upload.status = refusal[0]
             return JSONResponse({"detail": refusal[1]}, status_code=refusal[0])
 
-        job_id = str(uuid.uuid4())
-        stand_in.jobs[job_id] = filename
-        stand_in.statuses[job_id] = "queued"
+        job_id = stand_in.accept(filename, content)
         upload.status = 202
         # AUDIO core/models.py:341 ProcessAudioResponse
         return JSONResponse(

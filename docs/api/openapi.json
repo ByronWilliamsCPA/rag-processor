@@ -471,7 +471,7 @@
           "batch"
         ],
         "summary": "Get batch status",
-        "description": "Get the status and details of a batch including all of its jobs, file metadata, and timestamps. Requires Cloudflare Access authentication.",
+        "description": "Get the status and details of a batch including all of its jobs, file metadata, and timestamps. While it is unfinished, `time_remaining` says how long it is expected to take, or is null when that cannot be estimated. Requires Cloudflare Access authentication.",
         "operationId": "get_batch_api_v1_batch__batch_id__get",
         "parameters": [
           {
@@ -646,6 +646,16 @@
             },
             "type": "array",
             "title": "Jobs"
+          },
+          "time_remaining": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TimeRemaining"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -657,7 +667,7 @@
           "created_at"
         ],
         "title": "BatchDetailResponse",
-        "description": "Response model for batch details.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    created_by_email (str): Email of the user who created the batch.\n    status (BatchStatus): Current batch status.\n    total_files (int): Total number of files in the batch.\n    completed_files (int): Number of completed files.\n    failed_files (int): Number of failed files.\n    warning_files (int): Completed files whose result is missing something.\n    created_at (str): When the batch was created.\n    jobs (list[JobDetailResponse]): List of jobs in the batch."
+        "description": "Response model for batch details.\n\nAttributes:\n    batch_id (UUID): Unique batch identifier.\n    created_by_email (str): Email of the user who created the batch.\n    status (BatchStatus): Current batch status.\n    total_files (int): Total number of files in the batch.\n    completed_files (int): Number of completed files.\n    failed_files (int): Number of failed files.\n    warning_files (int): Completed files whose result is missing something.\n    created_at (str): When the batch was created.\n    jobs (list[JobDetailResponse]): List of jobs in the batch.\n    time_remaining (TimeRemaining | None): When the last file is expected to\n        be done. Null for a finished batch, and whenever that cannot be said\n        from what is known."
       },
       "BatchListResponse": {
         "properties": {
@@ -1302,6 +1312,25 @@
         ],
         "title": "RejectedFile",
         "description": "A file of an upload that was not accepted.\n\nAttributes:\n    filename (str): Original filename.\n    reason (str): Why the file was refused, in words meant for the user."
+      },
+      "TimeRemaining": {
+        "properties": {
+          "low_seconds": {
+            "type": "integer",
+            "title": "Low Seconds"
+          },
+          "high_seconds": {
+            "type": "integer",
+            "title": "High Seconds"
+          }
+        },
+        "type": "object",
+        "required": [
+          "low_seconds",
+          "high_seconds"
+        ],
+        "title": "TimeRemaining",
+        "description": "How long an unfinished batch is expected to take from now.\n\nA range, from how long recent files took (documents of the same type and\nsimilar size; recordings of the same type, by the length of their audio),\nwhat is queued ahead and which workers are there (`queue/estimate.py`). It\nassumes that nothing further is uploaded.\n\nAttributes:\n    low_seconds (int): Seconds if things go quickly.\n    high_seconds (int): Seconds if they go slowly."
       },
       "TypeLimit": {
         "properties": {

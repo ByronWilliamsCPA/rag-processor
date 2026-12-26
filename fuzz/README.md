@@ -41,8 +41,8 @@ Tests JWT token parsing and header extraction:
 
 ### `fuzz_media_duration.py`
 
-Tests `measure_duration()`, which reads the length of a recording from the headers of WAV, FLAC,
-MP3, Ogg, MP4 and WebM files. Any exception is a finding: the function answers with seconds or None.
+Tests `measure_length()`, which reads the length of a recording from the headers of WAV, FLAC,
+MP3, Ogg, MP4 and WebM files. Any exception is a finding: the function answers with a length or None.
 
 ## Running Locally
 

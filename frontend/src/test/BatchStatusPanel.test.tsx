@@ -112,6 +112,69 @@ describe('BatchStatusPanel', () => {
     })
   })
 
+  describe('time left', () => {
+    const waiting = () => batch([job({ status: 'processing' })])
+    const estimate = { low_seconds: 120, high_seconds: 240 }
+    const words = /minutes left, judging by similar files processed recently/
+
+    it('shows the estimate of the server while the batch is unfinished', async () => {
+      mockApi({ [GET_BATCH]: { body: { ...waiting(), time_remaining: estimate } } })
+      await renderPanel()
+
+      expect(screen.getByText(words)).toHaveTextContent('About 2 to 4 minutes left')
+    })
+
+    it.each([
+      ['there is none', { time_remaining: null }],
+      ['the server does not send one', {}],
+      ['the batch is finished', { time_remaining: estimate, status: 'completed' as const }],
+    ])('shows nothing when %s', async (_, fields) => {
+      mockApi({ [GET_BATCH]: { body: { ...waiting(), ...fields } } })
+      await renderPanel()
+
+      expect(screen.queryByText(/ left/)).not.toBeInTheDocument()
+    })
+
+    it('hides an estimate that can no longer be refreshed', async () => {
+      let answer: MockReply = { body: { ...waiting(), time_remaining: estimate } }
+      mockApi({ [GET_BATCH]: () => answer })
+      await renderPanel()
+      answer = { status: 500 }
+
+      await advance(5 * SECOND)
+
+      expect(screen.getByRole('alert')).toBeInTheDocument()
+      expect(screen.queryByText(words)).not.toBeInTheDocument()
+    })
+
+    it('drops the estimate on a retry, which it did not count', async () => {
+      const failed = batch(
+        [failedJob({ job_id: 'job-1' }), job({ job_id: 'job-2', status: 'processing' })],
+        { time_remaining: estimate }
+      )
+      let answered = false
+      mockApi({
+        [GET_BATCH]: () => {
+          // Only the first answer: the one after the retry never arrives
+          if (answered) return new Promise<MockReply>(() => {})
+          answered = true
+          return { body: failed }
+        },
+        'POST /api/v1/batch/job/job-1/retry': {
+          status: 202,
+          body: job({ job_id: 'job-1', status: 'queued' }),
+        },
+      })
+      await renderPanel()
+      expect(screen.getByText(words)).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Retry report.pdf' }))
+      await advance(0)
+
+      expect(screen.queryByText(words)).not.toBeInTheDocument()
+    })
+  })
+
   describe('files that are no longer stored', () => {
     const MESSAGE =
       'Some files are no longer stored here, so they are not listed. ' +

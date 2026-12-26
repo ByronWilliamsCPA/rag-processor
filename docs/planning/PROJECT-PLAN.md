@@ -113,7 +113,7 @@ worthwhile later.
 | S7 | P1 | Never report a batch complete with files gone | Lost job records make it partial or failed | Done |
 | S8 | P2 | Close the gap between taking and claiming a job | A worker killed there leaves no job queued | Done |
 | S9 | P2 | Keep recordings from blocking documents | Two long recordings do not delay a document | Done |
-| S10 | P3 | Estimate completion time (project vision) | A running batch shows an estimate | Not started |
+| S10 | P3 | Estimate completion time (project vision) | A running batch shows an estimate | Done |
 
 S8: a job left behind by a worker that stopped is now failed as `not_started` after a few minutes and can be
 retried. A job that was already stuck before this change stays **Queued** until its record expires.
@@ -121,6 +121,10 @@ retried. A job that was already stuck before this change stays **Queued** until 
 S9: in Docker Compose, recordings wait in their own queues and `worker-documents` never takes them. Documents can
 still be blocked if that service is not running, and a steady stream of documents can hold back recordings of the
 same priority.
+
+S10: the estimate is a range, taken from the run times of similar files in the last week; recordings go by their
+length. It needs five comparable runs, so a new deployment shows none at first. It has only been checked against
+stand-in services.
 
 ### M4: Processing handoff
 
@@ -264,6 +268,7 @@ Python test files are in `tests/unit/`.
 | S8, O14 | `test_unstarted_jobs.py`, `test_store_faults.py`; runs: killed workers and gateway, lost Redis replies |
 | S3 | `frontend/e2e/batch-status.spec.ts` |
 | S9 | `tests/e2e/test_recordings.py`; run: two long recordings and a stand-in service in Compose |
+| S10 | `test_estimate.py`, `tests/e2e/test_estimate.py`, `estimate.test.ts`; runs: real workers, stand-in services |
 | S5, O14 | `test_worker.py`; runs: a killed worker, and a Redis stop |
 | S6, S7 | `test_job_lifecycle.py`, `test_retention.py`, `test_batch_expiry.py`; Redis memory not measured |
 | H3 | `test_pipelines.py`, `test_batch_history.py`; run: retry after setting up a service |

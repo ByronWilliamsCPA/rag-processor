@@ -18,7 +18,10 @@ from typing import TYPE_CHECKING
 import pytest
 
 from rag_processor.routing import media_duration
-from rag_processor.routing.media_duration import measure_duration, read_duration
+from rag_processor.routing.media_duration import (
+    measure_length,
+    read_length,
+)
 from tests.unit import media_samples as media
 
 if TYPE_CHECKING:
@@ -26,8 +29,14 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+def _seconds_of(path: Path) -> float | None:
+    length = read_length(path)
+    return None if length is None else length.seconds
+
+
 def _seconds(content: bytes) -> float | None:
-    return measure_duration(io.BytesIO(content), len(content))
+    length = measure_length(io.BytesIO(content), len(content))
+    return None if length is None else length.seconds
 
 
 # --- Every format ------------------------------------------------------------
@@ -95,7 +104,7 @@ def test_a_damaged_header_does_no_harm(name: str) -> None:
         for _ in range(rng.randrange(1, 8)):
             where = rng.randrange(min(len(damaged), 600))
             damaged[where : where + 4] = rng.choice((*extremes, rng.randbytes(4)))
-        # Raises on a parser fault; `read_duration` would hide one.
+        # Raises on a parser fault; `read_length` would hide one.
         measured = _seconds(bytes(damaged))
         assert measured is None or measured > 0
 
@@ -378,6 +387,89 @@ def test_sound_inside_an_unknown_container_has_no_length(opening: bytes) -> None
     assert _seconds(content) is None
 
 
+# --- A length, or only a floor under it ---------------------------------------
+
+
+def _whole(content: bytes) -> bool:
+    length = measure_length(io.BytesIO(content), len(content))
+    assert length is not None
+    return length.whole
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        media.wav(90),
+        media.flac(90),
+        media.ogg(90),
+        media.mp4(90),
+        media.webm(90),
+        media.mp3(90),
+        media.id3() + media.mp3(90, kbps=64),
+        media.xing_frame(round(90 / media.MP3_FRAME_SECONDS)) + media.mp3(90, kbps=16),
+    ],
+    ids=["wav", "flac", "ogg", "mp4", "webm", "cbr mp3", "id3 mp3", "counted mp3"],
+)
+def test_a_length_that_the_headers_give_is_whole(content: bytes) -> None:
+    assert _whole(content)
+
+
+def test_the_first_fragment_of_an_mp4_is_only_a_floor() -> None:
+    """As FFmpeg writes with `-movflags frag_keyframe`: the rest follows."""
+    opening = media.movie(media.track(5), media.box(b"mvex", bytes(8)))
+
+    length = measure_length(io.BytesIO(opening), len(opening))
+
+    assert length == (pytest.approx(5), False)
+
+
+@pytest.mark.parametrize(
+    "trak",
+    [
+        media.track(90, declared=600),
+        media.track(600, declared=90),
+    ],
+    ids=["samples missing", "header short"],
+)
+def test_an_mp4_whose_header_and_samples_disagree_is_not_whole(trak: bytes) -> None:
+    assert not _whole(media.movie(trak))
+
+
+def test_the_rounding_of_an_mp4_header_leaves_its_length_whole() -> None:
+    assert _whole(media.movie(media.track(90, declared=90.04)))
+
+
+@pytest.mark.parametrize("fact", [90, 2_000_000_000], ids=["too low", "too high"])
+def test_a_compressed_wav_whose_figures_disagree_is_not_whole(fact: int) -> None:
+    # The sample count says 0.9 s, or months; the data holds 90 s.
+    assert not _whole(media.wav(90, tag=2, byte_rate=57, fact=fact))
+
+
+def test_the_padding_of_a_compressed_wav_leaves_its_length_whole() -> None:
+    # The sample count leaves out what fills up the last block.
+    assert _whole(media.wav(90, tag=2, byte_rate=57, fact=8950))
+
+
+def test_an_mp3_of_varying_bit_rate_without_a_count_is_only_a_floor() -> None:
+    assert not _whole(media.mp3(30) + media.mp3(30, kbps=64))
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        # More frames claimed than the file can hold
+        media.xing_frame(100_000_000) + media.mp3(90),
+        # Much longer than its header says, as joined files are
+        media.xing_frame(round(30 / media.MP3_FRAME_SECONDS), 4000) + media.mp3(600),
+        # Much shorter, as a file cut off is
+        media.xing_frame(round(600 / media.MP3_FRAME_SECONDS), 600_000) + media.mp3(30),
+    ],
+    ids=["count beyond the file", "joined", "cut off"],
+)
+def test_an_mp3_whose_header_and_size_disagree_is_not_whole(content: bytes) -> None:
+    assert not _whole(content)
+
+
 # --- Cost ---------------------------------------------------------------------
 
 
@@ -438,7 +530,7 @@ _MIB = 1024 * 1024
 def test_a_hostile_file_costs_little(content: bytes) -> None:
     stream = _Counting(content)
 
-    assert measure_duration(stream, len(content)) is None
+    assert measure_length(stream, len(content)) is None
     assert stream.total <= 33 * _MIB
 
 
@@ -449,11 +541,11 @@ def test_a_file_is_read_from_disk(tmp_path: Path) -> None:
     path = tmp_path / "recording"
     path.write_bytes(media.wav(90))
 
-    assert read_duration(path) == pytest.approx(90)
+    assert _seconds_of(path) == pytest.approx(90)
 
 
 def test_a_file_that_cannot_be_opened_has_no_length(tmp_path: Path) -> None:
-    assert read_duration(tmp_path / "missing") is None
+    assert read_length(tmp_path / "missing") is None
 
 
 def test_a_fault_in_the_reader_gives_no_length(
@@ -463,11 +555,11 @@ def test_a_fault_in_the_reader_gives_no_length(
         msg = "parser fault"
         raise IndexError(msg)
 
-    monkeypatch.setattr(media_duration, "measure_duration", fail)
+    monkeypatch.setattr(media_duration, "measure_length", fail)
     path = tmp_path / "recording"
     path.write_bytes(media.wav(90))
 
-    assert read_duration(path) is None
+    assert read_length(path) is None
 
 
 # --- Against FFprobe -----------------------------------------------------------
@@ -519,7 +611,7 @@ def test_the_reader_agrees_with_ffprobe(name: str, tmp_path: Path) -> None:
     if written.returncode != 0:
         pytest.skip("this FFmpeg has no encoder for it")
 
-    measured = read_duration(path)
+    measured = _seconds_of(path)
 
     service = _ffprobe_seconds(path)
     assert measured is not None

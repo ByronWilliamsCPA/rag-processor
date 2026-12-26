@@ -177,8 +177,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deployments.
 - **worker**: a worker that was told to stop while it was writing a log line could carry on and take further jobs
   until it was killed. It now stops.
-- **ingest**: a WAV recording in G.722 or Yamaha ADPCM format that is longer than the limit is now refused at
-  upload. It could be read as half or a quarter of its length, and so be accepted.
+- **ingest**: WAV recordings in G.722 or Yamaha ADPCM format are now read at their full length. They could be read
+  as half or a quarter as long, and so pass the length limit.
 
 ### Security
 
@@ -305,6 +305,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   service. This applies while processing is on.
 - **deploy**: a `worker-documents` service (`DOCUMENT_WORKER_REPLICAS`, default 1) that never takes recordings, and
   a `--no-recordings` option for the worker.
+- **frontend**: an unfinished batch shows about how long it still needs, as a range based on how long similar files
+  took recently. Nothing is shown when that cannot be said.
+- **api**: `GET /api/v1/batch/{batch_id}` returns `time_remaining`, a low and a high figure in seconds, or null. The
+  estimate for audio and video goes by the length of the recording, not the size of the file.
 
 ### Changed
 
@@ -379,6 +383,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deploy**: when upgrading, rebuild the images and upgrade the gateway and workers together. Recordings already
   queued can delay documents until they have been taken. Before going back to an older release, let the recording
   queues empty.
+- **ingest**: the length of every audio and video upload is now read and kept, also where no length limit applies.
 
 ### Removed
 

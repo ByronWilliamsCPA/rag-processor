@@ -72,6 +72,26 @@ WAITING_JOBS_KEY = "jobs:waiting"
 # Sorted set of one user's batch IDs, scored by creation time.
 USER_BATCHES_KEY_PREFIX = "user_batches:"
 
+# How long recent runs took, for the time estimate (`queue/estimate.py`), newest
+# first: for documents one list per pipeline, file type and size band; for
+# recordings one per pipeline, file type and band of audio length. And one key per
+# pipeline whose last run failed for a reason that was not the file's. None of
+# this belongs to a batch; all of it expires by itself.
+RUN_TIMES_KEY_PREFIX = "eta:runs:"
+RECORDING_TIMES_KEY_PREFIX = "eta:audio:"
+FAILING_KEY_PREFIX = "eta:failing:"
+RUN_TIMES_KEPT = 20
+RECORDING_TIMES_KEPT = 10
+RUN_TIMES_MAX_AGE_SECONDS = 7 * 24 * 3600
+# Files below this count as this large: their size hardly matters.
+SIZE_FLOOR_BYTES = 100_000
+# Recordings up to twice this long share a band, and the last band takes all that
+# is longer than its start (over 8 hours, twice the limit as shipped).
+LENGTH_BAND_SECONDS = 30
+LENGTH_BANDS = 11
+# Shorter recordings are noted as this long: entries keep three decimals.
+_LEAST_AUDIO_SECONDS = 0.001
+
 # Set of file folders whose work was seen finished. It never expires: it is what
 # allows a folder to be deleted once its records are gone.
 FINISHED_FOLDERS_KEY = "files:finished"
@@ -136,6 +156,17 @@ return {status, batch[1], completed, failed, total}
 # because Redis out of memory refuses a transaction, but still runs a ZREM.
 #
 # KEYS: the job, the deadlines. ARGV: job ID, the run that stopped.
+# One command for any number of hashes. A pipeline with an HMGET for each costs
+# the gateway several times more to send and to parse, on every status request
+# of an unfinished batch, for every job that waits.
+_HASH_FIELDS_SCRIPT = """
+local rows = {}
+for i, key in ipairs(KEYS) do
+    rows[i] = redis.call('HMGET', key, unpack(ARGV))
+end
+return rows
+"""
+
 _CLEAR_DEADLINE_SCRIPT = """
 if redis.call('EXISTS', KEYS[1]) == 1 then
     local run = redis.call('HGET', KEYS[1], 'trace_id')
@@ -186,6 +217,118 @@ class WaitingRun:
     status: str | None
     missing_since: float
     held: bool
+
+
+def size_band(size_bytes: int) -> int:
+    """Name the range of file sizes that run times are kept for together.
+
+    Each band is twice as wide as the one before. Keeping them apart means that
+    many small files do not push out what is known about large ones.
+
+    Args:
+        size_bytes (int): Size of the file.
+
+    Returns:
+        int: 0 up to twice `SIZE_FLOOR_BYTES`, one more for each doubling.
+    """
+    size = max(size_bytes, SIZE_FLOOR_BYTES)
+    return (size // SIZE_FLOOR_BYTES).bit_length() - 1
+
+
+def length_band(audio_seconds: float) -> int:
+    """Name the range of audio lengths that run times are kept for together.
+
+    As `size_band`, for recordings: many short ones do not push out what is known
+    about long ones, which tells the fixed part of a run from the part that grows
+    with its length.
+
+    Args:
+        audio_seconds (float): Length of the recording.
+
+    Returns:
+        int: From 0 for under a minute up to `LENGTH_BANDS - 1`.
+    """
+    length = int(max(audio_seconds, LENGTH_BAND_SECONDS))
+    return min((length // LENGTH_BAND_SECONDS).bit_length(), LENGTH_BANDS) - 1
+
+
+def _entries(reply: object) -> list[list[str]]:
+    """Split the entries of a list of run times into their fields.
+
+    Args:
+        reply (object): The list, as Redis returned it.
+
+    Returns:
+        list[list[str]]: Seconds, size or length, and time of each entry.
+    """
+    return [entry.split(":") for entry in cast("list[str]", reply)]
+
+
+@dataclass(frozen=True)
+class RunTime:
+    """How long one successful run took.
+
+    Attributes:
+        seconds (float): From the start of the pipeline to the stored result.
+        size_bytes (int): Size of the file.
+        finished_at (float): Epoch seconds, by the clock of the Redis server.
+    """
+
+    seconds: float
+    size_bytes: int
+    finished_at: float
+
+
+@dataclass(frozen=True)
+class RecordingRun:
+    """How long one successful transcription took.
+
+    Attributes:
+        seconds (float): From the start of the pipeline to the stored result.
+        audio_seconds (float): Length of the recording.
+        finished_at (float): Epoch seconds, by the clock of the Redis server.
+    """
+
+    seconds: float
+    audio_seconds: float
+    finished_at: float
+
+
+@dataclass(frozen=True)
+class RunHistory:
+    """Recent run times, as far as they were asked for.
+
+    Attributes:
+        by_size (dict[tuple[str, str, int], list[RunTime]]): By pipeline, MIME
+            type and size band.
+        by_length (dict[tuple[str, str], list[RecordingRun]]): By pipeline and
+            MIME type, the runs of recordings of every length.
+        failing (set[str]): Pipelines whose last run failed for a reason that was
+            not the file's.
+    """
+
+    by_size: dict[tuple[str, str, int], list[RunTime]]
+    by_length: dict[tuple[str, str], list[RecordingRun]]
+    failing: set[str]
+
+
+@dataclass(frozen=True)
+class QueueSnapshot:
+    """What the queues, the running jobs and the worker registry held at a moment.
+
+    Attributes:
+        now (float): Time of the Redis server, in epoch seconds.
+        workers (list[str]): Keys of the registered workers.
+        taking (dict[str, list[str]]): By queue, entries a worker is taking.
+        waiting (dict[str, list[str]]): By queue, its first entries, in order.
+        deadlines (dict[str, float]): By job ID, when a running job must be done.
+    """
+
+    now: float
+    workers: list[str]
+    taking: dict[str, list[str]]
+    waiting: dict[str, list[str]]
+    deadlines: dict[str, float]
 
 
 @dataclass(frozen=True)
@@ -1099,6 +1242,185 @@ class RedisStore:
                 self._redis.zrem(index, *gone)
                 removed += len(gone)
         return removed
+
+    def record_run_time(
+        self, pipeline: str, mime_type: str, size_bytes: int, seconds: float
+    ) -> None:
+        """Remember how long the successful run of a document took.
+
+        Args:
+            pipeline (str): Pipeline that ran.
+            mime_type (str): MIME type of the file.
+            size_bytes (int): Size of the file.
+            seconds (float): How long the run took.
+        """
+        key = f"{RUN_TIMES_KEY_PREFIX}{pipeline}:{mime_type}:{size_band(size_bytes)}"
+        entry = f"{seconds:.3f}:{size_bytes}:{self.server_time():.0f}"
+        self._record_success(pipeline, key, entry, RUN_TIMES_KEPT)
+
+    def record_recording_time(
+        self,
+        pipeline: str,
+        mime_type: str,
+        audio_seconds: float | None,
+        seconds: float,
+    ) -> None:
+        """Remember how long the successful run of a recording took.
+
+        Args:
+            pipeline (str): Pipeline that ran.
+            mime_type (str): MIME type of the file.
+            audio_seconds (float | None): Length of the recording. None if it is
+                not known: the run then says nothing about speed, only that the
+                service works.
+            seconds (float): How long the run took.
+        """
+        key = entry = None
+        if audio_seconds is not None:
+            # #CRITICAL: Data Integrity: the estimate divides by this length and
+            # takes its logarithm; a WAV of one sample would be noted as 0.000.
+            # #VERIFY: never below _LEAST_AUDIO_SECONDS; tests/unit/test_estimate.py.
+            audio_seconds = max(audio_seconds, _LEAST_AUDIO_SECONDS)
+            band = length_band(audio_seconds)
+            key = f"{RECORDING_TIMES_KEY_PREFIX}{pipeline}:{mime_type}:{band}"
+            entry = f"{seconds:.3f}:{audio_seconds:.3f}:{self.server_time():.0f}"
+        self._record_success(pipeline, key, entry, RECORDING_TIMES_KEPT)
+
+    def _record_success(
+        self, pipeline: str, key: str | None, entry: str | None, keep: int
+    ) -> None:
+        """Note that a pipeline works, and how long the run took if that is kept.
+
+        Args:
+            pipeline (str): Pipeline that ran.
+            key (str | None): List to add to, if the run is kept.
+            entry (str | None): What to add.
+            keep (int): Most entries the list holds.
+        """
+        pipe = self._redis.pipeline(transaction=False)
+        if key is not None and entry is not None:
+            pipe.lpush(key, entry)
+            pipe.ltrim(key, 0, keep - 1)
+            pipe.expire(key, RUN_TIMES_MAX_AGE_SECONDS)
+        pipe.delete(f"{FAILING_KEY_PREFIX}{pipeline}")
+        pipe.execute()
+
+    def record_pipeline_failure(self, pipeline: str) -> None:
+        """Remember that a pipeline's last run failed, but not because of its file.
+
+        No time is estimated for the pipeline until a run succeeds again.
+
+        Args:
+            pipeline (str): Pipeline that failed.
+        """
+        self._redis.set(
+            f"{FAILING_KEY_PREFIX}{pipeline}", "1", ex=RUN_TIMES_MAX_AGE_SECONDS
+        )
+
+    def get_run_times(
+        self,
+        kinds: Sequence[tuple[str, str, int]],
+        recordings: Sequence[tuple[str, str]] = (),
+    ) -> RunHistory:
+        """Read recent run times, in one round trip.
+
+        Args:
+            kinds (Sequence[tuple[str, str, int]]): Pipeline, MIME type and size
+                band of each list of documents to read.
+            recordings (Sequence[tuple[str, str]]): Pipeline and MIME type of the
+                recordings to read, of every length.
+
+        Returns:
+            RunHistory: The runs, and the pipelines whose last run failed.
+        """
+        pipelines = sorted({kind[0] for kind in (*kinds, *recordings)})
+        pipe = self._redis.pipeline(transaction=False)
+        for pipeline, mime_type, band in kinds:
+            key = f"{RUN_TIMES_KEY_PREFIX}{pipeline}:{mime_type}:{band}"
+            pipe.lrange(key, 0, RUN_TIMES_KEPT - 1)
+        for pipeline, mime_type in recordings:
+            for band in range(LENGTH_BANDS):
+                key = f"{RECORDING_TIMES_KEY_PREFIX}{pipeline}:{mime_type}:{band}"
+                pipe.lrange(key, 0, RECORDING_TIMES_KEPT - 1)
+        for pipeline in pipelines:
+            pipe.exists(f"{FAILING_KEY_PREFIX}{pipeline}")
+        replies = iter(cast("list[object]", pipe.execute()))
+        by_size: dict[tuple[str, str, int], list[RunTime]] = {}
+        for kind in kinds:
+            by_size[kind] = [
+                RunTime(float(seconds), int(size), float(finished))
+                for seconds, size, finished in _entries(next(replies))
+            ]
+        by_length: dict[tuple[str, str], list[RecordingRun]] = {}
+        for recording in recordings:
+            by_length[recording] = [
+                RecordingRun(float(seconds), float(length), float(finished))
+                for _ in range(LENGTH_BANDS)
+                for seconds, length, finished in _entries(next(replies))
+            ]
+        failing = {pipeline for pipeline in pipelines if next(replies)}
+        return RunHistory(by_size, by_length, failing)
+
+    def get_queue_snapshot(
+        self,
+        queue_lists: Mapping[str, tuple[str, str]],
+        workers_key: str,
+        limit: int,
+    ) -> QueueSnapshot:
+        """Read the head of every queue and what is running, in one round trip.
+
+        # #EDGE: External Resources: a queue can hold any number of jobs. Only
+        # its first `limit` are read, so the cost does not grow with a backlog.
+        # #VERIFY: see test_store_cost.py.
+
+        Args:
+            queue_lists (Mapping[str, tuple[str, str]]): By queue name, the list
+                of jobs being taken and the queue itself
+                (`QueueClient.queue_lists`).
+            workers_key (str): RQ's set of worker keys.
+            limit (int): Most entries to read from a list, and most running jobs.
+
+        Returns:
+            QueueSnapshot: The state.
+        """
+        names = list(queue_lists)
+        pipe = self._redis.pipeline(transaction=False)
+        pipe.time()
+        pipe.smembers(workers_key)
+        pipe.zrange(ACTIVE_JOBS_KEY, 0, limit - 1, withscores=True)
+        for name in names:
+            taking, waiting = queue_lists[name]
+            pipe.lrange(taking, 0, limit - 1)
+            pipe.lrange(waiting, 0, limit - 1)
+        now, workers, deadlines, *lists = cast("list[Any]", pipe.execute())
+        seconds, microseconds = cast("tuple[int, int]", now)
+        return QueueSnapshot(
+            now=seconds + microseconds / 1_000_000,
+            workers=sorted(cast("set[str]", workers)),
+            taking=dict(zip(names, lists[0::2], strict=True)),
+            waiting=dict(zip(names, lists[1::2], strict=True)),
+            deadlines=dict(cast("list[tuple[str, float]]", deadlines)),
+        )
+
+    def get_hash_fields(
+        self, keys: Sequence[str], fields: Sequence[str]
+    ) -> list[list[str | None]]:
+        """Read the same fields of several hashes, in one round trip.
+
+        Args:
+            keys (Sequence[str]): Hashes to read.
+            fields (Sequence[str]): Field names.
+
+        Returns:
+            list[list[str | None]]: For each key, the values of `fields`, None
+                where there is none.
+        """
+        if not keys:
+            return []
+        return cast(
+            "list[list[str | None]]",
+            self._redis.eval(_HASH_FIELDS_SCRIPT, len(keys), *keys, *fields),
+        )
 
     def get_batches_by_email(self, email: str) -> list[Batch]:
         """List the batches that were uploaded under an email address.
