@@ -209,6 +209,7 @@ def deployment(
                     return len(Worker.all(connection=client)) == len(processes) - 1
 
                 wait_for("the workers to register", all_registered)
+
                 # A worker that waits for a job is handed it differently from one
                 # that looks for the next job, so let them all start to wait.
                 # Counted in this database alone: the worker of the other tests
