@@ -168,7 +168,7 @@ For example:
   last week;
 - files like it took very different times, as recordings of different length do;
 - a file is taking longer than usual, or the processing service just failed;
-- a worker stopped, or no worker is running;
+- the worker that had one of your files stopped, or no worker is running to take the rest;
 - very many files are waiting ahead of yours.
 
 No estimate does not mean that something is wrong.
