@@ -25,7 +25,7 @@ from tests.e2e.conftest import (
     DOC_KEY,
     PROJECT_ROOT,
     Process,
-    _clean_environment,
+    clean_environment,
     _free_port,
     _wait_until_ready,
     wait_for,
@@ -154,7 +154,7 @@ def deployment(
         if client.dbsize():
             pytest.fail(f"Redis database {address.db} is not empty", pytrace=False)
     root = tmp_path_factory.mktemp("recordings")
-    env = _clean_environment() | {
+    env = clean_environment() | {
         "RAG_PROCESSOR_REDIS_HOST": address.host,
         "RAG_PROCESSOR_REDIS_PORT": str(address.port),
         "RAG_PROCESSOR_REDIS_PASSWORD": address.password,
