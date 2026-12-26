@@ -486,7 +486,7 @@ async def _store_file(
     """Validate, route and name one received file.
 
     Args:
-        upload (_ReceivedUpload): The file as `_receive_file` left it.
+        upload (_ReceivedUpload): A file that `_receive_file` wrote out.
         file_router (FileRouter): Classifies the file and picks its pipeline.
 
     Returns:
@@ -496,8 +496,6 @@ async def _store_file(
         _FileRejectedError: If the file cannot be accepted. Nothing is left on
             disk in that case.
     """
-    if upload.refusal is not None:
-        raise upload.refusal
     temp_path = upload.temp_path
     try:
         mime_type = await asyncio.to_thread(
@@ -550,11 +548,17 @@ async def _store_files(
     rejected: list[RejectedFile] = []
     only_too_large = True
     for upload in received:
-        try:
-            stored.append(await _store_file(upload, file_router))
-        except _FileRejectedError as exc:
-            rejected.append(RejectedFile(filename=upload.filename, reason=str(exc)))
-            only_too_large = only_too_large and exc.too_large
+        refusal = upload.refusal
+        if refusal is None:
+            try:
+                stored.append(await _store_file(upload, file_router))
+            except _FileRejectedError as exc:
+                refusal = exc
+        if refusal is not None:
+            rejected.append(
+                RejectedFile(filename=upload.filename, reason=str(refusal))
+            )
+            only_too_large = only_too_large and refusal.too_large
     return stored, rejected, only_too_large
 
 
