@@ -35,7 +35,7 @@ jobs:
     # scanner can only fail there. The pull request run and the run on main
     # after the merge both check the gate.
     if: github.event_name != 'merge_group'
-    uses: ByronWilliamsCPA/.github/.github/workflows/python-sonarcloud.yml@74cfc8e9d1ea1f6babc40bea102b3071af620942 # main
+    uses: ByronWilliamsCPA/.github/.github/workflows/python-sonarcloud.yml@100d3dee8cab864dd67273d45f65f35467aa895f # main
     with:
       python-version: '3.12'
       # Every version requires-python (">=3.11,<3.15") admits, not just the build version.
