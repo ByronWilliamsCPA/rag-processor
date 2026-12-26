@@ -107,17 +107,23 @@ class _StoppedWhileLogging(logging.Handler):
     logging error and carries on, so the stop's exception goes no further.
     """
 
-    def __init__(self, runner: worker.PipelineWorker, maintenance_run: int) -> None:
+    def __init__(
+        self,
+        runner: worker.PipelineWorker,
+        occurrence: int,
+        line: str = "cleaning registries",
+    ) -> None:
         super().__init__()
         self.runner = runner
-        self.maintenance_run = maintenance_run
+        self.occurrence = occurrence
+        self.line = line
         self.runs = 0
 
     def emit(self, record: logging.LogRecord) -> None:
-        if "cleaning registries" not in record.getMessage():
+        if self.line not in record.getMessage():
             return
         self.runs += 1
-        if self.runs == self.maintenance_run:
+        if self.runs == self.occurrence:
             with suppress(Exception):
                 self.runner.request_stop(signal.SIGTERM, None)
 
@@ -325,6 +331,34 @@ class TestAStopThatArrivesWhileLogging:
 
         assert handler.runs >= maintenance_run
         runner.execute_job.assert_not_called()
+        assert len(queue) == 1
+
+    def test_a_job_already_taken_is_the_last(
+        self, server: fakeredis.FakeServer
+    ) -> None:
+        # No maintenance is due after the first job, so only the noted request
+        # keeps the worker from the second.
+        connection = fakeredis.FakeRedis(server=server)
+        queue = Queue("default", connection=connection)
+        for _ in range(2):
+            queue.enqueue(print, "waiting")
+        runner = worker.PipelineWorker(
+            ["default"], connection=connection, on_roll=False
+        )
+        runner.execute_job = MagicMock()
+        handler = _StoppedWhileLogging(runner, 1, line="print('waiting')")
+        signals = (signal.SIGINT, signal.SIGTERM)
+        handlers = [signal.getsignal(number) for number in signals]
+        runner.log.addHandler(handler)
+        try:
+            runner.work(burst=True, logging_level="INFO")
+        finally:
+            runner.log.removeHandler(handler)
+            for number, previous in zip(signals, handlers, strict=True):
+                signal.signal(number, previous)
+
+        assert handler.runs >= 1
+        runner.execute_job.assert_called_once()
         assert len(queue) == 1
 
 
