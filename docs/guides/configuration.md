@@ -217,6 +217,7 @@ or in your shell:
 | `LOG_LEVEL` | Log level of the API and workers | `INFO`, `WARNING` in production |
 | `JSON_LOGS` | JSON logs. Always on in production | `false` |
 | `REDIS_PASSWORD` | Redis password. Required in production | `redispassword` |
+| `REDIS_MAXMEMORY` | Memory Redis may use before it refuses writes; see [Redis memory](operations.md#redis-memory) | `2gb` |
 | `ENQUEUE_ENABLED` | Queue uploads for the worker | `true` |
 | `RAG_PROCESSOR_FILE_RETENTION_DAYS`, `RAG_PROCESSOR_JOB_RETENTION_DAYS` | Passed on under their own names; see [Queue and Redis](#queue-and-redis) | `0`, `7` |
 | `CLOUDFLARE_ENABLED` | Authentication. Always on in production | `false` |

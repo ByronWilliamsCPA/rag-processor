@@ -262,6 +262,8 @@ gateway's port to a network, and do not point the tunnel at the gateway itself. 
 | `rag_processor_queue_workers` | `queue` | Of those, the ones serving each queue |
 | `rag_processor_workers_lost` | `queues` | Workers that went silent without being told to stop, by the queues they served |
 | `rag_processor_redis_up` | | 1 if the gateway could read Redis |
+| `rag_processor_redis_memory_used_bytes` | | Memory Redis has in use |
+| `rag_processor_redis_memory_limit_bytes` | | Its `maxmemory`; absent if it has none |
 | `rag_processor_disk_size_bytes` | `directory` | Used plus writable space on the disk of `uploads` or `results` |
 | `rag_processor_disk_free_bytes` | `directory` | Space the service can still write on that disk |
 | `rag_processor_build_info` | `version` | The running release |
@@ -314,7 +316,8 @@ The example rules only raise alerts inside Prometheus. To be told about them, ad
 |-------|-------|-------|
 | `RagProcessorGatewayDown` | No gateway has answered a scrape for 2 minutes | `docker compose ps`, `docker compose logs app` |
 | `RagProcessorDiskNearlyFull` | Under 10% of the disk for uploads or results has been free for 5 minutes | See [Disk space](#disk-space) |
-| `RagProcessorRedisUnreadable` | The gateway has not been able to read Redis for 2 minutes. Uploads fail | `docker compose logs redis`; disk space; Redis memory (it rejects writes when full) |
+| `RagProcessorRedisUnreadable` | The gateway has not been able to read Redis for 2 minutes. Uploads fail | `docker compose logs redis`; disk space |
+| `RagProcessorRedisMemoryHigh` | Redis has used over 80% of its memory limit for 10 minutes | See [Redis memory](#redis-memory) |
 | `RagProcessorQueueHasNoWorker` | No running worker has served a queue for 5 minutes. For the `recordings-*` queues alone: no worker that takes recordings runs | `docker compose ps`, `docker compose logs worker worker-priority worker-documents` |
 | `RagProcessorWorkerLost` | A worker has been lost for 5 minutes. `queues="high,recordings-high"` is the priority worker, `"high,default,low"` the documents worker | `docker compose ps -a`; the command under [Noticing a worker that stops](#noticing-a-worker-that-stops) |
 | `RagProcessorQueueBacklog` | A job has waited more than 15 minutes | For a `recordings-*` queue: more recordings than the workers take; raise `WORKER_REPLICAS`. Else: raise `DOCUMENT_WORKER_REPLICAS` |
@@ -322,6 +325,23 @@ The example rules only raise alerts inside Prometheus. To be told about them, ad
 | `RagProcessorJobLostWorker` | A job failed with `worker_lost` or `not_started` | Worker restarts and memory: `docker compose ps`, `docker inspect` for `OOMKilled` |
 | `RagProcessorPipelineNotConfigured` | A job needed a service that is not set up | `PREPARE_DOC_URL`, `PREPARE_AUDIO_URL` and the keys; see [Downstream services](configuration.md#downstream-services) |
 | `RagProcessorHttpErrors` | Over 5% of requests got a server error for 10 minutes | `docker compose logs app`, and the error reports |
+
+### Redis memory
+
+Redis keeps the batches, jobs and events of the last `RAG_PROCESSOR_JOB_RETENTION_DAYS` days (7). Each file takes
+about 3 KB when uploads hold many files and 6 KB when they hold one, and more with long file names or retries. At 1,000
+files an hour around the clock, seven days take 0.5 to 1 GB; the default limit is 2 GB. With
+`RAG_PROCESSOR_FILE_RETENTION_DAYS` set, add about 0.2 KB a file for as long as files are kept.
+
+When the limit is reached, Redis refuses writes and drops nothing. Uploads get `503`, and workers stop with an error
+and are restarted, so queued jobs do not move. Jobs that were running then fail with `worker_lost` a few minutes after
+there is room again: retry them. Reading still works, so the gateway stays ready and `rag_processor_redis_up` stays 1:
+watch `RagProcessorRedisMemoryHigh` instead.
+
+To make room, raise `REDIS_MAXMEMORY` in `.env` and run `docker compose up -d redis`; the data is kept. The host needs
+that much memory free, and more while Redis rewrites its append-only file. Lowering
+`RAG_PROCESSOR_JOB_RETENTION_DAYS` does not free anything at once: batches already stored keep the time they were
+given. A user's list of batches takes the new time at their next upload.
 
 ### Disk space
 

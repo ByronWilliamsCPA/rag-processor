@@ -66,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changes, has a health check that exists in the image, and listens on `127.0.0.1` only.
 - **ingest**: uploads are copied to disk in 1 MB pieces instead of being read into memory whole, and type detection
   and routing no longer run on the event loop.
+- **compose**: Redis may use 2 GB instead of 256 MB; `REDIS_MAXMEMORY` changes it. At 1,000 files an hour, the seven
+  days of batches that are kept did not fit: within a few days uploads would fail and workers stop. `/metrics` now
+  reports Redis's memory use and limit, and the example alerts warn at 80%. Redis no longer writes snapshots beside its
+  append-only file, which is what it loads at startup.
 - **ingest**: PDFs are classified a few at a time (`RAG_PROCESSOR_PDF_PROBE_CONCURRENCY`, by default the CPUs the
   process may use, from 2 to 8) on threads of their own, so the rest of the API no longer waits behind them. Uploaded
   files are released once they are on disk, before any is classified. A running upload now renews the claim on its

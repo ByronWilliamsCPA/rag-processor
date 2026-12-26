@@ -35,6 +35,26 @@ tests:
             exp_annotations:
               summary: "Only 5% of the disk for uploads is free."
 
+  - name: Redis fills up
+    interval: 1m
+    input_series:
+      # Exactly 80% until minute 5, then 90%.
+      - series: 'rag_processor_redis_memory_used_bytes{instance="a", job="rag-processor"}'
+        values: "800x4 900x20"
+      - series: 'rag_processor_redis_memory_limit_bytes{instance="a", job="rag-processor"}'
+        values: "1000x25"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: RagProcessorRedisMemoryHigh
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: RagProcessorRedisMemoryHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Redis has used 90% of its memory limit. When it is full, uploads fail and workers stop."
+
   - name: One of several workers stops
     interval: 1m
     input_series:

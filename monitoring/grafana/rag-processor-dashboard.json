@@ -492,6 +492,42 @@
           "legendFormat": "{{queues}}"
         }
       ]
+    },
+    {
+      "id": 14,
+      "type": "stat",
+      "title": "Redis memory",
+      "description": "Share of its limit that Redis has used. When it is full, uploads fail.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 36
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(rag_processor_redis_memory_used_bytes) / max(rag_processor_redis_memory_limit_bytes)",
+          "legendFormat": "used"
+        }
+      ]
     }
   ]
 }

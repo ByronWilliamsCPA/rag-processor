@@ -57,6 +57,8 @@ def _metric_names(query: str) -> set[str]:
 def served(tmp_path_factory: pytest.TempPathFactory) -> set[str]:
     """Every sample name a gateway with a queue and some traffic serves."""
     text = fakeredis.FakeRedis(decode_responses=True)
+    # fakeredis has no INFO
+    text.info = lambda *_: {"used_memory": 1000, "maxmemory": 2000}
     data = str(tmp_path_factory.mktemp("data"))
     roster.sign_on(text, roster.Member("high", "box", 1))
     with (
