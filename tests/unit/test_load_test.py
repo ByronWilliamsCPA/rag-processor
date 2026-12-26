@@ -851,7 +851,9 @@ def test_the_report_of_a_run_cut_short_says_not_to_use_it(
     sampler = SimpleNamespace(
         busiest=lambda _: 0.1,
         mean=lambda _: 0.1,
-        peak_bytes={"gateway": 1, "worker-1": 1, "worker-2": 1},
+        peak_bytes=dict.fromkeys(
+            ("gateway", "worker-1", "worker-2", "worker-documents-1"), 1
+        ),
         gateway_main_peak=1,
         queue_peak=1,
         redis_peak=1,
@@ -939,6 +941,27 @@ def test_as_many_workers_by_default_as_compose_runs() -> None:
     assert match is not None
 
     assert load_test.parse_args([]).workers == int(match.group(1))
+
+
+def test_as_many_document_workers_by_default_as_compose_runs() -> None:
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    match = re.search(r"\$\{DOCUMENT_WORKER_REPLICAS:-(\d+)\}", compose)
+    assert match is not None
+
+    assert load_test.parse_args([]).document_workers == int(match.group(1))
+
+
+def test_the_workers_for_documents_are_named_apart() -> None:
+    args = load_test.parse_args(["--workers", "1", "--document-workers", "2"])
+
+    names = load_test._worker_names(args)
+
+    assert names == ["worker-1", "worker-documents-1", "worker-documents-2"]
+
+
+def test_a_negative_number_of_document_workers_is_refused() -> None:
+    with pytest.raises(SystemExit):
+        load_test.parse_args(["--document-workers", "-1"])
 
 
 def test_the_default_run_is_the_one_of_the_plan() -> None:

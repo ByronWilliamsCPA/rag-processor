@@ -27,7 +27,7 @@ uv run --python 3.12 --all-extras python scripts/load_test.py --report load-test
 ```
 
 Run it on an idle machine with at least 4 CPUs and 3 GB of free disk (the uploads are about 1.5 GB and are deleted
-afterwards). With the default processing time and two workers it takes about 20 minutes, almost all of it waiting for
+afterwards). With the default processing time and workers it takes about 20 minutes, almost all of it waiting for
 the workers to empty the queue.
 
 A run of about a minute shows that everything works. Its figures say little about the targets, and no row of it
@@ -47,6 +47,7 @@ script started. `kill -9` cannot be caught and leaves Redis, the gateway and the
 | --- | --- | --- |
 | `--users`, `--files` | 100, 1000 | Users, and files in total |
 | `--workers` | 2 | RQ workers for all queues, one job at a time each, as `docker-compose.yml` runs |
+| `--document-workers` | 1 | RQ workers that take no recordings, as `worker-documents` there. The worker for high priority only is left out: every upload of this test has normal priority |
 | `--processing-seconds` | 2.0 | How long a stand-in takes for each file |
 | `--ws-listeners` | all users | Users whose pages get a WebSocket; the others poll |
 | `--large-share` | 0.1 | Share of the files that are 10 MB |
