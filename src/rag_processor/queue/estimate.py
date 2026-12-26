@@ -916,7 +916,7 @@ def _free_in(
     Returns:
         TimeRange | None: Seconds, or None if it cannot be said.
     """
-    if worker.run is None:
+    if not worker.run:
         return _NOW
     return _left_to_run(worker.run, records, durations, snapshot)
 
