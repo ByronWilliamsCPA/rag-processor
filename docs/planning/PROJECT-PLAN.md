@@ -91,13 +91,14 @@ worthwhile later.
 | U6 | P1 | Accept ordinary `.md` and `.txt` files | Any such text file can be uploaded | Done |
 | U7 | P2 | Do not store a retried upload twice | A repeat with the same key gives one batch | Done |
 | U8 | P2 | Measure routing accuracy | The rate is written down against the 95% target | Done |
-| U9 | P2 | Refuse files over a service's limit | Refused at upload, with the limit named | Partly done: size only |
+| U9 | P2 | Refuse files over a service's limit | Refused at upload, with the limit named | Partly done: see below |
 | U10 | P2 | Reach the routing target | Over 95% right on labelled real files | Needs owner: files |
 
 - U6: a text file that mentions `%PDF-` is read as text. One that opens with a pasted PDF header and object, or ends
   like a PDF, is still taken for a PDF.
-- U9: size is checked at upload. A recording over Prepare-Audio's length limit (4 hours by default) is accepted and
-  then fails. A PDF over Prepare-Doc's page limit is accepted and marked incomplete.
+- U9: size and recording length are checked at upload. A recording whose length cannot be read from its headers (for
+  example one a browser recorded as fragmented MP4 or WebM) is accepted and fails at the service. A PDF over
+  Prepare-Doc's page limit is accepted and marked incomplete.
 
 ### M3: Live status
 
@@ -253,7 +254,7 @@ Python test files are in `tests/unit/`.
 | U2, U3, U5 | `test_ingest_uploads.py` |
 | U4 | `test_upload_limit.py`; run: an oversized request |
 | U6 | Run: all 96 `.md` and `.txt` files; `test_mime.py` |
-| U7, U9 | `test_idempotency.py`, `test_service_size_limits.py` |
+| U7, U9 | `test_idempotency.py`, `test_service_size_limits.py`, `test_service_duration_limits.py`, `test_media_duration.py` |
 | U8 | `test_routing_accuracy.py` |
 | S1, S2 | `test_job_lifecycle.py`, `test_worker.py`, `tests/e2e` |
 | S8, O14 | `test_unstarted_jobs.py`, `test_store_faults.py`; runs: killed workers and gateway, lost Redis replies |

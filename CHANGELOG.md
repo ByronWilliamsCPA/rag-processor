@@ -293,6 +293,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not return.
 - **tests**: a load test for the performance targets (`scripts/load_test.py`), with a guide for running and reading
   it. No full-size figures have been recorded yet.
+- **ingest**: a recording (audio or video) whose headers show it to be more than 5 seconds longer than the
+  transcription service accepts (4 hours by default, `PREPARE_AUDIO_MAX_DURATION_HOURS`) is now refused at upload,
+  with its length and the limit named. A recording whose length cannot be read is accepted and checked by the
+  service. This applies while processing is on.
 
 ### Changed
 
@@ -359,6 +363,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **routing**: classifying a born-digital PDF uses about half to a third of the CPU it did (about 1.5 times faster
   for outlined text). Routing rules are unchanged; some very large PDFs that were refused as too complex are now
   accepted.
+- **config**: if your Prepare-Audio accepts recordings longer than 4 hours, set `PREPARE_AUDIO_MAX_DURATION_HOURS`
+  to match when you upgrade, or the gateway refuses them.
 
 ### Removed
 
