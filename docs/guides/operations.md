@@ -134,7 +134,7 @@ whose long ones take over twice as long as the short ones (and more than 2 secon
 failed for a reason other than the file, until one succeeds (`eta:failing:*`); a running job over its usual time; a
 file of the batch that no queue holds and no live worker is on; a queue ahead of the batch with 200 entries or more;
 or more than 200 unfinished files in the batch. One such job on a worker that also serves the batch's queue is enough,
-even if other workers are free.
+even if other workers are free. A worker that takes from no queue with files of the batch is not waited for.
 
 The run times say nothing about the load on a service. If it slows down, estimates lag until new runs are recorded.
 

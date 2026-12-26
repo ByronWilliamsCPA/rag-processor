@@ -15,7 +15,8 @@ once with the short end of each job's likely duration and once with the long end
 so the result is a range. It assumes that nothing further is uploaded.
 
 No estimate is given, rather than a doubtful one, when any job that stands
-between the batch and its end has no duration to go by.
+between the batch and its end has no duration to go by. (A worker that takes from
+no queue with files of the batch is not waited for, whatever it does.)
 
 * fewer than `MIN_RUNS` recent runs of its pipeline, file type and size, or runs
   that differ too much to say (recordings of very different length, for example);
@@ -149,6 +150,10 @@ class Entry:
     wanted: bool = False
 
 
+# Stands for the jobs of a queue beyond those read: any number, of unknown length
+_UNREAD = Entry(None)
+
+
 @dataclass(frozen=True)
 class _Record:
     """What the estimate needs to know about a job."""
@@ -228,6 +233,8 @@ def _finish(
         float | None: Seconds until the last wanted entry is done, 0 if there are
             none, or None if work of unknown length or no worker is in the way.
     """
+    # Queues with wanted entries: only their workers have to come free again
+    needed = {name for name, held in queues.items() if any(e.wanted for e in held)}
     # By the time each is free; of two free at once, the one with fewer queues
     free = [
         (pick(slot.free_in), len(slot.queues), number)
@@ -247,7 +254,12 @@ def _finish(
                 continue
             entry = queues[name][position]
             if entry.duration is None:
-                return None
+                if needed.intersection(slots[number].queues):
+                    return None
+                # Busy for who knows how long, with work that is not in the way
+                if entry is not _UNREAD:
+                    taken[name] = position + 1
+                break
             taken[name] = position + 1
             done = at + pick(entry.duration)
             if entry.wanted:
@@ -521,7 +533,7 @@ def _queues(
         ]
         # There may be more than was read: unknown work, to whoever gets there
         if len(waiting) >= QUEUE_LOOKAHEAD:
-            queues[name].append(Entry(None))
+            queues[name].append(_UNREAD)
     return queues
 
 

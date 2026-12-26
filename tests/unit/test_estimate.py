@@ -155,6 +155,15 @@ class TestPlayingTheQueuesForward:
 
         assert finish_range([_slot()], {"default": queue}) == TimeRange(10, 10)
 
+    def test_unknown_work_on_a_worker_of_no_queue_of_the_batch_does_not_matter(
+        self,
+    ) -> None:
+        queues = {"default": [_entry()], "low": [_entry(None, wanted=False)]}
+
+        found = finish_range([_slot("low"), _slot("default")], queues)
+
+        assert found == TimeRange(10, 10)
+
     def test_nothing_is_said_without_a_worker_for_the_queue(self) -> None:
         assert finish_range([_slot("high")], {"default": [_entry()]}) is None
         assert finish_range([], {"default": [_entry()]}) is None
@@ -432,6 +441,17 @@ class TestFromRedis:
 
         assert system.estimate(system.upload()) is None
 
+    def test_unknown_work_queued_for_a_worker_of_other_queues_does_not_matter(
+        self, system: System
+    ) -> None:
+        """A recording that waits for the recordings worker, say."""
+        system.worker("default")
+        system.worker("low")
+        system.ran(10)
+        system.upload(mime=WAV, pipeline=Pipeline.TRANSCRIPTION, priority=Priority.LOW)
+
+        assert system.estimate(system.upload()) == (10, 10)
+
     def test_nothing_when_a_worker_serves_a_queue_that_is_not_known(
         self, system: System
     ) -> None:
@@ -463,6 +483,18 @@ class TestFromRedis:
         assert system.estimate(batch) is None
 
         assert system.estimate(system.upload(4)) is None
+
+    def test_a_worker_of_other_queues_does_not_use_up_what_was_not_read(
+        self, system: System, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(estimate_module, "QUEUE_LOOKAHEAD", 4)
+        system.worker("high")
+        system.worker()
+        system.ran(10)
+        system.upload(4, priority=Priority.HIGH)
+        system.upload(4, priority=Priority.HIGH)
+
+        assert system.estimate(system.upload()) is None
 
     def test_many_small_files_do_not_push_out_what_is_known_of_large_ones(
         self, system: System
