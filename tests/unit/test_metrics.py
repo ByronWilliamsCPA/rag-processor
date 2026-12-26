@@ -23,6 +23,7 @@ from rag_processor.core.config import settings
 from rag_processor.job_outcomes import JOB_OUTCOMES_KEY, OUTCOMES, outcome_counts
 from rag_processor.main import create_app
 from rag_processor.queue import worker
+from rag_processor.queue.client import ALL_QUEUES, queues_for
 from rag_processor.websocket.events import EventType, create_job_event, publish_event
 
 if TYPE_CHECKING:
@@ -302,6 +303,24 @@ class TestQueuesAndWorkers:
         assert _value(samples, serving, queue="high") == 2
         assert _value(samples, serving, queue="default") == 1
         assert _value(samples, serving, queue="low") == 1
+
+    def test_the_queues_of_recordings_are_reported_too(
+        self, redis_server: fakeredis.FakeServer, client: TestClient
+    ) -> None:
+        """The alerts for a queue without workers and for a backlog read these."""
+        raw = fakeredis.FakeRedis(server=redis_server)
+        Queue("recordings-low", connection=raw).enqueue(print, "a")
+        self._start_worker(redis_server, queues_for(recordings=False), "idle")
+
+        samples = _scrape(client)
+
+        for name in ALL_QUEUES:
+            served = 0 if name.startswith("recordings-") else 1
+            waiting = 1 if name == "recordings-low" else 0
+            assert _value(samples, "rag_processor_queue_workers", queue=name) == served
+            assert _value(samples, "rag_processor_queue_depth", queue=name) == waiting
+        age = "rag_processor_queue_oldest_job_age_seconds"
+        assert 0 < _value(samples, age, queue="recordings-low") < 60
 
     def test_a_worker_stays_registered_through_an_outage(
         self, redis_server: fakeredis.FakeServer
