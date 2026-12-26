@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 
 PDF = "application/pdf"
 WAV = "audio/wav"
+TIFF = "image/tiff"
 MB = 1_000_000
 ALL = ("high", "default", "low")
 NOW = 1_000_000.0
@@ -201,7 +202,9 @@ class System:
         self.jobs: dict[object, list[Job]] = {}
 
     def worker(self, *queues: str) -> Worker:
-        worker = Worker(queues or ALL, connection=self.raw, name=uuid4().hex)
+        # By default one that takes from every queue there is, whatever they are
+        names = list(queues) or list(self.client.queue_lists())
+        worker = Worker(names, connection=self.raw, name=uuid4().hex)
         worker.register_birth()
         return worker
 
@@ -305,7 +308,7 @@ class TestFromRedis:
     def test_nothing_behind_work_of_unknown_length(self, system: System) -> None:
         system.worker()
         system.ran(10)
-        system.upload(mime=WAV, pipeline=Pipeline.TRANSCRIPTION)
+        system.upload(mime=TIFF, pipeline=Pipeline.OCR)
 
         assert system.estimate(system.upload()) is None
 
@@ -333,7 +336,8 @@ class TestFromRedis:
         system.worker()
         system.ran(2)
         system.ran(600, pipeline=Pipeline.TRANSCRIPTION, mime=WAV)
-        system.upload(pipeline=Pipeline.TRANSCRIPTION, mime=WAV)
+        # Of high priority, so that a worker takes it before the documents
+        system.upload(pipeline=Pipeline.TRANSCRIPTION, mime=WAV, priority=Priority.HIGH)
 
         assert system.estimate(system.upload(5)) == (10, 10)
 
@@ -480,13 +484,18 @@ class TestFromRedis:
     def test_unknown_work_queued_for_a_worker_of_other_queues_does_not_matter(
         self, system: System
     ) -> None:
-        """A recording that waits for the recordings worker, say."""
-        system.worker("default")
+        """A recording that waits for a recordings worker, say."""
+        documents = system.worker("default")
         system.worker("low")
         system.ran(10)
-        system.upload(mime=WAV, pipeline=Pipeline.TRANSCRIPTION, priority=Priority.LOW)
+        batch = system.upload(2)
+        # Busy, so that the other worker is the first to be free in the playing
+        system.start(documents, system.jobs[batch.batch_id][0])
+        system.upload(mime=TIFF, pipeline=Pipeline.OCR, priority=Priority.LOW)
 
-        assert system.estimate(system.upload()) == (10, 10)
+        low, high = system.estimate(batch) or (0, 0)
+
+        assert 19 <= low <= high <= 21
 
     def test_nothing_when_a_worker_serves_a_queue_that_is_not_known(
         self, system: System
