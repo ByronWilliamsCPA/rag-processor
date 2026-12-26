@@ -1333,7 +1333,7 @@ class RedisStore:
                 pipe.lrange(key, 0, RECORDING_TIMES_KEPT - 1)
         for pipeline in pipelines:
             pipe.exists(f"{FAILING_KEY_PREFIX}{pipeline}")
-        replies = iter(cast("list[Any]", pipe.execute()))
+        replies = iter(cast("list[object]", pipe.execute()))
         by_size: dict[tuple[str, str, int], list[RunTime]] = {}
         for kind in kinds:
             by_size[kind] = [
