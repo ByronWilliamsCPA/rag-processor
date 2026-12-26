@@ -499,6 +499,27 @@ class TranscriptionSpeed:
         )
 
 
+def _next_queue(
+    names: Sequence[str],
+    queues: Mapping[str, Sequence[Entry]],
+    taken: Mapping[str, int],
+) -> str | None:
+    """Name the queue a worker takes from next.
+
+    Args:
+        names (Sequence[str]): The worker's queues, in the order it looks.
+        queues (Mapping[str, Sequence[Entry]]): Entries of each queue, in order.
+        taken (Mapping[str, int]): How many entries of each queue are gone.
+
+    Returns:
+        str | None: The first with an entry left, or None.
+    """
+    for name in names:
+        if name in taken and taken[name] < len(queues[name]):
+            return name
+    return None
+
+
 def _finish(
     slots: Sequence[Slot],
     queues: Mapping[str, Sequence[Entry]],
@@ -532,26 +553,24 @@ def _finish(
         if not free:
             return None
         at, breadth, number = heapq.heappop(free)
-        for name in slots[number].queues:
-            position = taken.get(name)
-            if position is None or position >= len(queues[name]):
-                continue
-            entry = queues[name][position]
-            if entry.duration is None:
-                if needed.intersection(slots[number].queues):
-                    return None
-                # Busy for who knows how long, with work that is not in the way
-                if entry is not _UNREAD:
-                    taken[name] = position + 1
-                break
-            taken[name] = position + 1
-            done = at + pick(entry.duration)
-            if entry.wanted:
-                wanted -= 1
-                last = max(last, done)
-            heapq.heappush(free, (done, breadth, number))
-            break
+        name = _next_queue(slots[number].queues, queues, taken)
         # A worker whose queues are empty stays out: nothing else is coming
+        if name is None:
+            continue
+        entry = queues[name][taken[name]]
+        if entry.duration is None:
+            if needed.intersection(slots[number].queues):
+                return None
+            # Busy for who knows how long, with work that is not in the way
+            if entry is not _UNREAD:
+                taken[name] += 1
+            continue
+        taken[name] += 1
+        done = at + pick(entry.duration)
+        if entry.wanted:
+            wanted -= 1
+            last = max(last, done)
+        heapq.heappush(free, (done, breadth, number))
     return last
 
 
@@ -859,6 +878,49 @@ def _queues(
     return queues
 
 
+def _presumed_gone(worker: _Worker, snapshot: QueueSnapshot) -> bool:
+    """Say whether a worker is silent and idle beside work it should have taken.
+
+    Args:
+        worker (_Worker): The worker.
+        snapshot (QueueSnapshot): For the queues.
+
+    Returns:
+        bool: True if it is not to be counted on.
+    """
+    # #ASSUME: Timing: an idle RQ worker blocks on its queues (BLPOP, or
+    # BLMOVE for a single one), so no job stays waiting beside a working one.
+    # A killed idle worker would else count for WORKER_ALIVE_SECONDS.
+    # #VERIFY: tests/unit/test_estimate.py.
+    return (
+        worker.run is None
+        and worker.silent > IDLE_GRACE_SECONDS
+        and any(snapshot.waiting.get(name) for name in worker.queues)
+    )
+
+
+def _free_in(
+    worker: _Worker,
+    records: Mapping[str, _Record],
+    durations: Mapping[str, TimeRange],
+    snapshot: QueueSnapshot,
+) -> TimeRange | None:
+    """Say how long until a worker is free.
+
+    Args:
+        worker (_Worker): The worker.
+        records (Mapping[str, _Record]): Job records by ID.
+        durations (Mapping[str, TimeRange]): Predicted duration by job ID.
+        snapshot (QueueSnapshot): For the deadlines and the time.
+
+    Returns:
+        TimeRange | None: Seconds, or None if it cannot be said.
+    """
+    if worker.run is None:
+        return _NOW
+    return _left_to_run(worker.run, records, durations, snapshot)
+
+
 def _slots(
     workers: Sequence[_Worker],
     records: Mapping[str, _Record],
@@ -886,22 +948,10 @@ def _slots(
     slots: list[Slot] = []
     running: list[TimeRange] = []
     for worker in workers:
-        # #ASSUME: Timing: an idle RQ worker blocks on its queues (BLPOP, or
-        # BLMOVE for a single one), so no job stays waiting beside a working one.
-        # A killed idle worker would else count for WORKER_ALIVE_SECONDS.
-        # #VERIFY: tests/unit/test_estimate.py.
-        if (
-            worker.run is None
-            and worker.silent > IDLE_GRACE_SECONDS
-            and any(snapshot.waiting.get(name) for name in worker.queues)
-        ):
+        if _presumed_gone(worker, snapshot):
             continue
         serves_batch = bool(holding.intersection(worker.queues))
-        left = (
-            _left_to_run(worker.run, records, durations, snapshot)
-            if worker.run
-            else _NOW
-        )
+        left = _free_in(worker, records, durations, snapshot)
         if worker.run in mine:
             if left is None:
                 return None

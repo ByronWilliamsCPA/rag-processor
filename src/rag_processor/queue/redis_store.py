@@ -252,6 +252,18 @@ def length_band(audio_seconds: float) -> int:
     return min((length // LENGTH_BAND_SECONDS).bit_length(), LENGTH_BANDS) - 1
 
 
+def _strings(reply: object) -> list[str]:
+    """Type a reply that is a list of strings; the client decodes responses.
+
+    Args:
+        reply (object): The list, as Redis returned it.
+
+    Returns:
+        list[str]: The same list.
+    """
+    return cast("list[str]", reply)
+
+
 def _entries(reply: object) -> list[list[str]]:
     """Split the entries of a list of run times into their fields.
 
@@ -261,7 +273,7 @@ def _entries(reply: object) -> list[list[str]]:
     Returns:
         list[list[str]]: Seconds, size or length, and time of each entry.
     """
-    return [entry.split(":") for entry in cast("list[str]", reply)]
+    return [entry.split(":") for entry in _strings(reply)]
 
 
 @dataclass(frozen=True)
@@ -1228,7 +1240,7 @@ class RedisStore:
         """
         removed = 0
         for index in self._redis.scan_iter(match=f"{USER_BATCHES_KEY_PREFIX}*"):
-            batch_ids = cast("list[str]", self._redis.zrevrange(index, 0, -1))
+            batch_ids = _strings(self._redis.zrevrange(index, 0, -1))
             pipe = self._redis.pipeline(transaction=False)
             for batch_id in batch_ids:
                 pipe.exists(f"{BATCH_KEY_PREFIX}{batch_id}")
@@ -1435,7 +1447,7 @@ class RedisStore:
             list[Batch]: Batches, newest first.
         """
         index = f"{USER_BATCHES_KEY_PREFIX}{email}"
-        batch_ids = cast("list[str]", self._redis.zrevrange(index, 0, -1))
+        batch_ids = _strings(self._redis.zrevrange(index, 0, -1))
         if not batch_ids:
             return []
 

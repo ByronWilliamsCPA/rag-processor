@@ -53,6 +53,7 @@ logger = get_logger(__name__)
 _ENCRYPTED = "PDF is password-protected. Remove the password and upload it again."
 _DAMAGED = "PDF is damaged and cannot be read. Export it again and upload the new file."
 _NO_PAGES = "PDF has no pages"
+_PAGE_SKIPPED = "PDF page skipped"
 _TOO_COMPLEX = (
     "PDF is too complex to analyze. Split it into smaller files, or print it to a "
     "new PDF, and upload it again."
@@ -139,6 +140,30 @@ class UnreadablePdfError(ValidationError):
     """A PDF cannot be analyzed. The message tells the user what to do about it."""
 
 
+def _open_failure(exc: Exception) -> str:
+    """Log why a PDF could not be opened.
+
+    Args:
+        exc (Exception): What pdfplumber raised.
+
+    Returns:
+        str: What to tell the user.
+    """
+    # pdfplumber wraps the pdfminer error as the first argument. Its text is not
+    # usable: str(PDFPasswordIncorrect()) is empty.
+    cause: object = exc.args[0] if exc.args else exc
+    encryption_errors = (PDFPasswordIncorrect, PDFEncryptionError)
+    encrypted = isinstance(cause, encryption_errors) or isinstance(
+        exc, encryption_errors
+    )
+    logger.info(
+        "PDF cannot be opened",
+        error_type=type(cause if isinstance(cause, Exception) else exc).__name__,
+        error=str(exc),
+    )
+    return _ENCRYPTED if encrypted else _DAMAGED
+
+
 def measure_text(source: Path | io.BytesIO, max_pages: int) -> PdfText:
     """Read a sample of pages, in the calling process.
 
@@ -184,19 +209,7 @@ def measure_text(source: Path | io.BytesIO, max_pages: int) -> PdfText:
     except MemoryError:
         raise
     except Exception as exc:
-        # pdfplumber wraps the pdfminer error as the first argument. Its text is
-        # not usable: str(PDFPasswordIncorrect()) is empty.
-        cause: object = exc.args[0] if exc.args else exc
-        encryption_errors = (PDFPasswordIncorrect, PDFEncryptionError)
-        encrypted = isinstance(cause, encryption_errors) or isinstance(
-            exc, encryption_errors
-        )
-        logger.info(
-            "PDF cannot be opened",
-            error_type=type(cause if isinstance(cause, Exception) else exc).__name__,
-            error=str(exc),
-        )
-        raise UnreadablePdfError(_ENCRYPTED if encrypted else _DAMAGED) from exc
+        raise UnreadablePdfError(_open_failure(exc)) from exc
 
     if not sample:
         raise UnreadablePdfError(_NO_PAGES)
@@ -452,7 +465,7 @@ def _read_page(page: Page) -> _PageContent | None:
     except MemoryError:
         raise
     except Exception as exc:  # noqa: BLE001 - see the note in measure_text
-        logger.info("PDF page skipped", error_type=type(exc).__name__)
+        logger.info(_PAGE_SKIPPED, error_type=type(exc).__name__)
         return None
     finally:
         # pdfplumber keeps the parsed layout of every visited page until told
@@ -613,7 +626,7 @@ def _only_places_objects(page: Page) -> bool:
     except MemoryError:
         raise
     except Exception as exc:  # noqa: BLE001 - see the note in measure_text
-        logger.info("PDF page skipped", error_type=type(exc).__name__)
+        logger.info(_PAGE_SKIPPED, error_type=type(exc).__name__)
         return False
     return True
 
@@ -671,6 +684,6 @@ def _text_is_hidden(page: Page) -> bool:
     except MemoryError:
         raise
     except Exception as exc:  # noqa: BLE001 - see the note in measure_text
-        logger.info("PDF page skipped", error_type=type(exc).__name__)
+        logger.info(_PAGE_SKIPPED, error_type=type(exc).__name__)
         return False
     return counter.unpainted > counter.painted
