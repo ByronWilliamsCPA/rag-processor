@@ -3,8 +3,14 @@
 What the estimate is based on:
 
 * **How long recent runs took.** Each worker notes the duration of every
-  successful run, by pipeline, file type and size band. A file is compared only
-  with runs of files between half and twice its size.
+  successful run. A document is compared only with runs of the same pipeline and
+  file type whose files were between half and twice its size.
+* **For a recording, how long it lasts, never its size.** Its length is read from
+  its headers at upload. Recent runs of its file type give the fixed part of a
+  run and the time per second of audio (a line fitted through them). Where their
+  lengths differ too little to tell the two apart, it is compared with runs of
+  recordings half to twice as long, allowing for either. Beyond the lengths that
+  recent runs show, the time may grow in proportion or not at all.
 * **What is ahead.** The entries of the queues, and the job each worker is on.
 * **Who does the work.** The workers that are alive, and the queues each takes
   from. An idle one that leaves jobs waiting and has gone silent is not counted.
@@ -18,17 +24,26 @@ No estimate is given, rather than a doubtful one, when any job that stands
 between the batch and its end has no duration to go by. (A worker that takes from
 no queue with files of the batch is not waited for, whatever it does.)
 
-* fewer than `MIN_RUNS` recent runs of its pipeline, file type and size, or runs
-  that differ too much to say (recordings of very different length, for example);
+* fewer than `MIN_RUNS` recent runs of its pipeline and file type (for a
+  document, of files of its size), or runs that differ too much to say;
+* a recording whose length is not known, or one far longer or shorter than those
+  that ran recently;
 * the pipeline's last run failed for a reason other than the file;
 * a running job has taken longer than such a job does;
 * a file of the batch is in no queue and on no live worker (a lost or stalled
   worker), or more than `QUEUE_LOOKAHEAD` jobs may be ahead of it.
 
-# #EDGE: Data integrity: size is all that is known about a file's content. One
-# that takes far longer than others of its size (a recording at a much lower bit
-# rate) is under-estimated until it has run past the usual time.
-# #VERIFY: predict on the recording's duration, if the gateway comes to read it.
+# #EDGE: Data integrity: size is all that is known about a document's content.
+# One that takes far longer than others of its size is under-estimated until it
+# has run past the usual time.
+# #VERIFY: recordings go by their length; see tests/e2e/test_estimate.py.
+
+# #ASSUME: External Resources: a transcription takes a fixed time plus time in
+# proportion to the length of the audio, neither negative. What grows with the
+# size of the file, such as sending it or taking the sound out of a video, is not
+# seen; each file type has a history of its own.
+# #VERIFY: tests/e2e/test_estimate.py, with a stand-in that takes time by the
+# length of the audio. Not measured against the real Prepare-Audio.
 
 # #ASSUME: Data integrity: about the queues only this is assumed. Each is first
 # in, first out; a worker takes one job at a time, from the first of its queues
@@ -43,6 +58,7 @@ no queue with files of the batch is not waited for, whatever it does.)
 from __future__ import annotations
 
 import heapq
+import itertools
 import math
 import statistics
 import time
@@ -72,7 +88,12 @@ if TYPE_CHECKING:
 
     from rag_processor.models.batch import Batch
     from rag_processor.models.job import Job
-    from rag_processor.queue.redis_store import QueueSnapshot, RedisStore, RunTime
+    from rag_processor.queue.redis_store import (
+        QueueSnapshot,
+        RecordingRun,
+        RedisStore,
+        RunTime,
+    )
 
 logger = get_logger(__name__)
 
@@ -86,6 +107,19 @@ SIZE_FACTOR = 2.0
 # than this many times as long as the short ones, and more than the slack longer.
 SPREAD_FACTOR = 2.0
 SPREAD_SLACK_SECONDS = 2.0
+
+# Two runs must be of recordings this many times longer than two others, and
+# longer by this much, before the fixed part of a run is told from the time per
+# second of audio. Closer lengths leave that to noise.
+APART_FACTOR = 2.0
+APART_SECONDS = 60.0
+
+# Where it cannot be told, a run is comparable if its recording is at most this
+# many times longer or shorter.
+LENGTH_FACTOR = 2.0
+
+# What a fitted line says is never taken to be less than this.
+_LEAST_SECONDS = 0.001
 
 # A running job this much past the long end of its range is not on course.
 OVERRUN_GRACE_SECONDS = 5.0
@@ -106,7 +140,14 @@ _WORKER_FIELDS = (
     "current_job",
     "shutdown_requested_date",
 )
-_JOB_FIELDS = ("status", "trace_id", "routed_to", "file_type", "file_size_bytes")
+_JOB_FIELDS = (
+    "status",
+    "trace_id",
+    "routed_to",
+    "file_type",
+    "file_size_bytes",
+    "duration_seconds",
+)
 _UNFINISHED = frozenset({JobStatus.QUEUED, JobStatus.PROCESSING})
 
 
@@ -167,6 +208,13 @@ class _Record:
     pipeline: str
     file_type: str
     size_bytes: int
+    # Of a recording; None for other files and where it is not known.
+    audio_seconds: float | None = None
+
+    @property
+    def is_recording(self) -> bool:
+        """Whether its time goes by the length of its audio."""
+        return self.pipeline == Pipeline.TRANSCRIPTION
 
     @property
     def run_lists(self) -> list[tuple[str, str, int]]:
@@ -191,8 +239,36 @@ class _Worker:
     silent: float
 
 
+def _deciles(values: Sequence[float]) -> tuple[float, float]:
+    """Return the 10th and 90th percentile.
+
+    Args:
+        values (Sequence[float]): At least two values.
+
+    Returns:
+        tuple[float, float]: The two.
+    """
+    deciles = statistics.quantiles(values, n=10, method="inclusive")
+    return deciles[0], deciles[-1]
+
+
+def _if_telling(low: float, high: float) -> TimeRange | None:
+    """Return a range, unless it is too wide to say anything.
+
+    Args:
+        low (float): Seconds if things go quickly.
+        high (float): Seconds if they go slowly.
+
+    Returns:
+        TimeRange | None: The range, or None.
+    """
+    if high > SPREAD_FACTOR * low and high - low > SPREAD_SLACK_SECONDS:
+        return None
+    return TimeRange(low, high)
+
+
 def predict(runs: Sequence[RunTime], size_bytes: int, now: float) -> TimeRange | None:
-    """Say how long a file is likely to take, from runs of files like it.
+    """Say how long a document is likely to take, from runs of files like it.
 
     Args:
         runs (Sequence[RunTime]): Recent runs of the file's pipeline and type.
@@ -214,11 +290,150 @@ def predict(runs: Sequence[RunTime], size_bytes: int, now: float) -> TimeRange |
     ]
     if len(seconds) < MIN_RUNS:
         return None
-    deciles = statistics.quantiles(seconds, n=10, method="inclusive")
-    low, high = deciles[0], deciles[-1]
-    if high > SPREAD_FACTOR * low and high - low > SPREAD_SLACK_SECONDS:
+    return _if_telling(*_deciles(seconds))
+
+
+@dataclass(frozen=True)
+class _Line:
+    """A fixed part plus a time per second of audio."""
+
+    fixed: float
+    per_second: float
+
+    def at(self, audio_seconds: float) -> float:
+        """Return what the line says for a recording.
+
+        Args:
+            audio_seconds (float): Its length.
+
+        Returns:
+            float: Seconds of processing, more than none.
+        """
+        return max(self.fixed + self.per_second * audio_seconds, _LEAST_SECONDS)
+
+
+def _apart(shorter: float, longer: float) -> bool:
+    """Tell whether two lengths differ enough to say how time grows with length.
+
+    Args:
+        shorter (float): Seconds of audio.
+        longer (float): Seconds of audio.
+
+    Returns:
+        bool: True if they do.
+    """
+    return longer >= APART_FACTOR * shorter and longer - shorter >= APART_SECONDS
+
+
+def _fit(runs: Sequence[RecordingRun]) -> _Line | None:
+    """Fit a line to the times of recordings, if their lengths allow it.
+
+    The slope is the median over pairs of runs of clearly different length (a
+    Theil-Sen fit), so that a single odd run does not turn it.
+
+    Args:
+        runs (Sequence[RecordingRun]): At least four, shortest recording first.
+
+    Returns:
+        _Line | None: Neither part negative, or None unless two runs are of
+            recordings clearly longer than two others.
+    """
+    if not _apart(runs[1].audio_seconds, runs[-2].audio_seconds):
         return None
-    return TimeRange(low, high)
+    slopes = [
+        (long.seconds - short.seconds) / (long.audio_seconds - short.audio_seconds)
+        for short, long in itertools.combinations(runs, 2)
+        if _apart(short.audio_seconds, long.audio_seconds)
+    ]
+    per_second = max(0.0, statistics.median(slopes))
+    fixed = statistics.median(
+        run.seconds - per_second * run.audio_seconds for run in runs
+    )
+    if fixed >= 0:
+        return _Line(fixed, per_second)
+    per_second = statistics.median(run.seconds / run.audio_seconds for run in runs)
+    return _Line(0.0, per_second)
+
+
+@dataclass(frozen=True)
+class TranscriptionSpeed:
+    """What recent runs say about how long recordings of one file type take.
+
+    Attributes:
+        runs (tuple[RecordingRun, ...]): The runs, shortest recording first.
+        line (_Line | None): Fixed part and time per second of audio, or None if
+            the runs cannot tell the two apart.
+        strays (tuple[float, float]): How far runs lie below and above the line,
+            as factors (10th and 90th percentile).
+    """
+
+    runs: tuple[RecordingRun, ...]
+    line: _Line | None
+    strays: tuple[float, float]
+
+    @classmethod
+    def of(cls, runs: Sequence[RecordingRun], now: float) -> TranscriptionSpeed | None:
+        """Learn from recent runs.
+
+        Args:
+            runs (Sequence[RecordingRun]): Runs of one pipeline and file type.
+            now (float): Current time, by the clock of the Redis server.
+
+        Returns:
+            TranscriptionSpeed | None: None if there are too few.
+        """
+        recent = sorted(
+            (run for run in runs if now - run.finished_at <= RUN_TIMES_MAX_AGE_SECONDS),
+            key=lambda run: run.audio_seconds,
+        )
+        if len(recent) < MIN_RUNS:
+            return None
+        line = _fit(recent)
+        strays = (1.0, 1.0)
+        if line:
+            strays = _deciles(
+                [run.seconds / line.at(run.audio_seconds) for run in recent]
+            )
+        return cls(tuple(recent), line, strays)
+
+    def predict(self, audio_seconds: float) -> TimeRange | None:
+        """Say how long the transcription of a recording is likely to take.
+
+        With a line, it is trusted only between the second shortest and second
+        longest recording that ran, so that two runs back it at either end.
+        Beyond them, and between comparable runs without a line, the time may
+        grow in proportion to the length or not at all.
+
+        Args:
+            audio_seconds (float): Length of the recording.
+
+        Returns:
+            TimeRange | None: The range, or None if it would not tell anything or
+                too little is known about recordings of this length.
+        """
+        if self.line is None:
+            near = [
+                run
+                for run in self.runs
+                if audio_seconds / LENGTH_FACTOR
+                <= run.audio_seconds
+                <= audio_seconds * LENGTH_FACTOR
+            ]
+            if len(near) < MIN_RUNS:
+                return None
+            scales = [audio_seconds / run.audio_seconds for run in near]
+            pairs = list(zip(near, scales, strict=True))
+            low = _deciles([run.seconds * min(1.0, by) for run, by in pairs])[0]
+            high = _deciles([run.seconds * max(1.0, by) for run, by in pairs])[1]
+            return _if_telling(low, high)
+        shortest, longest = self.runs[1].audio_seconds, self.runs[-2].audio_seconds
+        backed = min(max(audio_seconds, shortest), longest)
+        stretch = audio_seconds / backed
+        typical = self.line.at(backed)
+        below, above = self.strays
+        return _if_telling(
+            typical * min(1.0, stretch) * below, typical * max(1.0, stretch) * above
+        )
 
 
 def _finish(
@@ -399,6 +614,7 @@ def _records(
             job.routed_to.value,
             job.file_type,
             job.file_size_bytes,
+            job.duration_seconds,
         )
         for job in jobs
     }
@@ -406,12 +622,18 @@ def _records(
     rows = store.get_hash_fields(
         [f"{JOB_KEY_PREFIX}{job_id}" for job_id in others], _JOB_FIELDS
     )
-    for job_id, (status, trace_id, pipeline, file_type, size) in zip(
+    for job_id, (status, trace_id, pipeline, file_type, size, length) in zip(
         others, rows, strict=True
     ):
         if status and pipeline and file_type and size:
             records[job_id] = _Record(
-                status, trace_id or job_id, pipeline, file_type, int(size)
+                status,
+                trace_id or job_id,
+                pipeline,
+                file_type,
+                int(size),
+                # Absent on jobs written before this field existed.
+                float(length) if length else None,
             )
     return records
 
@@ -497,23 +719,42 @@ def _durations(
         dict[str, TimeRange]: By job ID. A job that is missing has no duration
             to go by.
     """
-    unfinished = {
-        job_id: record
-        for job_id, record in records.items()
-        if record.status in _UNFINISHED
-    }
-    wanted = {key for record in unfinished.values() for key in record.run_lists}
-    runs, failing = store.get_run_times(sorted(wanted))
+    documents: dict[str, _Record] = {}
+    recordings: dict[str, tuple[tuple[str, str], float]] = {}
+    for job_id, record in records.items():
+        if record.status not in _UNFINISHED:
+            continue
+        if not record.is_recording:
+            documents[job_id] = record
+        # A recording of unknown length is left out: no time is known for it
+        elif record.audio_seconds is not None:
+            kind = (record.pipeline, record.file_type)
+            recordings[job_id] = kind, record.audio_seconds
+    history = store.get_run_times(
+        sorted({key for record in documents.values() for key in record.run_lists}),
+        sorted({kind for kind, _ in recordings.values()}),
+    )
     predicted = {
         job_id: predict(
-            [run for key in record.run_lists for run in runs[key]],
+            [run for key in record.run_lists for run in history.by_size[key]],
             record.size_bytes,
             now,
         )
-        for job_id, record in unfinished.items()
-        if record.pipeline not in failing
+        for job_id, record in documents.items()
     }
-    return {job_id: span for job_id, span in predicted.items() if span is not None}
+    # Learnt once for each kind, however many recordings wait
+    speeds = {
+        kind: TranscriptionSpeed.of(runs, now)
+        for kind, runs in history.by_length.items()
+    }
+    for job_id, (kind, audio_seconds) in recordings.items():
+        speed = speeds[kind]
+        predicted[job_id] = speed.predict(audio_seconds) if speed else None
+    return {
+        job_id: span
+        for job_id, span in predicted.items()
+        if span is not None and records[job_id].pipeline not in history.failing
+    }
 
 
 def _queues(

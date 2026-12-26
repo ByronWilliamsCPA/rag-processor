@@ -207,8 +207,11 @@ def test_a_scan_of_more_records_than_one_read_holds_misses_none(
 
 
 @pytest.mark.parametrize(("files", "ahead", "workers"), [(1, 1, 1), (90, 100, 8)])
+@pytest.mark.parametrize(
+    "pipeline", [ProcessingPipeline.OCR, ProcessingPipeline.TRANSCRIPTION]
+)
 def test_estimating_takes_four_round_trips_whatever_is_queued(
-    files: int, ahead: int, workers: int
+    files: int, ahead: int, workers: int, pipeline: ProcessingPipeline
 ) -> None:
     """The status page asks for the estimate with every request."""
     server = fakeredis.FakeServer()
@@ -216,9 +219,14 @@ def test_estimating_takes_four_round_trips_whatever_is_queued(
     raw = fakeredis.FakeRedis(server=server)
     client = QueueClient(redis_client=raw)
     for number in range(workers):
-        Worker(["high", "default"], connection=raw, name=str(number)).register_birth()
+        queues = list(client.queue_lists())
+        Worker(queues, connection=raw, name=str(number)).register_birth()
     for _ in range(MIN_RUNS):
         store.record_run_time(ProcessingPipeline.OCR.value, "application/pdf", 10, 1.0)
+        # Recordings go by their length, kept on their records
+        store.record_recording_time(
+            ProcessingPipeline.TRANSCRIPTION.value, "application/pdf", 60, 1.0
+        )
     with (
         patch.object(jobs_module, "get_redis_store", return_value=store),
         patch.object(jobs_module, "get_queue_client", return_value=client),
@@ -226,7 +234,8 @@ def test_estimating_takes_four_round_trips_whatever_is_queued(
         for size in (ahead, files):
             batch, jobs = _new_batch(*[JobStatus.QUEUED] * size)
             for job in jobs:
-                job.routed_to = ProcessingPipeline.OCR
+                job.routed_to = pipeline
+                job.duration_seconds = 60
             if jobs:
                 jobs_module.enqueue_batch_jobs(batch, jobs)
 

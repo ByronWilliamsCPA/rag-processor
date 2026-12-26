@@ -147,6 +147,10 @@ class Job(BaseModel):
         file_path (str): Path to stored file.
         file_type (str): MIME type of the file.
         file_size_bytes (int): Size of the file in bytes.
+        duration_seconds (float | None): Length of a recording, read from its
+            headers at upload. None for other files, where it cannot be told, and
+            on jobs written before this field existed. The time estimate goes by
+            it.
         classification (FileClassification): File classification for routing.
         routed_to (Pipeline): Target pipeline for processing.
         status (JobStatus): Current job status.
@@ -174,6 +178,12 @@ class Job(BaseModel):
     file_path: str = Field(..., description="Path to stored file")
     file_type: str = Field(..., description="MIME type of the file")
     file_size_bytes: int = Field(..., ge=0, description="File size in bytes")
+    duration_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description="Length of a recording, if known",
+    )
     classification: FileClassification = Field(
         default=FileClassification.UNKNOWN, description="File classification"
     )
@@ -270,6 +280,9 @@ class Job(BaseModel):
             "file_path": self.file_path,
             "file_type": self.file_type,
             "file_size_bytes": str(self.file_size_bytes),
+            "duration_seconds": (
+                "" if self.duration_seconds is None else str(self.duration_seconds)
+            ),
             "classification": self.classification.value,
             "routed_to": self.routed_to.value,
             "status": self.status.value,
@@ -310,6 +323,12 @@ class Job(BaseModel):
             file_path=data["file_path"],
             file_type=data["file_type"],
             file_size_bytes=int(data["file_size_bytes"]),
+            # Absent on jobs written before this field existed.
+            duration_seconds=(
+                float(data["duration_seconds"])
+                if data.get("duration_seconds")
+                else None
+            ),
             classification=FileClassification(data["classification"]),
             routed_to=Pipeline(data["routed_to"]),
             status=JobStatus(data["status"]),

@@ -1,7 +1,10 @@
 """Tests for Batch and Job models."""
 
 from datetime import datetime, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
+
+import pytest
+from pydantic import ValidationError
 
 from rag_processor.models.batch import Batch, BatchStatus
 from rag_processor.models.job import (
@@ -297,6 +300,37 @@ class TestJobModel:
         assert job.status == JobStatus.PROCESSING
         assert job.priority == Priority.HIGH
         assert job.retry_count == 1
+
+
+class TestJobLength:
+    """The length of a recording, which the time estimate goes by."""
+
+    def _job(self, **fields: object) -> Job:
+        return Job(
+            batch_id=uuid4(),
+            filename="talk.wav",
+            file_path="/data/uploads/talk.wav",
+            file_type="audio/wav",
+            file_size_bytes=10,
+            **fields,
+        )
+
+    @pytest.mark.parametrize("seconds", [None, 0.0004, 90.5, 14_400.0])
+    def test_survives_storage(self, seconds: float | None) -> None:
+        stored = self._job(duration_seconds=seconds).to_redis_dict()
+
+        assert Job.from_redis_dict(stored).duration_seconds == seconds
+
+    def test_is_unknown_on_a_record_written_without_it(self) -> None:
+        stored = self._job(duration_seconds=90.0).to_redis_dict()
+        del stored["duration_seconds"]
+
+        assert Job.from_redis_dict(stored).duration_seconds is None
+
+    @pytest.mark.parametrize("seconds", [0.0, -1.0, float("nan"), float("inf")])
+    def test_is_a_length(self, seconds: float) -> None:
+        with pytest.raises(ValidationError):
+            self._job(duration_seconds=seconds)
 
 
 class TestEnums:

@@ -634,6 +634,11 @@ def _note_run(store: RedisStore, job: Job, seconds: float | None) -> None:
     try:
         if seconds is None:
             store.record_pipeline_failure(job.routed_to.value)
+        elif job.is_recording:
+            # By the length of the audio, never the size of the file
+            store.record_recording_time(
+                job.routed_to.value, job.file_type, job.duration_seconds, seconds
+            )
         else:
             store.record_run_time(
                 job.routed_to.value, job.file_type, job.file_size_bytes, seconds

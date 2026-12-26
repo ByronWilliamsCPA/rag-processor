@@ -222,7 +222,7 @@ def test_a_fault_in_the_reader_does_not_refuse_the_file(
     monkeypatch.setenv("PREPARE_AUDIO_MAX_DURATION_HOURS", "0.1")
 
     with patch(
-        "rag_processor.routing.media_duration.measure_duration",
+        "rag_processor.routing.media_duration.measure_length",
         side_effect=IndexError("parser fault"),
     ):
         response = _upload(_recording("talk.wav", 450))
@@ -232,7 +232,7 @@ def test_a_fault_in_the_reader_does_not_refuse_the_file(
 
 def test_documents_are_not_measured(monkeypatch: pytest.MonkeyPatch) -> None:
     measure = MagicMock()
-    monkeypatch.setattr(ingest, "read_duration", measure)
+    monkeypatch.setattr(ingest, "read_length", measure)
 
     assert _upload(("note.md", b"# Note\n", "text/markdown")).status_code == 201
     measure.assert_not_called()
@@ -254,3 +254,55 @@ def test_the_limit_has_to_be_one_the_service_takes(
         monkeypatch.setenv("PREPARE_AUDIO_MAX_DURATION_HOURS", value)
         with pytest.raises(ConfigurationError, match="max_duration_hours"):
             load_pipeline_config(SHIPPED)
+
+
+def _lengths_of_jobs(*files: tuple[str, bytes, str]) -> list[float | None]:
+    """Upload files and return the length kept on each job."""
+    with patch("rag_processor.api.ingest.enqueue_batch_jobs") as enqueue:
+        response = _upload(*files)
+    assert response.status_code == 201, response.text
+    _batch, jobs = enqueue.call_args.args
+    return [job.duration_seconds for job in jobs]
+
+
+@pytest.mark.parametrize("name", RECORDINGS)
+def test_the_length_of_a_recording_is_kept_on_its_job(name: str) -> None:
+    (seconds,) = _lengths_of_jobs(_recording(name, 450))
+
+    assert seconds == pytest.approx(450, abs=1)
+
+
+def test_the_length_is_kept_where_the_service_has_no_limit() -> None:
+    with patch("rag_processor.api.ingest.duration_limit", return_value=None):
+        (seconds,) = _lengths_of_jobs(_recording("talk.wav", 450))
+
+    assert seconds == pytest.approx(450)
+
+
+@pytest.mark.parametrize(
+    "file",
+    [
+        ("browser.webm", media.webm(None), "video/webm"),
+        # Varying bit rate and no frame count: the reading is only a floor
+        ("vbr.mp3", media.id3() + media.mp3(30) + media.mp3(30, kbps=64), "audio/mpeg"),
+        ("note.md", b"# Note\n", "text/markdown"),
+    ],
+    ids=["no duration", "only a floor", "a document"],
+)
+def test_no_length_is_kept_where_it_is_not_known(
+    file: tuple[str, bytes, str],
+) -> None:
+    assert _lengths_of_jobs(file) == [None]
+
+
+def test_a_floor_under_the_length_still_refuses_a_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PREPARE_AUDIO_MAX_DURATION_HOURS", "0.1")
+    content = media.id3() + media.mp3(400) + media.mp3(400, kbps=64)
+
+    response = _upload(("vbr.mp3", content, "audio/mpeg"))
+
+    assert response.status_code == 400, response.text
+    (error,) = _errors(response)
+    assert "cannot be processed" in error

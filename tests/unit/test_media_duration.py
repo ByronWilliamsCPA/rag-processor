@@ -18,7 +18,11 @@ from typing import TYPE_CHECKING
 import pytest
 
 from rag_processor.routing import media_duration
-from rag_processor.routing.media_duration import measure_duration, read_duration
+from rag_processor.routing.media_duration import (
+    measure_duration,
+    measure_length,
+    read_duration,
+)
 from tests.unit import media_samples as media
 
 if TYPE_CHECKING:
@@ -378,6 +382,53 @@ def test_sound_inside_an_unknown_container_has_no_length(opening: bytes) -> None
     assert _seconds(content) is None
 
 
+# --- A length, or only a floor under it ---------------------------------------
+
+
+def _whole(content: bytes) -> bool:
+    length = measure_length(io.BytesIO(content), len(content))
+    assert length is not None
+    return length.whole
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        media.wav(90),
+        media.flac(90),
+        media.ogg(90),
+        media.mp4(90),
+        media.webm(90),
+        media.mp3(90),
+        media.id3() + media.mp3(90, kbps=64),
+        media.xing_frame(round(90 / media.MP3_FRAME_SECONDS)) + media.mp3(90, kbps=16),
+    ],
+    ids=["wav", "flac", "ogg", "mp4", "webm", "cbr mp3", "id3 mp3", "counted mp3"],
+)
+def test_a_length_that_the_headers_give_is_whole(content: bytes) -> None:
+    assert _whole(content)
+
+
+def test_an_mp3_of_varying_bit_rate_without_a_count_is_only_a_floor() -> None:
+    assert not _whole(media.mp3(30) + media.mp3(30, kbps=64))
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        # More frames claimed than the file can hold
+        media.xing_frame(100_000_000) + media.mp3(90),
+        # Much longer than its header says, as joined files are
+        media.xing_frame(round(30 / media.MP3_FRAME_SECONDS), 4000) + media.mp3(600),
+        # Much shorter, as a file cut off is
+        media.xing_frame(round(600 / media.MP3_FRAME_SECONDS), 600_000) + media.mp3(30),
+    ],
+    ids=["count beyond the file", "joined", "cut off"],
+)
+def test_an_mp3_whose_header_and_size_disagree_is_not_whole(content: bytes) -> None:
+    assert not _whole(content)
+
+
 # --- Cost ---------------------------------------------------------------------
 
 
@@ -463,7 +514,7 @@ def test_a_fault_in_the_reader_gives_no_length(
         msg = "parser fault"
         raise IndexError(msg)
 
-    monkeypatch.setattr(media_duration, "measure_duration", fail)
+    monkeypatch.setattr(media_duration, "measure_length", fail)
     path = tmp_path / "recording"
     path.write_bytes(media.wav(90))
 

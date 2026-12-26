@@ -36,16 +36,20 @@ from rag_processor.queue.estimate import (
     Entry,
     Slot,
     TimeRange,
+    TranscriptionSpeed,
     estimate_time_remaining,
     finish_range,
     predict,
     rounded,
 )
 from rag_processor.queue.redis_store import (
+    RECORDING_TIMES_KEPT,
     RUN_TIMES_KEPT,
     RUN_TIMES_MAX_AGE_SECONDS,
+    RecordingRun,
     RedisStore,
     RunTime,
+    length_band,
     size_band,
 )
 
@@ -93,6 +97,131 @@ class TestPredict:
 
     def test_tolerates_differences_of_a_second_or_two(self) -> None:
         assert predict(_runs(0.2, 0.3, 0.5, 1.0, 1.5), MB, NOW) is not None
+
+
+def _transcribed(*lengths: float, fixed: float = 5, per_second: float = 0.05) -> list:
+    """Runs of recordings whose time is a fixed part plus one per second of audio."""
+    return [
+        RecordingRun(fixed + per_second * length, length, NOW) for length in lengths
+    ]
+
+
+def _said(runs: list[RecordingRun], audio_seconds: float) -> TimeRange | None:
+    speed = TranscriptionSpeed.of(runs, NOW)
+    return None if speed is None else speed.predict(audio_seconds)
+
+
+def _about(low: float, high: float) -> TimeRange:
+    return TimeRange(pytest.approx(low), pytest.approx(high))
+
+
+class TestPredictRecording:
+    """Lengths are of the audio; 5 s and 0.05 s per second of it unless said."""
+
+    def test_goes_by_the_time_per_second_of_audio(self) -> None:
+        runs = _transcribed(60, 120, 600, 1200, 1800)
+
+        assert _said(runs, 900) == _about(50, 50)
+        assert _said(runs, 300) == _about(20, 20)
+
+    def test_does_not_scale_the_fixed_part_with_the_length(self) -> None:
+        """A run of 10 s of audio takes 5.5 s: by rate alone, 1 h would be 33 min."""
+        runs = _transcribed(10, 10, 10, 600, 600)
+
+        assert _said(runs, 30) == _about(6.5, 6.5)
+        assert _said(runs, 600) == _about(35, 35)
+
+    def test_allows_for_either_beyond_what_recent_runs_show(self) -> None:
+        runs = _transcribed(10, 10, 600, 600, 600)
+
+        # Longer: no quicker than the longest, at most in proportion to the length
+        assert _said(runs, 900) == _about(35, 52.5)
+        # Shorter: no slower than the shortest, at least in proportion
+        assert _said(runs, 5) == _about(2.75, 5.5)
+
+    @pytest.mark.parametrize("length", [2, 14_400])
+    def test_says_nothing_far_from_the_lengths_that_ran(self, length: float) -> None:
+        runs = _transcribed(60, 60, 600, 600, 600)
+
+        assert _said(runs, length) is None
+
+    def test_a_length_that_one_run_backs_is_not_enough(self) -> None:
+        """Else one slow or quick long recording would set the pace of all."""
+        runs = [*_transcribed(*[60] * MIN_RUNS), RecordingRun(900, 3600, NOW)]
+
+        assert _said(runs, 60) == _about(8, 8)
+        assert _said(runs, 3600) is None
+
+    def test_one_odd_run_does_not_turn_the_line(self) -> None:
+        odd = RecordingRun(60, 60, NOW)
+        runs = [*_transcribed(60, 60, 60, 1800, 1800, 1800, 1800), odd]
+
+        speed = TranscriptionSpeed.of(runs, NOW)
+
+        assert speed is not None
+        assert speed.line is not None
+        assert speed.line.fixed == pytest.approx(5)
+        assert speed.line.per_second == pytest.approx(0.05)
+
+    def test_recordings_of_one_length_say_little_of_others(self) -> None:
+        runs = _transcribed(*[600] * MIN_RUNS)
+
+        assert _said(runs, 600) == _about(35, 35)
+        # The time may grow with the length or not at all
+        assert _said(runs, 900) == _about(35, 52.5)
+        assert _said(runs, 400) == _about(35 * 2 / 3, 35)
+        assert _said(runs, 60) is None
+        assert _said(runs, 3600) is None
+
+    def test_without_a_line_only_recordings_of_about_its_length_count(self) -> None:
+        runs = [*_transcribed(*[60] * MIN_RUNS), *_transcribed(3600)]
+
+        assert _said(runs, 60) == _about(8, 8)
+        assert _said(runs, 3600) is None
+
+    def test_says_nothing_from_too_few_runs(self) -> None:
+        assert _said(_transcribed(*[60] * (MIN_RUNS - 1)), 60) is None
+
+    def test_ignores_runs_that_are_too_old(self) -> None:
+        old = NOW - RUN_TIMES_MAX_AGE_SECONDS - 1
+        runs = [RecordingRun(8, 60, old)] * MIN_RUNS
+
+        assert _said(runs, 60) is None
+
+    def test_says_nothing_about_runs_that_stray_far_from_any_line(self) -> None:
+        runs = [
+            RecordingRun(seconds, length, NOW)
+            for seconds, length in ((3, 60), (40, 60), (20, 600), (300, 600), (9, 60))
+        ]
+
+        assert _said(runs, 60) is None
+        assert _said(runs, 600) is None
+
+    def test_a_line_is_never_below_nothing(self) -> None:
+        """Times that grow faster than the length would give a negative fixed part."""
+        runs = [
+            RecordingRun(seconds, length, NOW)
+            for seconds, length in ((1, 100), (1, 100), (90, 1000), (90, 1000), (1, 90))
+        ]
+
+        speed = TranscriptionSpeed.of(runs, NOW)
+
+        assert speed is not None
+        assert speed.line is not None
+        assert speed.line.fixed >= 0
+        assert speed.line.per_second >= 0
+
+
+def test_lengths_are_banded_by_doubling() -> None:
+    assert [length_band(n) for n in (0, 59.9, 60, 119, 120, 14_400, 1e6)] == [
+        0,
+        0,
+        1,
+        1,
+        2,
+        8,
+        10,
+    ]
 
 
 def _slot(*queues: str, busy: float = 0, takes_more: bool = True) -> Slot:
@@ -216,6 +345,7 @@ class System:
         mime: str = PDF,
         size: int = MB,
         priority: Priority = Priority.NORMAL,
+        length: float | None = None,
     ) -> Batch:
         batch = Batch(created_by_email="dev@localhost", total_files=count)
         jobs = [
@@ -225,6 +355,7 @@ class System:
                 file_path="/data/uploads/file",
                 file_type=mime,
                 file_size_bytes=size,
+                duration_seconds=length,
                 routed_to=pipeline,
                 priority=priority,
             )
@@ -245,6 +376,28 @@ class System:
     ) -> None:
         for _ in range(times):
             self.store.record_run_time(pipeline.value, mime, size, seconds)
+
+    def recording(
+        self,
+        length: float | None,
+        *,
+        size: int = MB,
+        priority: Priority = Priority.NORMAL,
+    ) -> Batch:
+        return self.upload(
+            pipeline=Pipeline.TRANSCRIPTION,
+            mime=WAV,
+            size=size,
+            length=length,
+            priority=priority,
+        )
+
+    def transcribed(self, *lengths: float) -> None:
+        """Note runs that took 5 s plus 0.05 s per second of audio."""
+        for length in lengths:
+            self.store.record_recording_time(
+                Pipeline.TRANSCRIPTION.value, WAV, length, 5 + 0.05 * length
+            )
 
     def start(self, worker: Worker, job: Job, *, elapsed: float = 0) -> None:
         """Have a worker take a job, as if it had done so some time ago."""
@@ -335,9 +488,12 @@ class TestFromRedis:
         system.worker()
         system.worker()
         system.ran(2)
-        system.ran(600, pipeline=Pipeline.TRANSCRIPTION, mime=WAV)
+        for _ in range(MIN_RUNS):
+            system.store.record_recording_time(
+                Pipeline.TRANSCRIPTION.value, WAV, 3600, 600
+            )
         # Of high priority, so that a worker takes it before the documents
-        system.upload(pipeline=Pipeline.TRANSCRIPTION, mime=WAV, priority=Priority.HIGH)
+        system.recording(3600, priority=Priority.HIGH)
 
         assert system.estimate(system.upload(5)) == (10, 10)
 
@@ -596,10 +752,10 @@ class TestFromRedis:
         system.ran(10, times=RUN_TIMES_KEPT + 5)
         kind = (Pipeline.DOC_PROCESSING.value, PDF, size_band(MB))
 
-        runs, failing = system.store.get_run_times([kind])
+        history = system.store.get_run_times([kind])
 
-        assert len(runs[kind]) == RUN_TIMES_KEPT
-        assert not failing
+        assert len(history.by_size[kind]) == RUN_TIMES_KEPT
+        assert not history.failing
         key = f"eta:runs:{kind[0]}:{kind[1]}:{kind[2]}"
         assert 0 < system.redis.ttl(key) <= RUN_TIMES_MAX_AGE_SECONDS
 
@@ -619,8 +775,8 @@ class TestWorkersRecordRunTimes:
 
     def _noted(self, system: System) -> tuple[list[RunTime], set[str]]:
         kind = (Pipeline.DOC_PROCESSING.value, PDF, size_band(MB))
-        runs, failing = system.store.get_run_times([kind])
-        return runs[kind], failing
+        history = system.store.get_run_times([kind])
+        return history.by_size[kind], history.failing
 
     def test_a_successful_run_is_timed(self, system: System, job: Job) -> None:
         assert self._run(job, PipelineResult("t/results")) == "completed"
@@ -646,6 +802,20 @@ class TestWorkersRecordRunTimes:
 
         assert self._noted(system) == ([], set())
 
+    def test_a_recording_is_timed_by_its_length(
+        self, system: System, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "result_dir", str(tmp_path))
+        (job,) = system.jobs[system.recording(90.5).batch_id]
+
+        assert self._run(job, PipelineResult("t/results")) == "completed"
+
+        kind = (Pipeline.TRANSCRIPTION.value, WAV)
+        history = system.store.get_run_times([], [kind])
+        assert [run.audio_seconds for run in history.by_length[kind]] == [90.5]
+        # Nothing about recordings is kept by size
+        assert system.redis.keys("eta:runs:*") == []
+
     def test_a_job_completes_even_if_its_time_cannot_be_recorded(
         self, system: System, job: Job
     ) -> None:
@@ -657,6 +827,111 @@ class TestWorkersRecordRunTimes:
         stored = system.store.get_job(job.job_id)
         assert stored is not None
         assert stored.status is JobStatus.COMPLETED
+
+
+class TestRecordings:
+    """Recordings go by the length of their audio, never by the size of the file."""
+
+    HISTORY = (60, 60, 120, 600, 600)
+
+    @pytest.mark.parametrize("size", [MB // 10, MB, 400 * MB])
+    def test_the_size_of_the_file_does_not_matter(
+        self, system: System, size: int
+    ) -> None:
+        system.worker()
+        system.transcribed(*self.HISTORY)
+
+        assert system.estimate(system.recording(600, size=size)) == (35, 35)
+
+    def test_no_estimate_for_a_length_that_is_not_known(self, system: System) -> None:
+        system.worker()
+        system.transcribed(*self.HISTORY)
+
+        assert system.estimate(system.recording(None)) is None
+
+    def test_an_unknown_length_ahead_holds_up_the_estimate_of_a_document(
+        self, system: System
+    ) -> None:
+        system.worker()
+        system.ran(10)
+        system.transcribed(*self.HISTORY)
+        # Of high priority, so that it goes before the document
+        system.recording(None, priority=Priority.HIGH)
+
+        assert system.estimate(system.upload()) is None
+
+    def test_a_recording_ahead_counts_by_its_length(self, system: System) -> None:
+        """Read from its record, which belongs to another batch."""
+        system.worker()
+        system.ran(10)
+        system.transcribed(*self.HISTORY)
+        system.recording(600, priority=Priority.HIGH)
+
+        assert system.estimate(system.upload()) == (45, 45)
+
+    def test_records_without_a_length_are_unknown(self, system: System) -> None:
+        """Written by a release that did not keep it."""
+        system.worker()
+        system.ran(10)
+        system.transcribed(*self.HISTORY)
+        old = system.recording(600, priority=Priority.HIGH)
+        (job,) = system.jobs[old.batch_id]
+        system.redis.hdel(f"job:{job.job_id}", "duration_seconds")
+
+        assert system.estimate(old) is None
+        assert system.estimate(system.upload()) is None
+
+    def test_a_running_recording_is_counted_from_when_it_started(
+        self, system: System
+    ) -> None:
+        worker = system.worker()
+        system.transcribed(*self.HISTORY)
+        batch = system.recording(600)
+        system.start(worker, system.jobs[batch.batch_id][0], elapsed=10)
+
+        assert system.estimate(batch) == (24, 25)
+
+    def test_a_retry_keeps_the_length(self, system: System) -> None:
+        system.worker()
+        system.transcribed(*self.HISTORY)
+        batch = system.recording(600)
+        (job,) = system.jobs[batch.batch_id]
+        system.store.update_job_status(job.job_id, status=JobStatus.FAILED.value)
+        for _, key in system.client.queue_lists().values():
+            system.raw.delete(key)
+
+        retried = jobs_module.retry_failed_job(job.job_id)
+
+        assert retried is not None
+        assert retried.duration_seconds == 600
+        assert system.estimate(batch) == (35, 35)
+
+    def test_only_the_latest_runs_of_each_length_are_kept(self, system: System) -> None:
+        """So that many short recordings do not push out what long ones told."""
+        system.worker()
+        system.transcribed(600, 600, *[10] * (3 * RECORDING_TIMES_KEPT))
+        kind = (Pipeline.TRANSCRIPTION.value, WAV)
+
+        runs = system.store.get_run_times([], [kind]).by_length[kind]
+
+        assert [run.audio_seconds for run in runs] == [
+            *[10] * RECORDING_TIMES_KEPT,
+            600,
+            600,
+        ]
+        assert system.estimate(system.recording(600)) == (35, 35)
+
+    def test_a_run_of_unknown_length_only_says_that_the_service_works(
+        self, system: System
+    ) -> None:
+        pipeline = Pipeline.TRANSCRIPTION.value
+        system.store.record_pipeline_failure(pipeline)
+
+        system.store.record_recording_time(pipeline, WAV, None, 4)
+
+        history = system.store.get_run_times([], [(pipeline, WAV)])
+        assert history.by_length[pipeline, WAV] == []
+        assert not history.failing
 
 
 class TestBatchStatusResponse:
