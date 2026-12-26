@@ -627,7 +627,7 @@ class TestFromRedis:
     ) -> None:
         """Recordings and documents on queues and workers of their own."""
         system.worker("default")
-        recordings = system.worker("low")
+        recordings = system.worker("recordings-low")
         system.ran(10)
         other = system.upload(
             mime=WAV, pipeline=Pipeline.TRANSCRIPTION, priority=Priority.LOW
@@ -650,14 +650,16 @@ class TestFromRedis:
     def test_unknown_work_queued_for_a_worker_of_other_queues_does_not_matter(
         self, system: System
     ) -> None:
-        """A recording that waits for a recordings worker, say."""
+        """A recording that waits for a recordings worker."""
         documents = system.worker("default")
-        system.worker("low")
+        system.worker("recordings-low")
         system.ran(10)
         batch = system.upload(2)
         # Busy, so that the other worker is the first to be free in the playing
         system.start(documents, system.jobs[batch.batch_id][0])
-        system.upload(mime=TIFF, pipeline=Pipeline.OCR, priority=Priority.LOW)
+        system.upload(mime=WAV, pipeline=Pipeline.TRANSCRIPTION, priority=Priority.LOW)
+        waiting = system.client.queue_lists()["recordings-low"][1]
+        assert system.raw.llen(waiting) == 1
 
         low, high = system.estimate(batch) or (0, 0)
 
