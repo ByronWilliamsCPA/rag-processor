@@ -915,6 +915,30 @@ def _minf_ticks(source: _Source, minf: _Box) -> int:
     return 0
 
 
+def _played_seconds(source: _Source, trak: _Box, movie_scale: int) -> float | None:
+    """Say how long one track plays, if it is a sound or video track.
+
+    Args:
+        source (_Source): The file.
+        trak (_Box): The track's box.
+        movie_scale (int): Ticks a second of the movie header, or 0 if unread.
+
+    Returns:
+        float | None: Seconds, or None.
+    """
+    track = _track(source, trak)
+    if track.handler not in _PLAYED_TRACKS or not track.scale:
+        return None
+    # A table cut off, or a header that says less than the samples do
+    apart = abs(track.declared - track.sampled)
+    if apart > max(track.declared, track.sampled) // 16:
+        source.floor_only = True
+    seconds = min(track.declared, track.sampled) / track.scale
+    if track.edited and movie_scale:
+        seconds = min(seconds, track.edited / movie_scale)
+    return seconds
+
+
 def _mp4(source: _Source, start: int) -> float | None:
     """Measure an MP4, M4A or QuickTime file: its longest sound or video track.
 
@@ -953,20 +977,8 @@ def _mp4(source: _Source, start: int) -> float | None:
             traks.append(box)
         elif box.kind == b"mvex":
             source.floor_only = True
-    longest: float | None = None
-    for trak in traks:
-        track = _track(source, trak)
-        if track.handler not in _PLAYED_TRACKS or not track.scale:
-            continue
-        # A table cut off, or a header that says less than the samples do
-        apart = abs(track.declared - track.sampled)
-        if apart > max(track.declared, track.sampled) // 16:
-            source.floor_only = True
-        seconds = min(track.declared, track.sampled) / track.scale
-        if track.edited and movie_scale:
-            seconds = min(seconds, track.edited / movie_scale)
-        longest = max(seconds, longest or 0.0)
-    return longest
+    lengths = [_played_seconds(source, trak, movie_scale) for trak in traks]
+    return max((length for length in lengths if length is not None), default=None)
 
 
 # --- MPEG audio (MP3) ---------------------------------------------------------
