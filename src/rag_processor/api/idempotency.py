@@ -40,11 +40,11 @@ IdempotencyKey = Annotated[
     ),
 ]
 
-# How long a key stays blocked if the process dies during the request. Longer than
-# a request takes: 100 PDFs that each run into the 10-second probe timeout, with no
-# other upload's PDFs ahead of them. A request that outlasts it leaves the key to
-# a later one (see _settle_claim).
+# How long a key stays blocked if the process dies during the request.
 RUNNING_SECONDS = 20 * 60
+# How often a running request renews its claim. A request has no upper bound on how
+# long it takes: its PDFs wait their turn behind those of other uploads.
+RENEW_SECONDS = RUNNING_SECONDS / 4
 # How long the response is kept for repeats.
 COMPLETED_SECONDS = 24 * 60 * 60
 
@@ -137,10 +137,12 @@ async def run_once(
     # keeps a second cancellation from stopping the update. The update runs in a
     # worker thread because the Redis client blocks.
     response: str | None = None
+    renewal = asyncio.create_task(_keep_claim(redis_key, claim))
     try:
         response = await work()
         return response
     finally:
+        renewal.cancel()
         update = asyncio.get_running_loop().run_in_executor(
             None, _settle_claim, redis_key, claim, response
         )
@@ -165,6 +167,44 @@ def _claim_key(redis_key: str, claim: _Claim) -> _Claim | None:
         if existing is not None:  # It can expire or be released in between.
             return _Claim.model_validate_json(str(existing))
     return None
+
+
+async def _keep_claim(redis_key: str, claim: _Claim) -> None:
+    """Renew a claim until cancelled, which its request does when it ends.
+
+    Args:
+        redis_key (str): Redis key of the claim.
+        claim (_Claim): Claim of the current request.
+    """
+    while True:
+        await asyncio.sleep(RENEW_SECONDS)
+        await asyncio.to_thread(_renew_claim, redis_key, claim)
+
+
+def _renew_claim(redis_key: str, claim: _Claim) -> None:
+    """Give a running claim its full time again, if the key still holds it.
+
+    Never raises: the request goes on, and the next renewal may get through.
+
+    Args:
+        redis_key (str): Redis key of the claim.
+        claim (_Claim): Claim of the current request.
+    """
+    running = claim.model_dump_json()
+
+    # #CRITICAL: Concurrency: a renewal can run late, after the claim was settled
+    # or taken over, and must not give a stored response the shorter time.
+    # #VERIFY: the value is compared under WATCH; test_idempotency.py.
+    def renew(pipe: Pipeline) -> None:
+        is_ours = pipe.get(redis_key) == running
+        pipe.multi()
+        if is_ours:
+            pipe.expire(redis_key, RUNNING_SECONDS)
+
+    try:
+        get_redis_client().transaction(renew, redis_key)
+    except (RedisError, OSError) as exc:
+        logger.warning("Could not renew the idempotency key", error=str(exc))
 
 
 def _settle_claim(redis_key: str, claim: _Claim, response: str | None) -> None:

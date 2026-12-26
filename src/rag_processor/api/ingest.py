@@ -555,9 +555,7 @@ async def _store_files(
             except _FileRejectedError as exc:
                 refusal = exc
         if refusal is not None:
-            rejected.append(
-                RejectedFile(filename=upload.filename, reason=str(refusal))
-            )
+            rejected.append(RejectedFile(filename=upload.filename, reason=str(refusal)))
             only_too_large = only_too_large and refusal.too_large
     return stored, rejected, only_too_large
 

@@ -14,6 +14,7 @@ from fastapi import status
 from fastapi.testclient import TestClient
 from redis.exceptions import ConnectionError as RedisConnectionError
 
+from rag_processor.api import idempotency
 from rag_processor.api.idempotency import run_once
 from rag_processor.auth.dependencies import get_current_user
 from rag_processor.auth.models import CloudflareUser
@@ -307,6 +308,99 @@ class TestExpiry:
         assert 0 < running[0] <= 20 * 60
         (key,) = key_redis.keys()
         assert 23 * 3600 < key_redis.ttl(key) <= 24 * 3600
+
+
+class TestRenewal:
+    """A running request keeps its key, however long it takes."""
+
+    @staticmethod
+    def _renewals(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+        """Renew all the time, and set an event after each renewal."""
+        monkeypatch.setattr(idempotency, "RENEW_SECONDS", 0.01)
+        loop = asyncio.get_running_loop()
+        renewed = asyncio.Event()
+        renew = idempotency._renew_claim
+
+        def renew_and_tell(redis_key: str, claim: idempotency._Claim) -> None:
+            renew(redis_key, claim)
+            loop.call_soon_threadsafe(renewed.set)
+
+        monkeypatch.setattr(idempotency, "_renew_claim", renew_and_tell)
+        return renewed
+
+    @pytest.mark.asyncio
+    async def test_a_running_request_keeps_its_claim(
+        self, key_redis: fakeredis.FakeRedis, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        renewed = self._renewals(monkeypatch)
+        left: list[int] = []
+
+        async def slow() -> str:
+            (key,) = key_redis.keys()
+            key_redis.expire(key, 5)
+            # One renewal may already be on its way; the one after it is not
+            for _ in range(2):
+                renewed.clear()
+                await asyncio.wait_for(renewed.wait(), timeout=5)
+            left.append(key_redis.ttl(key))
+            return "{}"
+
+        await run_once("user", "key", [], slow)
+
+        assert left[0] > 19 * 60
+        (key,) = key_redis.keys()
+        assert key_redis.ttl(key) > 23 * 3600
+
+    @pytest.mark.asyncio
+    async def test_renewal_ends_with_the_request(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        renewed = self._renewals(monkeypatch)
+
+        async def until_renewed() -> str:
+            await asyncio.wait_for(renewed.wait(), timeout=5)
+            return "{}"
+
+        await run_once("user", "key", [], until_renewed)
+        # One that was under way when the request ended may still report
+        await asyncio.sleep(0.05)
+        renewed.clear()
+        await asyncio.sleep(0.05)
+
+        assert not renewed.is_set()
+
+    @pytest.mark.parametrize(
+        "held",
+        [
+            None,
+            '{"owner":"other","fingerprint":"x","response":null}',
+            '{"owner":"mine","fingerprint":"x","response":"{}"}',
+        ],
+        ids=["released", "taken over", "settled"],
+    )
+    def test_only_our_running_claim_is_renewed(
+        self, key_redis: fakeredis.FakeRedis, held: str | None
+    ) -> None:
+        if held:
+            key_redis.set("claim", held, ex=5)
+
+        idempotency._renew_claim(
+            "claim", idempotency._Claim(owner="mine", fingerprint="x")
+        )
+
+        assert key_redis.get("claim") == held
+        assert key_redis.ttl("claim") == (5 if held else -2)
+
+    def test_a_failed_renewal_does_not_fail_the_request(
+        self, key_redis: fakeredis.FakeRedis
+    ) -> None:
+        claim = idempotency._Claim(owner="mine", fingerprint="x")
+        with patch.object(
+            key_redis, "transaction", side_effect=RedisConnectionError("down")
+        ) as transaction:
+            idempotency._renew_claim("claim", claim)
+
+        transaction.assert_called_once()
 
 
 class TestHeader:

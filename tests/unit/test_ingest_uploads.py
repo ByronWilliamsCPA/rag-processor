@@ -21,7 +21,6 @@ from fastapi import UploadFile, status
 from fastapi.testclient import TestClient
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
-from rag_processor.api import ingest as ingest_module
 from rag_processor.api.dependencies import get_file_router
 from rag_processor.api.ingest import ingest_files
 from rag_processor.auth.models import CloudflareUser
@@ -153,6 +152,22 @@ class _Signal:
 
     async def wait(self) -> None:
         await asyncio.wait_for(self._event.wait(), timeout=5)
+
+
+def _submissions(
+    executor: ThreadPoolExecutor, monkeypatch: pytest.MonkeyPatch
+) -> _Signal:
+    """Return a signal set when the executor is next handed work."""
+    submitted = _Signal()
+    submit = executor.submit
+
+    def submit_and_tell(*args: Any, **kwargs: Any) -> Any:
+        future = submit(*args, **kwargs)
+        submitted.set()
+        return future
+
+    monkeypatch.setattr(executor, "submit", submit_and_tell)
+    return submitted
 
 
 @pytest.fixture
@@ -722,9 +737,16 @@ class TestProbeThreads:
         router = FileRouter()
         # Start the process that probes are forked from, outside the measurement
         await _ingest(router, _pdf())
-        executor.submit(time.sleep, 4)
+        release = threading.Event()
+        executor.submit(release.wait, 30)
+        submitted = _submissions(executor, monkeypatch)
 
-        response = await _ingest(router, _pdf())
+        upload = asyncio.create_task(_ingest(router, _pdf()))
+        await submitted.wait()
+        # In the queue for longer than the probe's time limit
+        await asyncio.sleep(4)
+        release.set()
+        response = await upload
 
         [job] = response.jobs
         assert job.classification == FileClassification.BORN_DIGITAL_PDF
@@ -742,19 +764,9 @@ class TestProbeThreads:
         release = threading.Event()
         executor.submit(release.wait, 10)
         probed: list[str | None] = []
-        detected = _Signal()
-        detect = ingest_module._detect_allowed_type
-
-        def detect_and_tell(path: Path, filename: str) -> str:
-            mime_type = detect(path, filename)
-            detected.set()
-            return mime_type
-
-        monkeypatch.setattr(ingest_module, "_detect_allowed_type", detect_and_tell)
+        submitted = _submissions(executor, monkeypatch)
         task = asyncio.create_task(_ingest(_StubRouter(probed.append), _pdf()))
-        await detected.wait()
-        # Time to ask for a probe thread
-        await asyncio.sleep(0.05)
+        await submitted.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
