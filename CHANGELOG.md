@@ -177,6 +177,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deployments.
 - **worker**: a worker that was told to stop while it was writing a log line could carry on and take further jobs
   until it was killed. It now stops.
+- **ingest**: a WAV recording in G.722 or Yamaha ADPCM format that is longer than the limit is now refused at
+  upload. It could be read as half or a quarter of its length, and so be accepted.
 
 ### Security
 
