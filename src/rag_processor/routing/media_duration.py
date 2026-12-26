@@ -246,6 +246,33 @@ def _wav(source: _Source, start: int, *, rf64: bool) -> float | None:
         # The larger of the two sizes of a sample frame: the shorter reading.
         frame = max(block_align, channels * ((bits + 7) // 8))
         return chunks.audio_bytes / frame / rate if bits else None
+    return _compressed_wav(
+        chunks, tag=tag, bits=bits, channels=channels, rate=rate, byte_rate=byte_rate
+    )
+
+
+def _compressed_wav(
+    chunks: _WavChunks,
+    *,
+    tag: int,
+    bits: int,
+    channels: int,
+    rate: int,
+    byte_rate: int,
+) -> float | None:
+    """Measure the compressed audio of a WAV file.
+
+    Args:
+        chunks (_WavChunks): The parts of the file.
+        tag (int): Codec tag of the format chunk.
+        bits (int): Bits per sample.
+        channels (int): Channel count, not 0.
+        rate (int): Samples a second, not 0.
+        byte_rate (int): Bytes a second, or 0.
+
+    Returns:
+        float | None: Seconds, or None.
+    """
     # #ASSUME: Data Integrity: FFprobe takes the length of compressed audio from
     # the sample count in `fact`, or from the byte rate. Either may be wrong.
     # #VERIFY: the count is capped by what the data can hold, and nothing is
@@ -289,18 +316,35 @@ def _wav_chunks(source: _Source, start: int, *, rf64: bool) -> _WavChunks | None
         elif name == b"ds64" and rf64 and length >= 16:
             large_size = int.from_bytes(source.exactly(body + 8, 8), "little")
         elif name == b"data":
-            if length == 0xFFFFFFFF and large_size is not None:
-                length = large_size
-            present = max(0, source.size - body)
-            if length in _UNSET_SIZES:
-                # Written by a recorder that could not go back: it runs to the end.
-                audio.append(present)
+            length, unset = _data_length(length, large_size, source.size - body)
+            audio.append(length)
+            if unset:
                 break
-            audio.append(min(length, present))
         position = body + length + (length & 1)
     if format_chunk is None or not audio:
         return None
     return _WavChunks(format_chunk, min(audio), samples)
+
+
+def _data_length(declared: int, large_size: int | None, left: int) -> tuple[int, bool]:
+    """Work out how much audio a WAV `data` chunk holds.
+
+    Args:
+        declared (int): The size in the chunk header.
+        large_size (int | None): The 64-bit size of an RF64 file.
+        left (int): Bytes of the file after the header.
+
+    Returns:
+        tuple[int, bool]: Bytes of audio, and whether the size was never set, so
+            that the chunk runs to the end of the file.
+    """
+    if declared == 0xFFFFFFFF and large_size is not None:
+        declared = large_size
+    present = max(0, left)
+    if declared in _UNSET_SIZES:
+        # Written by a recorder that could not go back: it runs to the end.
+        return present, True
+    return min(declared, present), False
 
 
 # --- FLAC ---------------------------------------------------------------------
@@ -795,14 +839,29 @@ def _track(source: _Source, trak: _Box) -> _Track:
                 if child.kind == b"elst":
                     track = track._replace(edited=_edited_ticks(source, child))
         elif box.kind == b"mdia":
-            for child in _boxes(source, box.body, box.end):
-                if child.kind == b"mdhd":
-                    scale, declared = _timing(source, child)
-                    track = track._replace(scale=scale, declared=declared)
-                elif child.kind == b"hdlr":
-                    track = track._replace(handler=source.at(child.body + 8, 4))
-                elif child.kind == b"minf":
-                    track = track._replace(sampled=_minf_ticks(source, child))
+            track = _media(source, box, track)
+    return track
+
+
+def _media(source: _Source, mdia: _Box, track: _Track) -> _Track:
+    """Read the media headers of a track.
+
+    Args:
+        source (_Source): The file.
+        mdia (_Box): The `mdia` box.
+        track (_Track): What is known of the track so far.
+
+    Returns:
+        _Track: The track with its time scale, kind and sample time added.
+    """
+    for child in _boxes(source, mdia.body, mdia.end):
+        if child.kind == b"mdhd":
+            scale, declared = _timing(source, child)
+            track = track._replace(scale=scale, declared=declared)
+        elif child.kind == b"hdlr":
+            track = track._replace(handler=source.at(child.body + 8, 4))
+        elif child.kind == b"minf":
+            track = track._replace(sampled=_minf_ticks(source, child))
     return track
 
 
@@ -1024,8 +1083,9 @@ def _info_tag(data: bytes, first: _Frame) -> tuple[int, int]:
     """
     if first.layer != 3:
         return 0, 0
-    mpeg1 = first.stream[0] == 3
-    side = (17 if first.mono else 32) if mpeg1 else (9 if first.mono else 17)
+    # Size of the side information, which the tag follows: (stereo, mono).
+    sides = (32, 17) if first.stream[0] == 3 else (17, 9)
+    side = sides[first.mono]
     tag = data[4 + side : 4 + side + 16].ljust(16, b"\0")
     if tag[:4] in {b"Xing", b"Info"}:
         flags = int.from_bytes(tag[4:8], "big")
