@@ -434,6 +434,17 @@ def test_the_rounding_of_an_mp4_header_leaves_its_length_whole() -> None:
     assert _whole(media.movie(media.track(90, declared=90.04)))
 
 
+@pytest.mark.parametrize("fact", [90, 2_000_000_000], ids=["too low", "too high"])
+def test_a_compressed_wav_whose_figures_disagree_is_not_whole(fact: int) -> None:
+    # The sample count says 0.9 s, or months; the data holds 90 s.
+    assert not _whole(media.wav(90, tag=2, byte_rate=57, fact=fact))
+
+
+def test_the_padding_of_a_compressed_wav_leaves_its_length_whole() -> None:
+    # The sample count leaves out what fills up the last block.
+    assert _whole(media.wav(90, tag=2, byte_rate=57, fact=8950))
+
+
 def test_an_mp3_of_varying_bit_rate_without_a_count_is_only_a_floor() -> None:
     assert not _whole(media.mp3(30) + media.mp3(30, kbps=64))
 

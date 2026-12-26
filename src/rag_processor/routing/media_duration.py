@@ -296,11 +296,18 @@ def _wav(source: _Source, start: int, *, rf64: bool) -> float | None:
         frame = max(block_align, channels * ((bits + 7) // 8))
         return chunks.audio_bytes / frame / rate if bits else None
     return _compressed_wav(
-        chunks, tag=tag, bits=bits, channels=channels, rate=rate, byte_rate=byte_rate
+        source,
+        chunks,
+        tag=tag,
+        bits=bits,
+        channels=channels,
+        rate=rate,
+        byte_rate=byte_rate,
     )
 
 
 def _compressed_wav(
+    source: _Source,
     chunks: _WavChunks,
     *,
     tag: int,
@@ -312,6 +319,7 @@ def _compressed_wav(
     """Measure the compressed audio of a WAV file.
 
     Args:
+        source (_Source): The file.
         chunks (_WavChunks): The parts of the file.
         tag (int): Codec tag of the format chunk.
         bits (int): Bits per sample.
@@ -334,7 +342,14 @@ def _compressed_wav(
         held = chunks.audio_bytes * 2 / channels
     else:
         held = chunks.audio_bytes / byte_rate * rate if byte_rate else 0
-    return min(chunks.samples, held) / rate if held else None
+    if not held:
+        return None
+    # #EDGE: Data Integrity: the two differ by the padding of the last block and
+    # by the block headers. Far apart, one is wrong, and which cannot be told.
+    # #VERIFY: the shorter is then only a floor; test_media_duration.py.
+    apart = abs(chunks.samples - held)
+    source.floor_only = apart > max(chunks.samples, held) / 16 + rate
+    return min(chunks.samples, held) / rate
 
 
 def _wav_chunks(source: _Source, start: int, *, rf64: bool) -> _WavChunks | None:

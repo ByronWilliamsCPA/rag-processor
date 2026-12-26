@@ -158,8 +158,8 @@ differ enough for a line, a recording is compared only with runs of recordings f
 A recording has no known length, and so no estimate, if its headers do not give it (a WebM saved straight from a
 browser recorder, a FLAC without a sample count), if they give only a floor under it (an MP3 whose bit rate varies and
 that states no frame count, or whose header does not fit its size; a fragmented MP4; an MP4 whose media header and
-sample table disagree), or if it was uploaded before lengths were kept. Such a job also holds up the estimates of
-batches queued behind it.
+sample table disagree; a compressed WAV whose sample count and data disagree), or if it was uploaded before lengths
+were kept. Such a job also holds up the estimates of batches queued behind it.
 
 The run times say nothing about the load on a service. If it slows down, estimates lag until new runs are recorded.
 
