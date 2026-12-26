@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import signal
 import subprocess
@@ -16,6 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 from prometheus_client.parser import text_string_to_metric_families
 from redis.exceptions import ConnectionError as RedisConnectionError
+from rq import Queue
 from rq.exceptions import StopRequested
 from rq.timeouts import HorseMonitorTimeoutException
 
@@ -96,6 +98,28 @@ def _tell_to_stop(runner: worker.PipelineWorker) -> None:
     finally:
         for number, handler in zip(signals, handlers, strict=True):
             signal.signal(number, handler)
+
+
+class _StoppedWhileLogging(logging.Handler):
+    """Deliver a stop while a line is being written, as SIGTERM can.
+
+    Like the handlers in use, it reports whatever is raised inside `emit` as a
+    logging error and carries on, so the stop's exception goes no further.
+    """
+
+    def __init__(self, runner: worker.PipelineWorker, maintenance_run: int) -> None:
+        super().__init__()
+        self.runner = runner
+        self.maintenance_run = maintenance_run
+        self.runs = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if "cleaning registries" not in record.getMessage():
+            return
+        self.runs += 1
+        if self.runs == self.maintenance_run:
+            with suppress(Exception):
+                self.runner.request_stop(signal.SIGTERM, None)
 
 
 def _roll(text: fakeredis.FakeRedis) -> list[str]:
@@ -269,6 +293,39 @@ class TestSigningOnAndOff:
 
         assert len(still_missing) == 1
         assert not set(dead) & set(_roll(text))
+
+
+class TestAStopThatArrivesWhileLogging:
+    # RQ runs maintenance once before it first looks for a job, and again in the
+    # loop that waits for one.
+    @pytest.mark.parametrize("maintenance_run", [1, 2])
+    def test_the_worker_takes_no_more_jobs(
+        self, server: fakeredis.FakeServer, maintenance_run: int
+    ) -> None:
+        connection = fakeredis.FakeRedis(server=server)
+        queue = Queue("default", connection=connection)
+        queue.enqueue(print, "waiting")
+        runner = worker.PipelineWorker(
+            ["default"],
+            connection=connection,
+            on_roll=False,
+            maintenance_interval=-1,
+        )
+        runner.execute_job = MagicMock()
+        handler = _StoppedWhileLogging(runner, maintenance_run)
+        signals = (signal.SIGINT, signal.SIGTERM)
+        handlers = [signal.getsignal(number) for number in signals]
+        runner.log.addHandler(handler)
+        try:
+            runner.work(burst=True, logging_level="INFO")
+        finally:
+            runner.log.removeHandler(handler)
+            for number, previous in zip(signals, handlers, strict=True):
+                signal.signal(number, previous)
+
+        assert handler.runs >= maintenance_run
+        runner.execute_job.assert_not_called()
+        assert len(queue) == 1
 
 
 class TestTheMetric:

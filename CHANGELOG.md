@@ -175,6 +175,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resumes by itself.
 - **worker**: two long transcriptions no longer stop documents from being processed in the Docker Compose
   deployments.
+- **worker**: a worker that was told to stop while it was writing a log line could carry on and take further jobs
+  until it was killed. It now stops.
 
 ### Security
 

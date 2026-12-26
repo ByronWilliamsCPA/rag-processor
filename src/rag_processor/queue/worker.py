@@ -23,7 +23,7 @@ from redis.backoff import ExponentialBackoff
 from redis.exceptions import RedisError
 from redis.retry import Retry
 from rq import Worker, worker_registration
-from rq.exceptions import AbandonedJobError
+from rq.exceptions import AbandonedJobError, StopRequested
 
 from rag_processor.core.config import settings
 from rag_processor.core.pipeline_config import get_pipeline_config
@@ -217,17 +217,37 @@ class PipelineWorker(Worker):
         # carry on and take more jobs.
         # #VERIFY: tests/unit/test_roster.py; tests/e2e/test_worker_roll.py
         # stops real workers.
+        # #CRITICAL: Timing: an idle worker leaves by an exception raised wherever
+        # the signal lands. A log handler swallows it if that is while a line is
+        # being written, and RQ itself notes no request for an idle worker, so it
+        # would go on to take jobs until it is killed.
+        # #VERIFY: the request is noted here; tests/unit/test_roster.py
 
         Args:
             signum (int): The signal.
             frame (FrameType | None): Where it arrived, unused.
         """
         self._told_to_stop = True
+        self._stop_requested = True
         try:
             super().request_stop(signum, frame)
         finally:
             # An idle worker leaves the call above with StopRequested.
             self._sign_off()
+
+    def run_maintenance_tasks(self) -> None:
+        """Run RQ's maintenance, and stop here if a stop was lost during it.
+
+        RQ looks for a noted request before it first waits for a job, but not
+        when maintenance runs between two waits. Maintenance writes a line for
+        every queue, which is where a signal to an idle worker can land.
+
+        Raises:
+            StopRequested: If the worker has been told to stop.
+        """
+        super().run_maintenance_tasks()
+        if self._told_to_stop:
+            raise StopRequested
 
     def maintain_heartbeats(self, job: RQJob) -> None:
         """Report on a running job, without undoing a stop.
