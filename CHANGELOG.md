@@ -70,6 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process may use, from 2 to 8) on threads of their own, so the rest of the API no longer waits behind them. Uploaded
   files are released once they are on disk, before any is classified. A running upload now renews the claim on its
   `Idempotency-Key`, which a long wait could otherwise let expire.
+- **ingest**: a request that lost its `Idempotency-Key` claim, because Redis was out of reach for as long as the claim
+  lasts, no longer queues its files, which a repeat with the same key may be queueing too. It answers 503 and the client
+  sends the upload again. The claim is confirmed just before the batch is queued.
+- **ingest**: when Redis stored a new claim but its reply was lost, the key is released again, instead of answering 409
+  for 20 minutes to repeats of an upload that was never started.
 - **ingest**: every failure before the batch is queued, including a cancelled request, removes the files of that
   upload. A classifier error or a disconnect used to leave them on disk for good.
 - **ingest**: files are stored as `<job_id><extension>`. Long, non-ASCII or repeated names no longer fail with a 500;

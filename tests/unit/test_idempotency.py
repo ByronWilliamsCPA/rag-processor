@@ -14,15 +14,15 @@ from fastapi import status
 from fastapi.testclient import TestClient
 from redis.exceptions import ConnectionError as RedisConnectionError
 
-from rag_processor.api import idempotency
-from rag_processor.api.idempotency import run_once
+from rag_processor.api import idempotency, ingest
+from rag_processor.api.idempotency import confirm_claim, run_once
 from rag_processor.auth.dependencies import get_current_user
 from rag_processor.auth.models import CloudflareUser
 from rag_processor.core.config import Settings, settings
 from rag_processor.main import app, create_app
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
     from pathlib import Path
 
     from httpx import Response
@@ -259,15 +259,20 @@ class TestFailure:
         assert list(tmp_path.iterdir()) == []
 
     def test_response_that_cannot_be_stored_is_still_a_success(
-        self, client: TestClient, key_redis: fakeredis.FakeRedis
+        self, client: TestClient, enqueue: MagicMock, key_redis: fakeredis.FakeRedis
     ) -> None:
         """The batch is queued by then, so the client must not hear otherwise."""
-        with patch.object(
+        broken = patch.object(
             key_redis, "transaction", side_effect=RedisConnectionError("down")
-        ):
-            response = _upload(client, "key-1")
+        )
+        # Redis goes away once the batch is queued
+        enqueue.side_effect = lambda *_: broken.start()
+        response = _upload(client, "key-1")
+        broken.stop()
 
         assert response.status_code == status.HTTP_201_CREATED
+        (key,) = key_redis.keys()
+        assert '"response":null' in str(key_redis.get(key))
 
     def test_expired_claim_does_not_touch_its_successor(
         self,
@@ -401,6 +406,123 @@ class TestRenewal:
             idempotency._renew_claim("claim", claim)
 
         transaction.assert_called_once()
+
+
+class TestConfirm:
+    """Nothing is queued by a request that no longer holds its key."""
+
+    OTHER = '{"owner":"other","fingerprint":"x","response":null}'
+
+    @staticmethod
+    def _after_storing(meanwhile: Callable[[], object]) -> Any:
+        """Do something once the files are stored, before they are queued."""
+        store = ingest._store_files
+
+        async def store_and_wait(*args: Any) -> Any:
+            stored = await store(*args)
+            meanwhile()
+            return stored
+
+        return patch.object(ingest, "_store_files", store_and_wait)
+
+    def test_a_key_taken_over_queues_nothing(
+        self,
+        client: TestClient,
+        enqueue: MagicMock,
+        key_redis: fakeredis.FakeRedis,
+        tmp_path: Path,
+    ) -> None:
+        def take_over() -> None:
+            (key,) = key_redis.keys()
+            key_redis.set(key, self.OTHER, ex=60)
+
+        with self._after_storing(take_over):
+            response = _upload(client, "key-1")
+
+        assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        assert "did not queue anything" in response.json()["detail"]
+        enqueue.assert_not_called()
+        assert list(tmp_path.iterdir()) == []
+        (key,) = key_redis.keys()
+        assert key_redis.get(key) == self.OTHER
+
+    def test_an_expired_key_queues_nothing_and_stays_free(
+        self, client: TestClient, enqueue: MagicMock, key_redis: fakeredis.FakeRedis
+    ) -> None:
+        """Nobody holds it, and taking it back could not be done safely."""
+        with self._after_storing(key_redis.flushall):
+            response = _upload(client, "key-1")
+
+        assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        assert key_redis.keys() == []
+        enqueue.assert_not_called()
+        assert _upload(client, "key-1").status_code == status.HTTP_201_CREATED
+        enqueue.assert_called_once()
+
+    def test_redis_out_of_reach_queues_nothing(
+        self,
+        client: TestClient,
+        enqueue: MagicMock,
+        key_redis: fakeredis.FakeRedis,
+        tmp_path: Path,
+    ) -> None:
+        with patch.object(
+            idempotency, "_extend_claim", side_effect=RedisConnectionError("down")
+        ):
+            response = _upload(client, "key-1")
+
+        assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        enqueue.assert_not_called()
+        assert list(tmp_path.iterdir()) == []
+        assert key_redis.keys() == []
+
+    def test_a_claim_whose_reply_was_lost_is_released(
+        self, client: TestClient, enqueue: MagicMock, key_redis: fakeredis.FakeRedis
+    ) -> None:
+        claim_key = idempotency._claim_key
+
+        def claim_and_lose_the_reply(*args: Any) -> None:
+            claim_key(*args)
+            msg = "no reply"
+            raise RedisConnectionError(msg)
+
+        with patch.object(idempotency, "_claim_key", claim_and_lose_the_reply):
+            response = _upload(client, "key-1")
+
+        assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        assert key_redis.keys() == []
+        enqueue.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_the_claim_gets_its_full_time_again(
+        self, key_redis: fakeredis.FakeRedis
+    ) -> None:
+        left: list[int] = []
+
+        async def about_to_expire() -> str:
+            (key,) = key_redis.keys()
+            key_redis.expire(key, 5)
+            await confirm_claim()
+            left.append(key_redis.ttl(key))
+            return "{}"
+
+        await run_once("user", "key", [], about_to_expire)
+
+        assert left[0] > 19 * 60
+
+    @pytest.mark.asyncio
+    async def test_without_a_key_there_is_nothing_to_confirm(
+        self, key_redis: fakeredis.FakeRedis
+    ) -> None:
+        async def nothing() -> str:
+            return "{}"
+
+        # Also after a request that had one
+        await run_once("user", "key", [], nothing)
+        key_redis.flushall()
+        await confirm_claim()
+
+        assert key_redis.keys() == []
 
 
 class TestHeader:

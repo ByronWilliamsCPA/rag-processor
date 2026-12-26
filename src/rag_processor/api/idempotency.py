@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Annotated
 from uuid import uuid4
 
@@ -63,6 +64,17 @@ class _Claim(BaseModel):
     response: str | None = None
 
 
+# Said when the key cannot be read, so the upload is not queued.
+_UNAVAILABLE = (
+    "The service is not available right now, so the upload was not started. "
+    "Try again in a few minutes."
+)
+# The Redis key and claim of the request being handled, if it came with a key.
+_current: ContextVar[tuple[str, _Claim] | None] = ContextVar(
+    "idempotency_claim", default=None
+)
+
+
 def _digest(*parts: str) -> str:
     """Hash a list of strings unambiguously.
 
@@ -110,12 +122,11 @@ async def run_once(
         existing = await asyncio.to_thread(_claim_key, redis_key, claim)
     except (RedisError, OSError) as exc:
         logger.exception("Could not check the idempotency key")
+        # The claim may have been written although its reply was lost, and it
+        # would answer every repeat with 409 while nothing is running.
+        await asyncio.to_thread(_settle_claim, redis_key, claim, None)
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=(
-                "The service is not available right now, so the upload was not "
-                "started. Try again in a few minutes."
-            ),
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_UNAVAILABLE
         ) from exc
 
     if existing is not None:
@@ -138,15 +149,52 @@ async def run_once(
     # worker thread because the Redis client blocks.
     response: str | None = None
     renewal = asyncio.create_task(_keep_claim(redis_key, claim))
+    token = _current.set((redis_key, claim))
     try:
         response = await work()
         return response
     finally:
+        _current.reset(token)
         renewal.cancel()
         update = asyncio.get_running_loop().run_in_executor(
             None, _settle_claim, redis_key, claim, response
         )
         await asyncio.shield(update)
+
+
+async def confirm_claim() -> None:
+    """Make sure the request still holds its key, just before it creates anything.
+
+    A claim can expire while its request runs, if Redis is out of reach for long
+    enough, and a repeat can then take the key. Call this right before the step
+    that a repeat must not do as well. It gives the claim its full time again, so
+    no repeat can take the key during that step. It does nothing for a request
+    without a key.
+
+    Raises:
+        HTTPException: 503 if the request no longer holds the key, or Redis is not
+            available.
+    """
+    current = _current.get()
+    if current is None:
+        return
+    try:
+        held = await asyncio.to_thread(_extend_claim, *current)
+    except (RedisError, OSError) as exc:
+        logger.exception("Could not confirm the idempotency key")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_UNAVAILABLE
+        ) from exc
+    if not held:
+        logger.warning("The request no longer holds its idempotency key")
+        # Not 409: the web page reads that as "the first attempt is still running"
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "The service lost track of this upload, so it did not queue "
+                "anything. Send it again."
+            ),
+        )
 
 
 def _claim_key(redis_key: str, claim: _Claim) -> _Claim | None:
@@ -190,21 +238,39 @@ def _renew_claim(redis_key: str, claim: _Claim) -> None:
         redis_key (str): Redis key of the claim.
         claim (_Claim): Claim of the current request.
     """
-    running = claim.model_dump_json()
+    try:
+        _extend_claim(redis_key, claim)
+    except (RedisError, OSError) as exc:
+        logger.warning("Could not renew the idempotency key", error=str(exc))
 
-    # #CRITICAL: Concurrency: a renewal can run late, after the claim was settled
-    # or taken over, and must not give a stored response the shorter time.
-    # #VERIFY: the value is compared under WATCH; test_idempotency.py.
-    def renew(pipe: Pipeline) -> None:
+
+def _extend_claim(redis_key: str, claim: _Claim) -> bool:
+    """Give a running claim its full time again, if the key still holds it.
+
+    Args:
+        redis_key (str): Redis key of the claim.
+        claim (_Claim): Claim of the current request.
+
+    Returns:
+        bool: True if the key still held the claim.
+    """
+    running = claim.model_dump_json()
+    is_ours = False
+
+    # #CRITICAL: Concurrency: this can run late, after the claim was settled or
+    # taken over. It must not give a stored response the shorter time, nor take
+    # back a key that was released.
+    # #VERIFY: only an expiry is written, and the value is compared under WATCH;
+    # test_idempotency.py.
+    def extend(pipe: Pipeline) -> None:
+        nonlocal is_ours
         is_ours = pipe.get(redis_key) == running
         pipe.multi()
         if is_ours:
             pipe.expire(redis_key, RUNNING_SECONDS)
 
-    try:
-        get_redis_client().transaction(renew, redis_key)
-    except (RedisError, OSError) as exc:
-        logger.warning("Could not renew the idempotency key", error=str(exc))
+    get_redis_client().transaction(extend, redis_key)
+    return is_ours
 
 
 def _settle_claim(redis_key: str, claim: _Claim, response: str | None) -> None:
