@@ -109,7 +109,7 @@ worthwhile later.
 | S3 | P1 | Status page with live updates and polling | The M3 exit test, as a browser test | Done |
 | S4 | P1 | Report an upload that will not be processed | Its status is not "queued" | Done |
 | S5 | P2 | Fail jobs whose worker dies | A worker killed mid-job leaves a failed job | Done |
-| S6 | P2 | Expire old records and events | Records expire after 7 days; memory stays flat | Partly done: memory not measured |
+| S6 | P2 | Expire old records and events | Records expire after 7 days; memory stays flat | Done: 3 to 6 KB a file until it expires |
 | S7 | P1 | Never report a batch complete with files gone | Lost job records make it partial or failed | Done |
 | S8 | P2 | Close the gap between taking and claiming a job | A worker killed there leaves no job queued | Done |
 | S9 | P2 | Keep recordings from blocking documents | Two long recordings do not delay a document | Done |
@@ -177,7 +177,7 @@ Before the first real run (from reading the services' code, not from running the
 | O6 | P2 | Base-image findings (decision 6) | The image scan is green for reviewed reasons | Needs owner |
 | O7 | P2 | Released version and provenance | Same version; provenance green on release | Done |
 | O8 | P2 | `/metrics` and a dashboard | A dashboard shows queue depth and failure rate | Done |
-| O9 | P2 | Load test: 100 users, 1,000 files | [Targets](./tech-spec.md) met or noted | In progress: full run pending |
+| O9 | P2 | Load test: 100 users, 1,000 files | [Targets](./tech-spec.md) met or noted | Done: met at the specified rate; two missed under a burst |
 | O10 | P2 | User and troubleshooting guides | A new user gets a result in 15 minutes | Partly done: no user trial |
 | O11 | P2 | Whole-flow test in CI | Real Redis and worker, stand-in services | Done |
 | O12 | P3 | Send errors to Sentry | A planted error appears once, without personal data | Partly done: no real Sentry |
@@ -270,7 +270,7 @@ Python test files are in `tests/unit/`.
 | S9 | `tests/e2e/test_recordings.py`; run: two long recordings and a stand-in service in Compose |
 | S10 | `test_estimate.py`, `tests/e2e/test_estimate.py`, `estimate.test.ts`; runs: real workers, stand-in services |
 | S5, O14 | `test_worker.py`; runs: a killed worker, and a Redis stop |
-| S6, S7 | `test_job_lifecycle.py`, `test_retention.py`, `test_batch_expiry.py`; Redis memory not measured |
+| S6, S7 | `test_job_lifecycle.py`, `test_retention.py`, `test_batch_expiry.py`; Redis memory in [Load Testing](../guides/load-testing.md) |
 | H3 | `test_pipelines.py`, `test_batch_history.py`; run: retry after setting up a service |
 | H4, H9 | `test_pipelines.py`, `test_timeouts.py` |
 | R1, R3 | `test_batch_history.py`, `test_retry_history.py`, `tests/e2e` |
@@ -281,7 +281,7 @@ Python test files are in `tests/unit/`.
 | O7 | CI: SLSA Provenance after the release |
 | O8 | Run: the Grafana dashboard on the stack; `test_monitoring.py` |
 | O16, O17 | `test_monitoring.py`, `tests/e2e/test_worker_roll.py`, `monitoring/alerts.test.yml`; run: a full test disk, killed workers |
-| O9 | `scripts/load_test.py` (not run by CI), its `test_load_test.py`; full run pending |
+| O9 | `scripts/load_test.py` (not run by CI), its `test_load_test.py`; runs in [Load Testing](../guides/load-testing.md) |
 | O11 | CI: Pipeline End-to-End Test (`tests/e2e`) |
 | O15 | Run: backup, removal and restore as in the operations guide |
 

@@ -129,6 +129,8 @@ QUEUE_KEYS = tuple(
 )
 DOC_KEY = "load-doc-key"
 AUDIO_KEY = "load-audio-key"
+# Workers named this way are started to take no recordings.
+DOCUMENT_WORKER_PREFIX = "worker-documents-"
 
 
 # --- Files --------------------------------------------------------------------
@@ -845,6 +847,14 @@ def owns_port(pid: int, port: int) -> bool:
     return False
 
 
+def _worker_names(args: argparse.Namespace) -> list[str]:
+    """Name the workers of a run: those for all queues, then those for documents."""
+    return [
+        *(f"worker-{n}" for n in range(1, args.workers + 1)),
+        *(f"{DOCUMENT_WORKER_PREFIX}{n}" for n in range(1, args.document_workers + 1)),
+    ]
+
+
 @dataclass
 class System:
     """The running system under test.
@@ -1028,12 +1038,17 @@ def running_system(args: argparse.Namespace, root: Path) -> Generator[System]:
                 "PREPARE_AUDIO_API_KEY": AUDIO_KEY,
             }
             workers: list[Any] = []
-            for number in range(1, args.workers + 1):
+            for name in _worker_names(args):
+                documents_only = name.startswith(DOCUMENT_WORKER_PREFIX)
                 worker = Process(
-                    f"worker-{number}",
-                    ["-m", "rag_processor.queue.worker"],
+                    name,
+                    [
+                        "-m",
+                        "rag_processor.queue.worker",
+                        *(["--no-recordings"] if documents_only else []),
+                    ],
                     worker_env,
-                    root / f"worker-{number}.log",
+                    root / f"{name}.log",
                 )
                 workers.append(worker)
                 processes.append(worker)
@@ -2124,7 +2139,7 @@ def report(load: Load, sampler: Sampler, busy_before: float) -> str:
     drain = max(finished, default=load.last_upload) - load.last_upload
     # With jobs still waiting there is no drain time yet.
     drained = 0 < load.accepted <= len(finished)
-    workers = [f"worker-{n}" for n in range(1, args.workers + 1)]
+    workers = _worker_names(args)
     cpus = len(os.sched_getaffinity(0))
     other = [
         ("Files accepted / completed", f"{load.accepted} / {m.completed_jobs}"),
@@ -2183,7 +2198,8 @@ def report(load: Load, sampler: Sampler, busy_before: float) -> str:
     )
     settings = (
         f"{args.users} users, {args.files} files ({args.large_share:.0%} of them "
-        f"10 MB), {args.workers} worker(s), {args.processing_seconds} s processing "
+        f"10 MB), {args.workers} worker(s) and {args.document_workers} for "
+        f"documents only, {args.processing_seconds} s processing "
         f"per file, {min(args.ws_listeners, args.users)} users with a WebSocket "
         f"and {max(args.users - args.ws_listeners, 0)} without, "
         f"users start over {args.ramp_up:.0f} s, {args.users_per_address} user(s) "
@@ -2247,6 +2263,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="RQ workers for all queues (default %(default)s, as in compose)",
     )
     add(
+        "--document-workers",
+        type=int,
+        default=1,
+        help="RQ workers that take no recordings (default %(default)s, as in compose)",
+    )
+    add(
         "--processing-seconds",
         type=float,
         default=2.0,
@@ -2281,6 +2303,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     for name in ("users", "files", "workers", "files_per_upload", "users_per_address"):
         if getattr(args, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be at least 1")
+    if args.document_workers < 0:
+        parser.error("--document-workers must not be negative")
     if args.ws_listeners is None:
         args.ws_listeners = args.users
     if args.files < args.users:
