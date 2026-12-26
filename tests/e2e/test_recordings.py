@@ -211,10 +211,17 @@ def deployment(
                 wait_for("the workers to register", all_registered)
                 # A worker that waits for a job is handed it differently from one
                 # that looks for the next job, so let them all start to wait.
-                wait_for(
-                    "the workers to wait for jobs",
-                    lambda: client.info("clients")["blocked_clients"] >= len(processes) - 1,
-                )
+                # Counted in this database alone: the worker of the other tests
+                # keeps running beside these.
+                def all_waiting() -> bool:
+                    blocked = [
+                        one
+                        for one in client.client_list()
+                        if "b" in one["flags"] and int(one["db"]) == address.db
+                    ]
+                    return len(blocked) == len(processes) - 1
+
+                wait_for("the workers to wait for jobs", all_waiting)
             with httpx.Client(base_url=url, timeout=15, trust_env=False) as http:
                 yield Deployment(http, audio, processes)
         finally:
