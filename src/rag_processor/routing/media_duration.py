@@ -316,17 +316,16 @@ def _wav_chunks(source: _Source, start: int, *, rf64: bool) -> _WavChunks | None
         elif name == b"ds64" and rf64 and length >= 16:
             large_size = int.from_bytes(source.exactly(body + 8, 8), "little")
         elif name == b"data":
-            length, unset = _data_length(length, large_size, source.size - body)
+            # A size never set becomes the rest of the file, which ends the walk.
+            length = _data_length(length, large_size, source.size - body)
             audio.append(length)
-            if unset:
-                break
         position = body + length + (length & 1)
     if format_chunk is None or not audio:
         return None
     return _WavChunks(format_chunk, min(audio), samples)
 
 
-def _data_length(declared: int, large_size: int | None, left: int) -> tuple[int, bool]:
+def _data_length(declared: int, large_size: int | None, left: int) -> int:
     """Work out how much audio a WAV `data` chunk holds.
 
     Args:
@@ -335,16 +334,13 @@ def _data_length(declared: int, large_size: int | None, left: int) -> tuple[int,
         left (int): Bytes of the file after the header.
 
     Returns:
-        tuple[int, bool]: Bytes of audio, and whether the size was never set, so
-            that the chunk runs to the end of the file.
+        int: Bytes of audio that are in the file.
     """
     if declared == 0xFFFFFFFF and large_size is not None:
         declared = large_size
     present = max(0, left)
-    if declared in _UNSET_SIZES:
-        # Written by a recorder that could not go back: it runs to the end.
-        return present, True
-    return min(declared, present), False
+    # A recorder that could not go back leaves the size unset: it runs to the end.
+    return present if declared in _UNSET_SIZES else min(declared, present)
 
 
 # --- FLAC ---------------------------------------------------------------------
