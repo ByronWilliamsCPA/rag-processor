@@ -60,10 +60,14 @@ alone. To keep documents moving, run at least two workers, one of them with `--n
 
 - Take the new Compose files, or add a service of your own that runs `python -m rag_processor.queue.worker
   --no-recordings`. A deployment without it still processes recordings, which can still hold up documents.
+- Rebuild the images: use `docker compose up -d --build`. A plain `up` keeps an image that Compose already has. With
+  the production override, `worker-documents` then runs the old release, which does not know `--no-recordings`: it
+  exits and is restarted over and over, and no alert fires for a worker that never started.
 - Upgrade the gateway and the workers together. A new gateway puts recordings where old workers do not look. They wait
   until new workers run, and `RagProcessorQueueHasNoWorker` fires for the `recordings-*` queues meanwhile.
 - Jobs that are already queued stay where they are and are processed. Recordings among them are in `high`, `default`
-  or `low`, so `worker-documents` may take one of them.
+  or `low`, so `worker-documents` takes them too, and documents queued behind them wait as before until those
+  recordings have been taken. To avoid that, upgrade while no recording is waiting.
 - Before going back to an older release, wait until no recording is queued or running. An older release does not look
   in the `recordings-*` queues. A recording left there is not processed: a release that checks for jobs no worker
   claimed marks it failed (`not_started`) after some minutes, and it can be retried; an earlier one leaves it queued.
@@ -74,8 +78,8 @@ alone. To keep documents moving, run at least two workers, one of them with `--n
     'from rag_processor.queue.client import get_queue_client as c; print(c().get_queue_lengths())'
   ```
 
-  Then use `docker compose up -d --remove-orphans`, so that `worker-documents` is removed too. If recordings are left
-  behind, run a worker of the newer release until the queues are empty.
+  Then use `docker compose up -d --build --remove-orphans`, so that the older release is built and `worker-documents`
+  is removed. If recordings are left behind, run a worker of the newer release until the queues are empty.
 
 ### Noticing a worker that stops
 
