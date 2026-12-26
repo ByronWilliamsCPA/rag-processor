@@ -346,7 +346,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   service is unavailable.
 - **deploy**: the Compose workers run under Docker's init, so a worker stopped while still starting exits at once
   instead of being killed after the grace period.
-- **ci**: the SonarCloud scanner waits for the quality gate and fails on a red one, and the REUSE workflow fails if
+- **ci**: the SonarCloud scanner waits for the quality gate and fails on a red one (on pull requests and on `main`;
+  it does not run in the merge queue, where SonarCloud cannot report a gate), and the REUSE workflow fails if
   `LICENSES/MIT.txt` is missing.
 - **jobs**: uploads with many files are queued much faster, and batch progress no longer slows down badly when many
   workers finish files of one batch at once (1,000 files on a local Redis: queueing from about 3.6 s to 0.4 s).
