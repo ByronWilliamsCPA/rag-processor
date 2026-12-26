@@ -150,7 +150,7 @@ def test_a_worker_stopped_while_starting_does_not_become_a_lost_one() -> None:
         if "rag_processor.queue.worker" in str(service.get("command"))
     ]
 
-    assert len(workers) == 2
+    assert len(workers) == 3
     assert all(service.get("init") is True for service in workers)
 
 

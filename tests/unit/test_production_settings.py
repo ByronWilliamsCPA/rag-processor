@@ -14,6 +14,15 @@ from rag_processor.core.config import Settings, settings
 from rag_processor.main import create_app, validate_auth_settings
 
 _COMPOSE = Path(__file__).parents[2] / "docker-compose.prod.yml"
+# Every service of the base file that runs a worker. One that is missing from the
+# production file would keep the development settings and source mounts.
+_WORKERS = [
+    name
+    for name, service in yaml.safe_load(
+        _COMPOSE.with_name("docker-compose.yml").read_text(encoding="utf-8")
+    )["services"].items()
+    if "rag_processor.queue.worker" in str(service.get("command"))
+]
 
 # What the operator has to provide.
 _REQUIRED = {
@@ -65,18 +74,31 @@ def production(monkeypatch: pytest.MonkeyPatch) -> Settings:
     return configured
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("service", ["app", "worker", "worker-priority"])
-def test_error_reports_are_filed_as_production(service: str) -> None:
-    """Sentry's environment defaults to this setting, in workers too."""
+def _production_services() -> dict[str, Any]:
     compose: dict[str, Any] = yaml.load(
         _COMPOSE.read_text(encoding="utf-8"),
         Loader=_ComposeLoader,  # noqa: S506
     )
+    return compose["services"]
 
-    environment = compose["services"][service]["environment"]
+
+@pytest.mark.unit
+@pytest.mark.parametrize("service", ["app", *_WORKERS])
+def test_error_reports_are_filed_as_production(service: str) -> None:
+    """Sentry's environment defaults to this setting, in workers too."""
+    environment = _production_services()[service]["environment"]
 
     assert environment["RAG_PROCESSOR_ENVIRONMENT"] == "production"
+
+
+@pytest.mark.unit
+def test_every_worker_gets_the_production_overrides() -> None:
+    services = _production_services()
+
+    assert "worker-documents" in _WORKERS
+    for name in _WORKERS:
+        assert services[name] == services["worker"], name
+        assert not [v for v in services[name]["volumes"] if v.startswith(".")]
 
 
 @pytest.mark.unit

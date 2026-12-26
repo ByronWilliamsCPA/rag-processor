@@ -9,6 +9,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import fakeredis
+import pytest
 from rq import Queue
 
 from rag_processor.models.batch import Batch, BatchStatus
@@ -21,11 +22,14 @@ from rag_processor.models.job import (
 )
 from rag_processor.pipelines.outcome import PipelineResult
 from rag_processor.queue.client import (
+    ALL_QUEUES,
     PRIORITY_QUEUE_MAP,
     QUEUE_DEFAULT,
     QUEUE_HIGH,
     QUEUE_LOW,
     QueueClient,
+    queue_name,
+    queues_for,
 )
 from rag_processor.queue.redis_store import (
     BATCH_JOBS_KEY_PREFIX,
@@ -305,10 +309,49 @@ class TestQueueClient:
         self.client = QueueClient(redis_client=self.fake_redis)
 
     def test_queue_creation(self) -> None:
-        """Test that priority queues are created."""
-        assert QUEUE_HIGH in self.client._queues
-        assert QUEUE_DEFAULT in self.client._queues
-        assert QUEUE_LOW in self.client._queues
+        """Test that the queues of documents and recordings are created."""
+        assert set(self.client._queues) == set(ALL_QUEUES)
+        assert set(ALL_QUEUES) == {
+            "high",
+            "default",
+            "low",
+            "recordings-high",
+            "recordings-default",
+            "recordings-low",
+        }
+
+    @pytest.mark.parametrize(
+        ("priority", "recording", "name"),
+        [
+            (Priority.HIGH, False, "high"),
+            (Priority.NORMAL, False, "default"),
+            (Priority.LOW, False, "low"),
+            (Priority.HIGH, True, "recordings-high"),
+            (Priority.NORMAL, True, "recordings-default"),
+            (Priority.LOW, True, "recordings-low"),
+        ],
+    )
+    def test_each_priority_and_kind_has_a_queue(
+        self, priority: Priority, recording: bool, name: str
+    ) -> None:
+        assert queue_name(priority, recording=recording) == name
+        assert self.client.get_queue(priority, recording=recording).name == name
+        job = self.client.enqueue(
+            _dummy_task, 1, priority=priority, recording=recording
+        )
+        assert job.origin == name
+
+    def test_the_worker_takes_by_priority_then_documents_first(self) -> None:
+        """Priority comes first, so a high recording beats a normal document."""
+        assert queues_for() == [
+            "high",
+            "recordings-high",
+            "default",
+            "recordings-default",
+            "low",
+            "recordings-low",
+        ]
+        assert queues_for(["low", "default"], recordings=False) == ["default", "low"]
 
     def test_get_queue_by_priority(self) -> None:
         """Test getting queue by priority."""
@@ -328,9 +371,7 @@ class TestQueueClient:
         """Test getting queue lengths when empty."""
         lengths = self.client.get_queue_lengths()
 
-        assert QUEUE_HIGH in lengths
-        assert QUEUE_DEFAULT in lengths
-        assert QUEUE_LOW in lengths
+        assert set(lengths) == set(ALL_QUEUES)
         assert all(length == 0 for length in lengths.values())
 
     def test_priority_queue_mapping(self) -> None:
@@ -845,10 +886,10 @@ class TestQueueClientExtended:
     def test_clear_all_queues(self) -> None:
         """Clearing empties every queue and returns the total removed."""
         # Queue.empty() runs a Lua script, which fakeredis does not support.
-        with patch("rq.Queue.empty", side_effect=[2, 0, 1]) as mock_empty:
-            assert self.client.clear_all_queues() == 3
+        with patch("rq.Queue.empty", side_effect=[2, 0, 1, 0, 0, 4]) as mock_empty:
+            assert self.client.clear_all_queues() == 7
 
-        assert mock_empty.call_count == 3
+        assert mock_empty.call_count == len(ALL_QUEUES)
 
     def test_ping_failure(self) -> None:
         """Test ping when Redis is unavailable."""

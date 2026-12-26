@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, cast
 from redis.exceptions import RedisError
 
 from rag_processor.core.redis import get_redis_client
-from rag_processor.queue.client import QUEUE_DEFAULT, QUEUE_HIGH, QUEUE_LOW
+from rag_processor.queue.client import ALL_QUEUES
 from rag_processor.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -47,7 +47,7 @@ WORKER_ALIVE_SECONDS = 90
 # reported.
 REPORT_AFTER_SECONDS = 300
 
-_QUEUE_NAMES = frozenset({QUEUE_HIGH, QUEUE_DEFAULT, QUEUE_LOW})
+_QUEUE_NAMES = frozenset(ALL_QUEUES)
 
 
 @dataclass(frozen=True)

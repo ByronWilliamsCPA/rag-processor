@@ -173,6 +173,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **frontend**: opening many batch panels no longer makes the page exceed the server's request limit. The panels
   share one request pace, and after a "too many requests" answer the page waits as asked (at most 5 minutes) and
   resumes by itself.
+- **worker**: two long transcriptions no longer stop documents from being processed in the Docker Compose
+  deployments.
+- **worker**: a worker that was told to stop while it was writing a log line could carry on and take further jobs
+  until it was killed. It now stops.
 
 ### Security
 
@@ -297,6 +301,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   transcription service accepts (4 hours by default, `PREPARE_AUDIO_MAX_DURATION_HOURS`) is now refused at upload,
   with its length and the limit named. A recording whose length cannot be read is accepted and checked by the
   service. This applies while processing is on.
+- **deploy**: a `worker-documents` service (`DOCUMENT_WORKER_REPLICAS`, default 1) that never takes recordings, and
+  a `--no-recordings` option for the worker.
 
 ### Changed
 
@@ -365,6 +371,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accepted.
 - **config**: if your Prepare-Audio accepts recordings longer than 4 hours, set `PREPARE_AUDIO_MAX_DURATION_HOURS`
   to match when you upgrade, or the gateway refuses them.
+- **queue**: recordings wait in their own queues (`recordings-high`, `recordings-default`, `recordings-low`). Within
+  one priority, documents are now processed before recordings instead of in order of arrival. `--queues` still names
+  priorities and includes their recordings.
+- **deploy**: when upgrading, rebuild the images and upgrade the gateway and workers together. Recordings already
+  queued can delay documents until they have been taken. Before going back to an older release, let the recording
+  queues empty.
 
 ### Removed
 

@@ -53,7 +53,8 @@ flowchart LR
    pdfplumber (`classifier.py`), and maps the class to a target pipeline (`router.py`): scanned PDF and image to OCR,
    born-digital PDF and other documents to document processing, audio and video to transcription, unknown to none.
 4. If `enqueue_enabled` is true (off by default, on in the Compose files), the batch and jobs are saved to Redis and
-   enqueued on RQ. Otherwise the upload returns with `tracked: false` and nothing processes the files.
+   enqueued on RQ, recordings in queues of their own so that a worker can leave them alone and keep documents moving.
+   Otherwise the upload returns with `tracked: false` and nothing processes the files.
 5. An RQ worker (`queue/`) sends the file to the service that `config/pipelines.yaml` names for its pipeline
    (`pipelines/`), stores what comes back under `{result_dir}/{trace_id}/`, and only then marks the job completed. A
    failure is recorded on the job with an error code.

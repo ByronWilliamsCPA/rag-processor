@@ -116,7 +116,17 @@ TOKEN_SECONDS = 24 * 60 * 60
 FINISHED_BATCH = frozenset({"completed", "partial", "failed"})
 FINISHED_JOB = frozenset({"completed", "failed"})
 STATUS_EVENTS = frozenset({"job_processing", "job_completed", "job_failed"})
-QUEUE_KEYS = ("rq:queue:high", "rq:queue:default", "rq:queue:low")
+QUEUE_KEYS = tuple(
+    f"rq:queue:{name}"
+    for name in (
+        "high",
+        "default",
+        "low",
+        "recordings-high",
+        "recordings-default",
+        "recordings-low",
+    )
+)
 DOC_KEY = "load-doc-key"
 AUDIO_KEY = "load-audio-key"
 

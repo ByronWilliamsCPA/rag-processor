@@ -72,8 +72,9 @@ services:
           cpus: '1.0'
           memory: 512M
 
-  # The worker that takes high priority jobs only needs the same overrides.
+  # The other worker services need the same overrides.
   worker-priority: *worker
+  worker-documents: *worker
 
   redis:
     # Internal only in production.

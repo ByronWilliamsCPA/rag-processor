@@ -157,8 +157,8 @@ class Job(BaseModel):
             `settings.result_dir`. Set once the job is completed.
         warnings (list[JobWarning]): What a completed job's result is missing.
         retry_count (int): Number of retry attempts.
-        previous_attempts (list[JobAttempt]): Runs before this one, oldest first.
         max_retries (int): Maximum retry attempts allowed.
+        previous_attempts (list[JobAttempt]): Runs before this one, oldest first.
         created_at (datetime): When the job was created.
         updated_at (datetime): When the job was last updated.
         started_at (datetime | None): When processing started.
@@ -211,6 +211,11 @@ class Job(BaseModel):
     completed_at: datetime | None = Field(
         default=None, description="Processing completion time"
     )
+
+    @property
+    def is_recording(self) -> bool:
+        """Whether the file is transcribed, which can occupy a worker for hours."""
+        return self.routed_to == Pipeline.TRANSCRIPTION
 
     def mark_processing(self) -> None:
         """Mark job as processing.

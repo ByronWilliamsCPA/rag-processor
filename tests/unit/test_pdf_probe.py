@@ -321,11 +321,11 @@ class TestChildProcess:
             probe_pdf(path, max_pages=3, timeout_seconds=30, memory_mb=1024)
 
     def test_slow_pdf_is_killed(self, tmp_path: Path) -> None:
-        """A 2 KB file must not occupy a worker for ten seconds."""
+        """A file of a few KB must not occupy a worker for half a minute."""
         # The first probe also starts the fork server, which is not timed here.
         warm_up = self._store(tmp_path, samples.text_pdf())
         probe_pdf(warm_up, max_pages=1, timeout_seconds=30, memory_mb=1024)
-        path = self._store(tmp_path, samples.slow_pdf())
+        path = self._store(tmp_path, samples.slow_pdf(samples.OUTLASTS_A_TIME_LIMIT))
 
         started = time.monotonic()
         with pytest.raises(UnreadablePdfError, match="too complex"):
@@ -340,7 +340,7 @@ class TestChildProcess:
     ) -> None:
         """Several probes at once must not get the service itself killed."""
         path = tmp_path / "slow.pdf"
-        path.write_bytes(samples.slow_pdf())
+        path.write_bytes(samples.slow_pdf(samples.OUTLASTS_A_TIME_LIMIT))
 
         def probe() -> None:
             with pytest.raises(UnreadablePdfError):
@@ -373,7 +373,7 @@ class TestRouting:
     def test_classifier_applies_the_time_limit(self, tmp_path: Path) -> None:
         """A PDF that hits the limit is refused with a reason."""
         path = tmp_path / "slow.pdf"
-        path.write_bytes(samples.slow_pdf())
+        path.write_bytes(samples.slow_pdf(samples.OUTLASTS_A_TIME_LIMIT))
 
         result = FileClassifier(pdf_timeout_seconds=1).classify_from_path(path)
 

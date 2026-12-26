@@ -114,6 +114,7 @@ def _queue_job(client: QueueClient, job: Job, pipeline: Pipeline | None = None) 
         process_job_task,
         str(job.job_id),
         priority=job.priority,
+        recording=job.is_recording,
         job_timeout=_job_timeout(job),
         job_id=run_id(job.job_id, job.trace_id),
         pipeline=pipeline,
@@ -141,6 +142,7 @@ def enqueue_job(job: Job) -> str:
         process_job_task,
         str(job.job_id),
         priority=job.priority,
+        recording=job.is_recording,
         job_timeout=_job_timeout(job),
     )
 
@@ -170,7 +172,7 @@ def enqueue_batch_jobs(batch: Batch, jobs: list[Job]) -> list[str]:
         jobs (list[Job]): Jobs to enqueue.
 
     Returns:
-        list[str]: List of RQ job IDs.
+        list[str]: List of RQ job IDs, documents before recordings.
 
     Raises:
         Exception: Re-raises any enqueue failure after rolling back.
@@ -182,7 +184,15 @@ def enqueue_batch_jobs(batch: Batch, jobs: list[Job]) -> list[str]:
     def queue_all(pipeline: Pipeline) -> None:
         # A failure part way keeps what was made, so a rollback knows how far
         # this got.
-        rq_jobs.extend(_queue_job(client, job, pipeline) for job in jobs)
+        # #CRITICAL: Timing: Redis hands a worker that is waiting the entry this
+        # transaction adds first, not the one from the queue it names first. So
+        # documents are added first, or an idle worker would start a recording
+        # and leave a document of the same upload behind it.
+        # #VERIFY: tests/e2e/test_recordings.py, with a worker that waits.
+        rq_jobs.extend(
+            _queue_job(client, job, pipeline)
+            for job in sorted(jobs, key=lambda job: job.is_recording)
+        )
 
     try:
         # Announced before anything is stored, so that no announcement can arrive

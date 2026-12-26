@@ -6,7 +6,10 @@ out a short Redis outage, and reports a job at once when its process is killed o
 another worker finds it abandoned. It keeps itself on the roll of workers, so
 that one which stops without being told to is noticed (`queue/roster.py`).
 
-Several workers can run side by side. Each takes one job at a time.
+Several workers can run side by side. Each takes one job at a time. A worker
+serves documents and recordings of all priorities unless told otherwise: as a
+transcription can take hours, keep at least one worker with `--no-recordings`,
+so that recordings cannot occupy them all.
 """
 
 from __future__ import annotations
@@ -14,25 +17,20 @@ from __future__ import annotations
 import argparse
 import os
 import socket
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from redis.backoff import ExponentialBackoff
 from redis.exceptions import RedisError
 from redis.retry import Retry
 from rq import Worker, worker_registration
-from rq.exceptions import AbandonedJobError
+from rq.exceptions import AbandonedJobError, StopRequested
 
 from rag_processor.core.config import settings
 from rag_processor.core.pipeline_config import get_pipeline_config
 from rag_processor.core.redis import get_redis_client
 from rag_processor.core.sentry import init_sentry, redacting
 from rag_processor.queue import roster
-from rag_processor.queue.client import (
-    QUEUE_DEFAULT,
-    QUEUE_HIGH,
-    QUEUE_LOW,
-    parse_run_id,
-)
+from rag_processor.queue.client import PRIORITY_QUEUES, parse_run_id, queues_for
 from rag_processor.queue.jobs import fail_lost_job
 from rag_processor.queue.redis_store import get_redis_store
 from rag_processor.utils.logging import get_logger, setup_logging
@@ -46,9 +44,6 @@ if TYPE_CHECKING:
     from rq.queue import Queue
 
 logger = get_logger(__name__)
-
-# In the order a worker takes jobs from them.
-ALL_QUEUES = (QUEUE_HIGH, QUEUE_DEFAULT, QUEUE_LOW)
 
 # A Redis command is retried up to this many times, the pause doubling up to
 # five seconds: about REDIS_OUTAGE_SECONDS in all, which covers a Redis restart.
@@ -222,17 +217,37 @@ class PipelineWorker(Worker):
         # carry on and take more jobs.
         # #VERIFY: tests/unit/test_roster.py; tests/e2e/test_worker_roll.py
         # stops real workers.
+        # #CRITICAL: Timing: an idle worker leaves by an exception raised wherever
+        # the signal lands. A log handler swallows it if that is while a line is
+        # being written, and RQ itself notes no request for an idle worker, so it
+        # would go on to take jobs until it is killed.
+        # #VERIFY: the request is noted here; tests/unit/test_roster.py
 
         Args:
             signum (int): The signal.
             frame (FrameType | None): Where it arrived, unused.
         """
         self._told_to_stop = True
+        self._stop_requested = True
         try:
             super().request_stop(signum, frame)
         finally:
             # An idle worker leaves the call above with StopRequested.
             self._sign_off()
+
+    def run_maintenance_tasks(self) -> None:
+        """Run RQ's maintenance, and stop here if a stop was lost during it.
+
+        RQ looks for a noted request before it first waits for a job, but not
+        when maintenance runs between two waits. Maintenance writes a line for
+        every queue, which is where a signal to an idle worker can land.
+
+        Raises:
+            StopRequested: If the worker has been told to stop.
+        """
+        super().run_maintenance_tasks()
+        if self._told_to_stop:
+            raise StopRequested
 
     def maintain_heartbeats(self, job: RQJob) -> None:
         """Report on a running job, without undoing a stop.
@@ -345,9 +360,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--queues",
         nargs="+",
-        choices=ALL_QUEUES,
-        default=list(ALL_QUEUES),
-        help="queues to take jobs from (default: all, highest priority first)",
+        choices=PRIORITY_QUEUES,
+        default=list(PRIORITY_QUEUES),
+        help="priorities to take jobs of (default: all, highest first)",
+    )
+    parser.add_argument(
+        "--no-recordings",
+        action="store_true",
+        help="leave recordings to other workers, so that they never keep this one busy",
     )
     args = parser.parse_args(argv)
 
@@ -368,7 +388,10 @@ def main(argv: list[str] | None = None) -> None:
     _retry_redis_commands()
     worker = PipelineWorker(
         # Highest priority first, whatever order they were named in.
-        [name for name in ALL_QUEUES if name in args.queues],
+        queues_for(
+            cast("list[str]", args.queues),
+            recordings=not cast("bool", args.no_recordings),
+        ),
         # RQ stores pickled bytes, so responses must not be decoded.
         connection=get_redis_client(decode_responses=False),
         work_horse_killed_handler=on_work_horse_killed,

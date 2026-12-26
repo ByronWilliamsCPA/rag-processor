@@ -293,6 +293,11 @@ def text_pdf() -> bytes:
     return pdf(pdf_text("The quick brown fox jumps over the lazy dog. " * 3))
 
 
+# Far more than can be parsed in the few seconds that a test of a time limit
+# allows, on any machine: the parser has been made faster before.
+OUTLASTS_A_TIME_LIMIT = 400_000
+
+
 def slow_pdf(operators: int = 40_000) -> bytes:
     """Return a tiny PDF that takes many seconds and much memory to parse."""
     return pdf(b"BT /F1 8 Tf 20 700 Td " + b"(abcdefghij) Tj " * operators + b"ET")

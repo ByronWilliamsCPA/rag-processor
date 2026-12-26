@@ -130,6 +130,39 @@ class TestEnqueueBatchJobsRollback:
         assert self.store.get_job(job.job_id) is not None
 
 
+class TestEnqueueOneJob:
+    """enqueue_job routes by kind like enqueue_batch_jobs."""
+
+    @pytest.mark.parametrize(
+        ("routed_to", "queue"),
+        [
+            (Pipeline.DOC_PROCESSING, "default"),
+            (Pipeline.TRANSCRIPTION, "recordings-default"),
+        ],
+    )
+    def test_a_recording_goes_to_a_queue_for_recordings(
+        self, routed_to: Pipeline, queue: str
+    ) -> None:
+        from rag_processor.queue.client import QueueClient
+        from rag_processor.queue.jobs import enqueue_job
+
+        server = fakeredis.FakeServer()
+        client = QueueClient(redis_client=fakeredis.FakeRedis(server=server))
+        store = RedisStore(
+            redis_client=fakeredis.FakeRedis(server=server, decode_responses=True)
+        )
+        job = _job(uuid4()).model_copy(update={"routed_to": routed_to})
+
+        with (
+            patch("rag_processor.queue.jobs.get_redis_store", return_value=store),
+            patch("rag_processor.queue.jobs.get_queue_client", return_value=client),
+        ):
+            enqueue_job(job)
+
+        lengths = client.get_queue_lengths()
+        assert {name for name, length in lengths.items() if length} == {queue}
+
+
 class TestProcessJobTaskFailure:
     """process_job_task must record pipeline failures against the job/batch."""
 

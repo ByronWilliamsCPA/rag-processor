@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import signal
 import subprocess
@@ -16,6 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 from prometheus_client.parser import text_string_to_metric_families
 from redis.exceptions import ConnectionError as RedisConnectionError
+from rq import Queue
 from rq.exceptions import StopRequested
 from rq.timeouts import HorseMonitorTimeoutException
 
@@ -24,12 +26,18 @@ from rag_processor.core.config import settings
 from rag_processor.core.sentry import _log_summary
 from rag_processor.main import create_app
 from rag_processor.queue import roster, worker
+from rag_processor.queue.client import queues_for
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-GENERAL = ["high", "default", "low"]
-PRIORITY = ["high"]
+# The lists that `worker`, `worker --queues high` and `worker --no-recordings` get
+GENERAL = queues_for()
+PRIORITY = queues_for(["high"])
+DOCUMENTS = queues_for(recordings=False)
+
+# As they are written on the roll
+G, P, D = (",".join(queues) for queues in (GENERAL, PRIORITY, DOCUMENTS))
 
 
 @pytest.fixture
@@ -92,6 +100,34 @@ def _tell_to_stop(runner: worker.PipelineWorker) -> None:
             signal.signal(number, handler)
 
 
+class _StoppedWhileLogging(logging.Handler):
+    """Deliver a stop while a line is being written, as SIGTERM can.
+
+    Like the handlers in use, it reports whatever is raised inside `emit` as a
+    logging error and carries on, so the stop's exception goes no further.
+    """
+
+    def __init__(
+        self,
+        runner: worker.PipelineWorker,
+        occurrence: int,
+        line: str = "cleaning registries",
+    ) -> None:
+        super().__init__()
+        self.runner = runner
+        self.occurrence = occurrence
+        self.line = line
+        self.runs = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self.line not in record.getMessage():
+            return
+        self.runs += 1
+        if self.runs == self.occurrence:
+            with suppress(Exception):
+                self.runner.request_stop(signal.SIGTERM, None)
+
+
 def _roll(text: fakeredis.FakeRedis) -> list[str]:
     return text.zrange(roster.ROSTER_KEY, 0, -1)
 
@@ -117,7 +153,7 @@ class TestSigningOnAndOff:
         _start(server, "box", GENERAL)
         _start(server, "fast", PRIORITY)
 
-        assert sorted(_roll(text)) == ["high,default,low@box:1", "high@fast:1"]
+        assert sorted(_roll(text)) == [f"{G}@box:1", f"{P}@fast:1"]
         # Not a key that can expire: that would forget the lost worker.
         assert text.ttl(roster.ROSTER_KEY) == -1
 
@@ -150,7 +186,7 @@ class TestSigningOnAndOff:
             runner.heartbeat(90, pipeline=pipe)
             _tell_to_stop(runner)
             pipe.execute()
-        assert _roll(text) == ["high,default,low@box:1"]
+        assert _roll(text) == [f"{G}@box:1"]
 
         runner.heartbeat()
 
@@ -220,11 +256,11 @@ class TestSigningOnAndOff:
         self, server: fakeredis.FakeServer, text: fakeredis.FakeRedis
     ) -> None:
         _start(server, "box", GENERAL)
-        _fall_silent(text, "high,default,low@box:1")
+        _fall_silent(text, f"{G}@box:1")
 
         _start(server, "box", GENERAL)
 
-        assert _roll(text) == ["high,default,low@box:1"]
+        assert _roll(text) == [f"{G}@box:1"]
         assert time.time() - text.zscore(roster.ROSTER_KEY, _roll(text)[0]) < 60
 
     def test_a_restarted_process_replaces_its_dead_predecessor(
@@ -235,18 +271,16 @@ class TestSigningOnAndOff:
         finished.wait()
         dead = finished.pid
         kept = [
-            f"high,default,low@box:{os.getppid()}",  # still running
-            f"high@box:{dead}",  # other queues
-            f"high,default,low@other:{dead}",  # another machine
+            f"{G}@box:{os.getppid()}",  # still running
+            f"{P}@box:{dead}",  # other queues
+            f"{G}@other:{dead}",  # another machine
         ]
-        for entry in [f"high,default,low@box:{dead}", *kept]:
+        for entry in [f"{G}@box:{dead}", *kept]:
             text.zadd(roster.ROSTER_KEY, {entry: time.time()})
 
         _start(server, "box", GENERAL, pid=os.getpid())
 
-        assert sorted(_roll(text)) == sorted(
-            [*kept, f"high,default,low@box:{os.getpid()}"]
-        )
+        assert sorted(_roll(text)) == sorted([*kept, f"{G}@box:{os.getpid()}"])
 
     def test_one_new_process_replaces_only_one_of_two_dead_ones(
         self, server: fakeredis.FakeServer, text: fakeredis.FakeRedis
@@ -255,7 +289,7 @@ class TestSigningOnAndOff:
         for _ in range(2):
             finished = subprocess.Popen([sys.executable, "-c", ""])
             finished.wait()
-            dead.append(f"high,default,low@box:{finished.pid}")
+            dead.append(f"{G}@box:{finished.pid}")
         for entry in dead:
             text.zadd(roster.ROSTER_KEY, {entry: time.time() - 600})
 
@@ -267,25 +301,90 @@ class TestSigningOnAndOff:
         assert not set(dead) & set(_roll(text))
 
 
+class TestAStopThatArrivesWhileLogging:
+    # RQ runs maintenance once before it first looks for a job, and again in the
+    # loop that waits for one.
+    @pytest.mark.parametrize("maintenance_run", [1, 2])
+    def test_the_worker_takes_no_more_jobs(
+        self, server: fakeredis.FakeServer, maintenance_run: int
+    ) -> None:
+        connection = fakeredis.FakeRedis(server=server)
+        queue = Queue("default", connection=connection)
+        queue.enqueue(print, "waiting")
+        runner = worker.PipelineWorker(
+            ["default"],
+            connection=connection,
+            on_roll=False,
+            maintenance_interval=-1,
+        )
+        runner.execute_job = MagicMock()
+        handler = _StoppedWhileLogging(runner, maintenance_run)
+        signals = (signal.SIGINT, signal.SIGTERM)
+        handlers = [signal.getsignal(number) for number in signals]
+        runner.log.addHandler(handler)
+        try:
+            runner.work(burst=True, logging_level="INFO")
+        finally:
+            runner.log.removeHandler(handler)
+            for number, previous in zip(signals, handlers, strict=True):
+                signal.signal(number, previous)
+
+        assert handler.runs >= maintenance_run
+        runner.execute_job.assert_not_called()
+        assert len(queue) == 1
+
+    def test_a_job_already_taken_is_the_last(
+        self, server: fakeredis.FakeServer
+    ) -> None:
+        # No maintenance is due after the first job, so only the noted request
+        # keeps the worker from the second.
+        connection = fakeredis.FakeRedis(server=server)
+        queue = Queue("default", connection=connection)
+        for _ in range(2):
+            queue.enqueue(print, "waiting")
+        runner = worker.PipelineWorker(
+            ["default"], connection=connection, on_roll=False
+        )
+        runner.execute_job = MagicMock()
+        handler = _StoppedWhileLogging(runner, 1, line="print('waiting')")
+        signals = (signal.SIGINT, signal.SIGTERM)
+        handlers = [signal.getsignal(number) for number in signals]
+        runner.log.addHandler(handler)
+        try:
+            runner.work(burst=True, logging_level="INFO")
+        finally:
+            runner.log.removeHandler(handler)
+            for number, previous in zip(signals, handlers, strict=True):
+                signal.signal(number, previous)
+
+        assert handler.runs >= 1
+        runner.execute_job.assert_called_once()
+        assert len(queue) == 1
+
+
 class TestTheMetric:
-    @pytest.mark.parametrize("queues", [GENERAL, PRIORITY])
+    @pytest.mark.parametrize(
+        ("queues", "host"),
+        [(GENERAL, "a"), (PRIORITY, "a-priority"), (DOCUMENTS, "a-documents")],
+        ids=["general", "priority", "documents"],
+    )
     def test_a_lost_worker_counts_while_others_carry_on(
         self,
         server: fakeredis.FakeServer,
         text: fakeredis.FakeRedis,
         gateway: TestClient,
         queues: list[str],
+        host: str,
     ) -> None:
-        for host in ("a", "b"):
-            _start(server, host, GENERAL)
-            _start(server, f"{host}-priority", PRIORITY)
-        host = "a" if queues is GENERAL else "a-priority"
+        for name in ("a", "b"):
+            _start(server, name, GENERAL)
+            _start(server, f"{name}-priority", PRIORITY)
+            _start(server, f"{name}-documents", DOCUMENTS)
         _fall_silent(text, f"{','.join(queues)}@{host}:1")
 
         lost = _metric(gateway, "rag_processor_workers_lost")
 
-        other = "high" if queues is GENERAL else "high,default,low"
-        assert lost == {",".join(queues): 1, other: 0}
+        assert lost == {G: 0, P: 0, D: 0} | {",".join(queues): 1}
         # The queues still have workers, so the alert for that says nothing.
         assert min(_metric(gateway, "rag_processor_queue_workers").values()) >= 1
 
@@ -296,11 +395,11 @@ class TestTheMetric:
         gateway: TestClient,
     ) -> None:
         _start(server, "box", GENERAL)
-        _fall_silent(text, "high,default,low@box:1", roster.WORKER_ALIVE_SECONDS - 10)
+        _fall_silent(text, f"{G}@box:1", roster.WORKER_ALIVE_SECONDS - 10)
 
         lost = _metric(gateway, "rag_processor_workers_lost")
 
-        assert lost == {"high,default,low": 0}
+        assert lost == {G: 0}
 
     def test_scaling_up_and_down_loses_nothing(
         self,
@@ -314,7 +413,7 @@ class TestTheMetric:
         for entry in _roll(text):
             _fall_silent(text, entry, 30)
 
-        assert _metric(gateway, "rag_processor_workers_lost") == {"high,default,low": 0}
+        assert _metric(gateway, "rag_processor_workers_lost") == {G: 0}
 
     def test_text_that_is_no_entry_is_ignored(
         self, text: fakeredis.FakeRedis, gateway: TestClient
@@ -346,7 +445,7 @@ class TestTheReport:
     def test_reported_once_after_it_has_been_seen_lost_for_a_while(
         self, text: fakeredis.FakeRedis, log: MagicMock, now: list[float]
     ) -> None:
-        self._lose(text, "high@fast:1")
+        self._lose(text, f"{P}@fast:1")
         report = roster.LostWorkerReporter(clock=lambda: now[0])
 
         assert report() == 0
@@ -358,13 +457,13 @@ class TestTheReport:
         assert report() == 0
 
         log.error.assert_called_once_with(
-            "A worker stopped and did not come back", queues="high", host="fast"
+            "A worker stopped and did not come back", queues=P, host="fast"
         )
 
     def test_two_gateways_report_it_once(
         self, text: fakeredis.FakeRedis, log: MagicMock, now: list[float]
     ) -> None:
-        self._lose(text, "high@fast:1")
+        self._lose(text, f"{P}@fast:1")
         gateways = [roster.LostWorkerReporter(clock=lambda: now[0]) for _ in range(2)]
         for report in gateways:
             report()
@@ -380,7 +479,7 @@ class TestTheReport:
         now: list[float],
     ) -> None:
         report = roster.LostWorkerReporter(clock=lambda: now[0])
-        self._lose(text, "high,default,low@box:1")
+        self._lose(text, f"{G}@box:1")
         report()
         _start(server, "box", GENERAL)
         now[0] += roster.REPORT_AFTER_SECONDS
@@ -398,7 +497,7 @@ class TestTheReport:
         report = roster.LostWorkerReporter(clock=lambda: now[0])
 
         def lose_and_wait() -> int:
-            self._lose(text, "high,default,low@box:1")
+            self._lose(text, f"{G}@box:1")
             report()
             now[0] += roster.REPORT_AFTER_SECONDS
             return report()
@@ -413,7 +512,7 @@ class TestTheReport:
     ) -> None:
         """Workers have to hear from Redis again before they can report."""
         report = roster.LostWorkerReporter(clock=lambda: now[0])
-        self._lose(text, "high@fast:1")
+        self._lose(text, f"{P}@fast:1")
         report()
         with (
             patch.object(text, "zrangebyscore", side_effect=RedisConnectionError),
@@ -425,10 +524,10 @@ class TestTheReport:
         assert report() == 0
 
     def test_the_report_keeps_the_queues(self) -> None:
-        line = "A worker stopped and did not come back queues=high,default,low host=x"
+        line = f"A worker stopped and did not come back queues={G} host=x"
 
         assert _log_summary(line) == (
-            "A worker stopped and did not come back queues=high,default,low"
+            f"A worker stopped and did not come back queues={G}"
         )
 
 
@@ -438,8 +537,8 @@ class TestTheCommand:
         text: fakeredis.FakeRedis,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        text.zadd(roster.ROSTER_KEY, {"high@fast:1": time.time() - 600})
-        text.zadd(roster.ROSTER_KEY, {"high,default,low@box:1": time.time()})
+        text.zadd(roster.ROSTER_KEY, {f"{P}@fast:1": time.time() - 600})
+        text.zadd(roster.ROSTER_KEY, {f"{G}@box:1": time.time()})
         with patch.object(roster, "get_redis_client", return_value=text):
             roster.main([])
             listed = capsys.readouterr().out.splitlines()
@@ -447,8 +546,8 @@ class TestTheCommand:
             forgotten = capsys.readouterr().out.splitlines()
 
         assert [line.split()[:2] for line in listed] == [
-            ["lost", "high"],
-            ["running", "high,default,low"],
+            ["lost", P],
+            ["running", G],
         ]
         assert [line.split()[0] for line in forgotten] == ["forgotten", "running"]
-        assert _roll(text) == ["high,default,low@box:1"]
+        assert _roll(text) == [f"{G}@box:1"]

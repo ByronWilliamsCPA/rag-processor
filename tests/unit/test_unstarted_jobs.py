@@ -27,13 +27,21 @@ from rq import Queue, SimpleWorker
 from rq.registry import DeferredJobRegistry, StartedJobRegistry
 
 from rag_processor.models.batch import Batch, BatchStatus
-from rag_processor.models.job import Job, JobStatus
+from rag_processor.models.job import Job, JobStatus, Priority
+from rag_processor.models.job import Pipeline as Route
 from rag_processor.models.job_errors import JobErrorCode, is_retryable
 from rag_processor.pipelines.outcome import PipelineResult
 from rag_processor.queue import jobs as jobs_module
 from rag_processor.queue import sweeper as sweeper_module
 from rag_processor.queue import worker as worker_module
-from rag_processor.queue.client import QueueClient, parse_run_id, run_id
+from rag_processor.queue.client import (
+    ALL_QUEUES,
+    PRIORITY_QUEUE_MAP,
+    RECORDING_QUEUES,
+    QueueClient,
+    parse_run_id,
+    run_id,
+)
 from rag_processor.queue.redis_store import (
     ACTIVE_JOBS_KEY,
     WAITING_JOBS_KEY,
@@ -64,12 +72,14 @@ class System:
         self.ahead = 0.0  # Seconds the recovery pass thinks have gone by
 
     def queues(self, *names: str) -> list[Queue]:
-        return [
-            Queue(name, connection=self.raw)
-            for name in names or ("high", "default", "low")
-        ]
+        return [Queue(name, connection=self.raw) for name in names or ALL_QUEUES]
 
-    def upload(self, *names: str) -> tuple[Batch, list[Job]]:
+    def upload(
+        self,
+        *names: str,
+        priority: Priority = Priority.NORMAL,
+        routed_to: Route = Route.DOC_PROCESSING,
+    ) -> tuple[Batch, list[Job]]:
         batch = Batch(created_by_email="a@b.c", total_files=len(names))
         jobs = [
             Job(
@@ -78,6 +88,8 @@ class System:
                 file_path=f"/data/uploads/{name}",
                 file_type="application/pdf",
                 file_size_bytes=10,
+                priority=priority,
+                routed_to=routed_to,
             )
             for name in names
         ]
@@ -225,7 +237,7 @@ def _waiting(_system: System) -> None:
 
 
 def _taken_by_a_single_queue_worker(system: System) -> None:
-    system.take("default")
+    system.take(*(name for name in ALL_QUEUES if system.queues(name)[0].count))
 
 
 def _running(system: System) -> None:
@@ -253,10 +265,22 @@ def _waiting_for_another_job(system: System) -> None:
         _waiting_for_another_job,
     ],
 )
+@pytest.mark.parametrize("routed_to", [Route.DOC_PROCESSING, Route.TRANSCRIPTION])
+@pytest.mark.parametrize("priority", list(Priority))
 def test_a_job_the_queue_has_is_never_failed(
-    system: System, put: Callable[[System], None]
+    system: System,
+    put: Callable[[System], None],
+    priority: Priority,
+    routed_to: Route,
 ) -> None:
-    batch, jobs = system.upload(*(f"file-{i}.pdf" for i in range(5)))
+    """Whichever of the queues it waits in: the sweeper must know them all."""
+    batch, jobs = system.upload(
+        *(f"file-{i}.pdf" for i in range(5)), priority=priority, routed_to=routed_to
+    )
+    name = PRIORITY_QUEUE_MAP[priority]
+    if routed_to is Route.TRANSCRIPTION:
+        name = RECORDING_QUEUES[name]
+    assert [queue.name for queue in system.queues() if queue.count] == [name]
     put(system)
 
     for _ in range(3):
@@ -265,6 +289,24 @@ def test_a_job_the_queue_has_is_never_failed(
     assert [system.state(job) for job in jobs] == [("queued", None)] * 5
     assert system.batch_status(batch) is BatchStatus.QUEUED
     assert set(system.watched().values()) == {0}
+
+
+def test_a_lost_recording_is_retried_on_a_queue_for_recordings(
+    system: System,
+) -> None:
+    _, (job,) = system.upload("talk.wav", routed_to=Route.TRANSCRIPTION)
+    _, queue = system.take()
+    assert queue.name == "recordings-default"
+    assert system.sweep() == 0
+    assert system.sweep(after=GRACE + 1) == 1
+
+    assert jobs_module.retry_failed_job(job.job_id) is not None
+
+    assert [queue.name for queue in system.queues() if queue.count] == [
+        "recordings-default"
+    ]
+    assert system.sweep(after=A_YEAR) == 0
+    assert system.state(job) == ("queued", None)
 
 
 def test_a_job_that_turns_up_again_starts_over(system: System) -> None:
