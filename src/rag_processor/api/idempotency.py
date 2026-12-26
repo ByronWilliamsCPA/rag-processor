@@ -41,7 +41,9 @@ IdempotencyKey = Annotated[
 ]
 
 # How long a key stays blocked if the process dies during the request. Longer than
-# any request takes: 100 PDFs that each run into the 10-second probe timeout.
+# a request takes: 100 PDFs that each run into the 10-second probe timeout, with no
+# other upload's PDFs ahead of them. A request that outlasts it leaves the key to
+# a later one (see _settle_claim).
 RUNNING_SECONDS = 20 * 60
 # How long the response is kept for repeats.
 COMPLETED_SECONDS = 24 * 60 * 60

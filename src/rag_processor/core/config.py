@@ -53,6 +53,7 @@ class Settings(BaseSettings):
         pdf_probe_max_pages (int): Maximum pages read to classify a PDF.
         pdf_probe_timeout_seconds (float): Time limit for classifying one PDF.
         pdf_probe_memory_mb (int): Memory limit for classifying one PDF.
+        pdf_probe_concurrency (int): PDFs classified at once; 0 chooses from the CPUs.
         pdf_scanned_chars_threshold (int): Chars per page under which a page may count as scanned.
         pdf_scanned_high_confidence_chars (int): Scanned-PDF high confidence chars per page threshold.
         pdf_digital_high_confidence_chars (int): Born-digital-PDF high confidence chars per page threshold.
@@ -317,6 +318,16 @@ class Settings(BaseSettings):
             "A PDF that needs more memory than this to classify is rejected. The "
             "default is enough for 100,000 characters on one page or a 95 MB scan, "
             "and fits a container with 512 MB."
+        ),
+    )
+    pdf_probe_concurrency: int = Field(
+        default=0,
+        ge=0,
+        le=64,
+        description=(
+            "PDFs classified at the same time by one API process; others wait their "
+            "turn. 0, the default, takes the number of CPUs the process may use, at "
+            "least 2 and at most 8."
         ),
     )
 

@@ -6,6 +6,7 @@ Provides endpoints for uploading files for RAG pipeline processing.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import math
 import shutil
 from contextlib import contextmanager
@@ -50,6 +51,7 @@ from rag_processor.routing import FileRouter
 from rag_processor.routing.detector import MIME_EXTENSIONS
 from rag_processor.routing.media_duration import read_length
 from rag_processor.routing.mime import detect_mime_from_path
+from rag_processor.routing.probe_pool import pdf_probe_executor
 from rag_processor.routing.router import RoutingResult
 from rag_processor.utils.logging import get_logger
 
@@ -211,6 +213,23 @@ class _FileRejectedError(Exception):
         self.too_large = too_large
 
 
+@dataclass(frozen=True)
+class _ReceivedUpload:
+    """A file of the request that was written out, or refused on the way.
+
+    Attributes:
+        job_id (UUID): ID of the job that would process the file.
+        filename (str): Original filename.
+        temp_path (Path): Where the content is. Nothing is there if it was refused.
+        refusal (_FileRejectedError | None): Why the copy was refused, if it was.
+    """
+
+    job_id: UUID
+    filename: str
+    temp_path: Path
+    refusal: _FileRejectedError | None
+
+
 def detect_mime_type(path: Path, filename: str) -> str:
     """Detect the canonical MIME type of a stored upload.
 
@@ -247,12 +266,35 @@ async def _copy_to_disk(file: UploadFile, path: Path) -> None:
         raise _FileRejectedError(msg)
 
 
+def _detect_allowed_type(path: Path, filename: str) -> str:
+    """Tell what a stored file is, and refuse a type that is not accepted.
+
+    Blocks on file access, so it must not run on the event loop.
+
+    Args:
+        path (Path): Where the upload is stored.
+        filename (str): Original filename from the upload.
+
+    Returns:
+        str: Canonical MIME type.
+
+    Raises:
+        _FileRejectedError: If the type is not allowed.
+    """
+    mime_type = detect_mime_type(path, filename)
+    if mime_type not in settings.allowed_mime_types:
+        msg = f"File type '{mime_type}' is not allowed"
+        raise _FileRejectedError(msg)
+    return mime_type
+
+
 def _inspect_file(
     path: Path,
     filename: str,
+    mime_type: str,
     file_router: FileRouter,
-) -> tuple[str, RoutingResult, float | None]:
-    """Check what a stored file is and which pipeline takes it.
+) -> tuple[RoutingResult, float | None]:
+    """Pick the pipeline that takes a stored file, and check that it can.
 
     Blocks on file access, and for a PDF as long as the configured probe timeout,
     so it must not run on the event loop.
@@ -260,24 +302,58 @@ def _inspect_file(
     Args:
         path (Path): Where the upload is stored.
         filename (str): Original filename from the upload.
+        mime_type (str): Canonical MIME type of the file.
         file_router (FileRouter): Classifies the file and picks its pipeline.
 
     Returns:
-        tuple[str, RoutingResult, float | None]: Canonical MIME type, routing
-            decision, and for a recording its length if that is known.
+        tuple[RoutingResult, float | None]: Routing decision, and for a recording
+            its length if that is known.
 
     Raises:
-        _FileRejectedError: If the type is not allowed or the file is unusable.
+        _FileRejectedError: If the file is unusable.
     """
-    mime_type = detect_mime_type(path, filename)
-    if mime_type not in settings.allowed_mime_types:
-        msg = f"File type '{mime_type}' is not allowed"
-        raise _FileRejectedError(msg)
     routing = file_router.route_from_path(path, filename, mime_type=mime_type)
     if routing.rejection_reason:
         raise _FileRejectedError(routing.rejection_reason)
     _check_service_limit(path.stat().st_size, routing.pipeline, mime_type, filename)
-    return mime_type, routing, _check_recording(path, routing.pipeline)
+    return routing, _check_recording(path, routing.pipeline)
+
+
+async def _inspect_off_loop(
+    path: Path,
+    filename: str,
+    mime_type: str,
+    file_router: FileRouter,
+) -> tuple[RoutingResult, float | None]:
+    """Run `_inspect_file` on a thread, a PDF on one of the probe threads.
+
+    Its refusals pass through.
+
+    Args:
+        path (Path): Where the upload is stored.
+        filename (str): Original filename from the upload.
+        mime_type (str): Canonical MIME type of the file.
+        file_router (FileRouter): Classifies the file and picks its pipeline.
+
+    Returns:
+        tuple[RoutingResult, float | None]: As `_inspect_file` returns it.
+    """
+    if mime_type != "application/pdf":
+        return await asyncio.to_thread(
+            _inspect_file, path, filename, mime_type, file_router
+        )
+    # #CRITICAL: Timing: the probe threads are few, so a PDF can wait here for long.
+    # The probe's time limit must start in the thread, after the wait.
+    # #VERIFY: test_waiting_for_a_probe_thread_is_not_timed.
+    # #ASSUME: Data Integrity: unlike to_thread, run_in_executor does not take the
+    # context along, and the probe's log entries would lose the correlation ID.
+    # #VERIFY: test_pdf_is_probed_on_a_probe_thread_with_the_correlation_id.
+    context = contextvars.copy_context()
+
+    def probe() -> tuple[RoutingResult, float | None]:
+        return context.run(_inspect_file, path, filename, mime_type, file_router)
+
+    return await asyncio.get_running_loop().run_in_executor(pdf_probe_executor(), probe)
 
 
 def _check_service_limit(
@@ -374,16 +450,43 @@ def _in_words(seconds: int) -> str:
     return " ".join(f"{n} {unit}{'' if n == 1 else 's'}" for n, unit in parts if n)
 
 
-async def _store_file(
-    file: UploadFile,
-    batch_dir: Path,
-    file_router: FileRouter,
-) -> StoredUpload:
-    """Validate, route and store one uploaded file.
+async def _receive_file(file: UploadFile, batch_dir: Path) -> _ReceivedUpload:
+    """Write one upload to a temporary file and let go of the server's copy.
 
     Args:
-        file (UploadFile): The uploaded file.
+        file (UploadFile): The uploaded file. Closed on return.
         batch_dir (Path): Existing directory of the batch.
+
+    Returns:
+        _ReceivedUpload: The temporary file, or why there is none.
+    """
+    filename = file.filename or "unknown"
+    job_id = uuid4()
+    temp_path = batch_dir / f"{job_id}.part"
+    refusal = None
+    try:
+        await _copy_to_disk(file, temp_path)
+    except _FileRejectedError as exc:
+        temp_path.unlink()
+        # Without its traceback, which would keep the last chunk read alive.
+        refusal = exc.with_traceback(None)
+    # #ASSUME: External Resources: nothing reads an upload a second time. The server
+    # would otherwise hold it, in memory up to 1 MiB, until the response is sent.
+    # FastAPI closing it again then does nothing. After a failure or a cancelled
+    # request this line is not reached, and FastAPI closes the file as before.
+    # #VERIFY: test_uploads_are_released_before_any_is_inspected.
+    await file.close()
+    return _ReceivedUpload(job_id, filename, temp_path, refusal)
+
+
+async def _store_file(
+    upload: _ReceivedUpload,
+    file_router: FileRouter,
+) -> StoredUpload:
+    """Validate, route and name one received file.
+
+    Args:
+        upload (_ReceivedUpload): The file as `_receive_file` left it.
         file_router (FileRouter): Classifies the file and picks its pipeline.
 
     Returns:
@@ -393,13 +496,15 @@ async def _store_file(
         _FileRejectedError: If the file cannot be accepted. Nothing is left on
             disk in that case.
     """
-    filename = file.filename or "unknown"
-    job_id = uuid4()
-    temp_path = batch_dir / f"{job_id}.part"
+    if upload.refusal is not None:
+        raise upload.refusal
+    temp_path = upload.temp_path
     try:
-        await _copy_to_disk(file, temp_path)
-        mime_type, routing, duration = await asyncio.to_thread(
-            _inspect_file, temp_path, filename, file_router
+        mime_type = await asyncio.to_thread(
+            _detect_allowed_type, temp_path, upload.filename
+        )
+        routing, duration = await _inspect_off_loop(
+            temp_path, upload.filename, mime_type, file_router
         )
     except _FileRejectedError:
         temp_path.unlink()
@@ -407,11 +512,11 @@ async def _store_file(
 
     # The stored name is built from the job ID and the detected type. The user's
     # filename is metadata only, so it cannot be too long, collide or escape.
-    path = batch_dir / f"{job_id}{MIME_EXTENSIONS.get(mime_type, '')}"
+    path = temp_path.with_name(f"{upload.job_id}{MIME_EXTENSIONS.get(mime_type, '')}")
     temp_path.rename(path)
     return StoredUpload(
-        job_id=job_id,
-        filename=filename,
+        job_id=upload.job_id,
+        filename=upload.filename,
         path=path,
         mime_type=mime_type,
         size_bytes=path.stat().st_size,
@@ -436,17 +541,19 @@ async def _store_files(
         tuple[list[StoredUpload], list[RejectedFile], bool]: Accepted files, refused
         files, and whether size was the only reason for refusing any.
     """
+    batch_dir.mkdir(parents=True)
+    # Every file is written out and released before the first one is looked at,
+    # because a PDF can wait long for its turn.
+    received = [await _receive_file(file, batch_dir) for file in files]
+
     stored: list[StoredUpload] = []
     rejected: list[RejectedFile] = []
     only_too_large = True
-
-    batch_dir.mkdir(parents=True)
-    for file in files:
+    for upload in received:
         try:
-            stored.append(await _store_file(file, batch_dir, file_router))
+            stored.append(await _store_file(upload, file_router))
         except _FileRejectedError as exc:
-            filename = file.filename or "unknown"
-            rejected.append(RejectedFile(filename=filename, reason=str(exc)))
+            rejected.append(RejectedFile(filename=upload.filename, reason=str(exc)))
             only_too_large = only_too_large and exc.too_large
     return stored, rejected, only_too_large
 

@@ -106,9 +106,14 @@ Each PDF is read in a child process, so that a hostile or broken file cannot sta
 | `RAG_PROCESSOR_PDF_PROBE_MAX_PAGES` | Pages read to classify a PDF, spread evenly over the document | `10` |
 | `RAG_PROCESSOR_PDF_PROBE_TIMEOUT_SECONDS` | A PDF that takes longer to classify is rejected | `10` |
 | `RAG_PROCESSOR_PDF_PROBE_MEMORY_MB` | A PDF that needs more memory to classify is rejected, at least 256 | `384` |
+| `RAG_PROCESSOR_PDF_PROBE_CONCURRENCY` | PDFs classified at the same time by one API process, up to 64. The others wait their turn, and the wait does not count against the time limit. `0` takes the CPUs the process may use, at least 2 and at most 8 | `0` |
 | `RAG_PROCESSOR_PDF_SCANNED_CHARS_THRESHOLD` | Under this many characters per page, a PDF or page with a picture or no readable text is scanned | `50` |
 | `RAG_PROCESSOR_PDF_SCANNED_HIGH_CONFIDENCE_CHARS` | Below this, "scanned" is reported with high confidence | `10` |
 | `RAG_PROCESSOR_PDF_DIGITAL_HIGH_CONFIDENCE_CHARS` | Above this, "born digital" is reported with high confidence | `200` |
+
+Each PDF being classified is a process of its own (about 24 MB in the load test, more for a heavy
+file, up to the memory limit above). Allow for that in the API's memory limit when you raise the
+concurrency.
 
 ### Downstream services
 
