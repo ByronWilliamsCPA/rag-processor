@@ -164,9 +164,11 @@ def test_compressed_wav_takes_the_shorter_of_its_two_figures(
     assert _seconds(content) == (None if expected is None else pytest.approx(expected))
 
 
-@pytest.mark.parametrize("tag", [0x0002, 0x0011], ids=["microsoft", "ima"])
+@pytest.mark.parametrize(
+    "tag", [0x0002, 0x0011, 0x0020, 0x028F], ids=["microsoft", "ima", "yamaha", "g722"]
+)
 def test_adpcm_wav_is_not_measured_by_a_wrong_byte_rate(tag: int) -> None:
-    # FFmpeg writes four times the true byte rate for IMA ADPCM.
+    # FFmpeg writes up to four times the true byte rate for some of these.
     content = media.wav(90, bits=4, tag=tag, byte_rate=50, fact=9000)
     content = content.replace(struct.pack("<II", 100, 50), struct.pack("<II", 100, 200))
 
@@ -476,6 +478,8 @@ _FFMPEG_FILES = {
     "adpcm.wav": ["-c:a", "adpcm_ms"],
     "ima.wav": ["-c:a", "adpcm_ima_wav"],
     "ima-stereo.wav": ["-ac", "2", "-c:a", "adpcm_ima_wav"],
+    "yamaha.wav": ["-ar", "8000", "-c:a", "adpcm_yamaha"],
+    "g722.wav": ["-ar", "16000", "-c:a", "g722"],
     "cbr.mp3": ["-c:a", "libmp3lame", "-b:a", "64k"],
     "vbr.mp3": ["-c:a", "libmp3lame", "-q:a", "6"],
     "bare.mp3": ["-c:a", "libmp3lame", "-b:a", "32k", "-write_xing", "0"],

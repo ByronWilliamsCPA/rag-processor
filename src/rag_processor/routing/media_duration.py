@@ -200,8 +200,9 @@ _UNSET_SIZES = frozenset({0, 0xFFFFFFFF})
 # Format tags whose samples all have the same size: PCM, IEEE float, A-law and
 # mu-law. For them the length follows from the amount of data.
 _PCM_TAGS = frozenset({1, 3, 6, 7})
-# Microsoft and IMA ADPCM, which at four bits hold two samples a byte.
-_ADPCM_TAGS = frozenset({0x0002, 0x0011})
+# Microsoft, IMA and Yamaha ADPCM and G.722, which at four bits hold two samples
+# a byte.
+_ADPCM_TAGS = frozenset({0x0002, 0x0011, 0x0020, 0x028F})
 _ADPCM_BITS = 4
 _EXTENSIBLE_TAG = 0xFFFE
 
@@ -280,7 +281,8 @@ def _compressed_wav(
     if chunks.samples is None:
         return None
     if tag in _ADPCM_TAGS and bits == _ADPCM_BITS:
-        # The byte rate that FFmpeg writes for IMA ADPCM is four times too high.
+        # FFmpeg writes a wrong byte rate for IMA ADPCM, Yamaha ADPCM and G.722,
+        # up to four times the true one.
         held = chunks.audio_bytes * 2 / channels
     else:
         held = chunks.audio_bytes / byte_rate * rate if byte_rate else 0
