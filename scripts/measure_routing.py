@@ -137,8 +137,8 @@ def predict_route(path: Path, suffix: str, router: FileRouter) -> str:
     # Only the extension of a name matters to detection. A made-up name keeps the
     # real one out of anything that might be logged.
     name = f"upload{suffix}"
-    # The same steps as _inspect_file in api/ingest.py. The size limit is left
-    # out: it says nothing about routing.
+    # The same steps as _detect_allowed_type and _inspect_file in api/ingest.py.
+    # The size limit is left out: it says nothing about routing.
     mime_type = detect_mime_from_path(path, name)
     if mime_type not in settings.allowed_mime_types:
         return REJECTED

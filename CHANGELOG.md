@@ -66,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changes, has a health check that exists in the image, and listens on `127.0.0.1` only.
 - **ingest**: uploads are copied to disk in 1 MB pieces instead of being read into memory whole, and type detection
   and routing no longer run on the event loop.
+- **ingest**: PDFs are classified a few at a time (`RAG_PROCESSOR_PDF_PROBE_CONCURRENCY`, by default the CPUs the
+  process may use, from 2 to 8) on threads of their own, so the rest of the API no longer waits behind them. Uploaded
+  files are released once they are on disk, before any is classified. A running upload now renews the claim on its
+  `Idempotency-Key`, which a long wait could otherwise let expire.
 - **ingest**: every failure before the batch is queued, including a cancelled request, removes the files of that
   upload. A classifier error or a disconnect used to leave them on disk for good.
 - **ingest**: files are stored as `<job_id><extension>`. Long, non-ASCII or repeated names no longer fail with a 500;

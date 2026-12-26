@@ -8,6 +8,9 @@ routing together, because that is where uploads were wrongly rejected or leaked.
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -21,14 +24,19 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from rag_processor.api.dependencies import get_file_router
 from rag_processor.api.ingest import ingest_files
 from rag_processor.auth.models import CloudflareUser
-from rag_processor.core.config import Settings
+from rag_processor.core.config import Settings, settings
 from rag_processor.main import app
+from rag_processor.middleware.correlation import (
+    get_correlation_id,
+    set_correlation_id,
+)
 from rag_processor.models.job import FileClassification, Pipeline, Priority
+from rag_processor.routing import probe_pool
 from rag_processor.routing.router import FileRouter, RoutingResult
 from tests.unit import file_samples as samples
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
 
 MAX_BYTES = 1024 * 1024
 
@@ -83,6 +91,102 @@ def _stored_files(upload_dir: Path) -> list[Path]:
 
 def _entries(upload_dir: Path) -> list[Path]:
     return list(upload_dir.rglob("*"))
+
+
+def _user() -> CloudflareUser:
+    return CloudflareUser(
+        email="dev@localhost",
+        user_id="dev-user-001",
+        groups=[],
+        issued_at="2026-01-01T00:00:00Z",
+        expires_at="2026-01-01T00:00:00Z",
+    )
+
+
+class _StubRouter(FileRouter):
+    """Route every file to Prepare-Doc, after calling `seen` with its type."""
+
+    def __init__(self, seen: Callable[[str | None], object]) -> None:
+        super().__init__()
+        self._seen = seen
+
+    def route_from_path(
+        self,
+        file_path: str | Path,
+        filename: str | None = None,
+        *,
+        mime_type: str | None = None,
+    ) -> RoutingResult:
+        self._seen(mime_type)
+        return RoutingResult(
+            FileClassification.DOCUMENT, Pipeline.DOC_PROCESSING, "high", {}
+        )
+
+
+async def _ingest(router: FileRouter, *files: tuple[str, bytes]) -> Any:
+    """Call the upload handler on this event loop."""
+    return await ingest_files(
+        files=[UploadFile(BytesIO(data), filename=name) for name, data in files],
+        priority=Priority.NORMAL,
+        user=_user(),
+        file_router=router,
+    )
+
+
+def _pdf(name: str = "a.pdf") -> tuple[str, bytes]:
+    return name, samples.text_pdf()
+
+
+class _Signal:
+    """An event of the running loop that another thread can set.
+
+    Waiting for it takes no thread, which some tests have only one of.
+    """
+
+    def __init__(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._event = asyncio.Event()
+
+    def set(self) -> None:
+        self._loop.call_soon_threadsafe(self._event.set)
+
+    async def wait(self) -> None:
+        await asyncio.wait_for(self._event.wait(), timeout=5)
+
+
+def _submissions(
+    executor: ThreadPoolExecutor, monkeypatch: pytest.MonkeyPatch
+) -> _Signal:
+    """Return a signal set when the executor is next handed work."""
+    submitted = _Signal()
+    submit = executor.submit
+
+    def submit_and_tell(*args: Any, **kwargs: Any) -> Any:
+        future = submit(*args, **kwargs)
+        submitted.set()
+        return future
+
+    monkeypatch.setattr(executor, "submit", submit_and_tell)
+    return submitted
+
+
+@pytest.fixture
+def probe_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Generator[Callable[[int], ThreadPoolExecutor], None, None]:
+    """Give PDFs a fresh set of probe threads of the given number."""
+    made: list[ThreadPoolExecutor] = []
+
+    def make(count: int) -> ThreadPoolExecutor:
+        monkeypatch.setattr(probe_pool.settings, "pdf_probe_concurrency", count)
+        probe_pool.pdf_probe_executor.cache_clear()
+        made.append(probe_pool.pdf_probe_executor())
+        return made[-1]
+
+    yield make
+    for executor in made:
+        executor.shutdown(wait=False, cancel_futures=True)
+    probe_pool.pdf_probe_executor.cache_clear()
 
 
 class TestRealFileTypes:
@@ -228,7 +332,14 @@ class TestBoundedMemory:
         assert min(sizes) > 0, "an unbounded read() pulls the whole file into memory"
         assert sum(lengths) <= 3 * MAX_BYTES
 
-    def test_classification_runs_off_the_event_loop(self, client: TestClient) -> None:
+    @pytest.mark.parametrize(
+        ("filename", "content"),
+        [("a.txt", b"hello world\n"), ("a.pdf", samples.text_pdf())],
+        ids=["text", "pdf"],
+    )
+    def test_classification_runs_off_the_event_loop(
+        self, client: TestClient, filename: str, content: bytes
+    ) -> None:
         """PDF parsing is slow and blocking, so it must not run on the loop."""
         on_loop: list[bool] = []
 
@@ -251,7 +362,7 @@ class TestBoundedMemory:
                 return self._probe()
 
         app.dependency_overrides[get_file_router] = ProbeRouter
-        response = _upload(client, ("a.txt", b"hello world\n"))
+        response = _upload(client, (filename, content))
 
         assert response.status_code == status.HTTP_201_CREATED
         assert on_loop == [False]
@@ -307,8 +418,13 @@ class TestSizeStatusCode:
 class TestCleanup:
     """No failure path may leave upload data behind."""
 
+    @pytest.mark.parametrize(
+        ("filename", "content"),
+        [("a.txt", b"hello\n"), ("a.pdf", samples.text_pdf())],
+        ids=["text", "pdf"],
+    )
     def test_routing_failure_removes_the_batch(
-        self, client: TestClient, upload_dir: Path
+        self, client: TestClient, upload_dir: Path, filename: str, content: bytes
     ) -> None:
         """An unexpected classifier error must not orphan stored files."""
 
@@ -320,7 +436,7 @@ class TestCleanup:
                 raise RuntimeError
 
         app.dependency_overrides[get_file_router] = BrokenRouter
-        response = _upload(client, ("a.txt", b"hello\n"), ("b.txt", b"hello\n"))
+        response = _upload(client, (filename, content), ("b.txt", b"hello\n"))
 
         assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
         assert list(upload_dir.iterdir()) == []
@@ -339,9 +455,9 @@ class TestCleanup:
     async def test_cancelled_request_removes_the_batch(
         self, upload_dir: Path, stall_on_read: int
     ) -> None:
-        """Cancelling the handler removes finished files and the partial one.
+        """Cancelling the handler removes copied files and the partial one.
 
-        Stalling on read 1 leaves the finished first file and an empty temp file on
+        Stalling on read 1 leaves the copied first file and an empty temp file on
         disk; stalling on read 2 leaves data in the temp file as well.
         """
         stalled = asyncio.Event()
@@ -529,3 +645,228 @@ class TestStoredNames:
 
         assert response.status_code == status.HTTP_201_CREATED, response.text
         assert [p.suffix for p in _stored_files(upload_dir)] == [".pdf"]
+
+
+class TestProbeThreads:
+    """PDFs are classified on threads of their own, a few at a time."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("count", [1, 2])
+    async def test_no_more_pdfs_are_probed_at_once_than_there_are_threads(
+        self, probe_threads: Callable[[int], ThreadPoolExecutor], count: int
+    ) -> None:
+        """Each probe is a process of its own, whatever the number of uploads."""
+        probe_threads(count)
+        together = threading.Barrier(count, timeout=5)
+        lock = threading.Lock()
+        running = 0
+        peak = 0
+
+        def probe(_: str | None) -> None:
+            nonlocal running, peak
+            with lock:
+                running += 1
+                peak = max(peak, running)
+            together.wait()
+            time.sleep(0.05)
+            with lock:
+                running -= 1
+
+        router = _StubRouter(probe)
+        await asyncio.gather(*(_ingest(router, _pdf()) for _ in range(6)))
+
+        assert peak == count
+
+    @pytest.mark.asyncio
+    async def test_a_pdf_being_probed_holds_no_default_thread(
+        self, probe_threads: Callable[[int], ThreadPoolExecutor]
+    ) -> None:
+        """Other work does not wait behind PDFs, however many there are."""
+        probe_threads(1)
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+        probing = _Signal()
+        release = threading.Event()
+
+        def probe(mime_type: str | None) -> None:
+            if mime_type == "application/pdf":
+                probing.set()
+                release.wait(10)
+
+        router = _StubRouter(probe)
+        pdfs = [asyncio.create_task(_ingest(router, _pdf())) for _ in range(2)]
+        try:
+            await probing.wait()
+            text = await asyncio.wait_for(
+                _ingest(router, ("a.txt", b"hello\n")), timeout=5
+            )
+            assert text.total_files == 1
+        finally:
+            release.set()
+            await asyncio.gather(*pdfs)
+
+    @pytest.mark.asyncio
+    async def test_pdf_is_probed_on_a_probe_thread_with_the_correlation_id(
+        self, probe_threads: Callable[[int], ThreadPoolExecutor]
+    ) -> None:
+        """The log entries of a probe still say which request it belongs to."""
+        probe_threads(1)
+        set_correlation_id("probe-of-this-request")
+        seen: list[tuple[str, str | None]] = []
+        router = _StubRouter(
+            lambda _: seen.append(
+                (threading.current_thread().name, get_correlation_id())
+            )
+        )
+
+        await _ingest(router, _pdf())
+
+        [(thread, correlation_id)] = seen
+        assert thread.startswith("pdf-probe")
+        assert correlation_id == "probe-of-this-request"
+
+    @pytest.mark.slow
+    @pytest.mark.asyncio
+    async def test_waiting_for_a_probe_thread_is_not_timed(
+        self,
+        probe_threads: Callable[[int], ThreadPoolExecutor],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A sound PDF is not refused as too complex because it had to wait."""
+        executor = probe_threads(1)
+        monkeypatch.setattr(settings, "pdf_probe_timeout_seconds", 3.0)
+        router = FileRouter()
+        # Start the process that probes are forked from, outside the measurement
+        await _ingest(router, _pdf())
+        release = threading.Event()
+        executor.submit(release.wait, 30)
+        submitted = _submissions(executor, monkeypatch)
+
+        upload = asyncio.create_task(_ingest(router, _pdf()))
+        await submitted.wait()
+        # In the queue for longer than the probe's time limit
+        await asyncio.sleep(4)
+        release.set()
+        response = await upload
+
+        [job] = response.jobs
+        assert job.classification == FileClassification.BORN_DIGITAL_PDF
+        assert response.rejected == []
+
+    @pytest.mark.asyncio
+    async def test_cancelled_while_waiting_for_a_probe_thread_leaves_nothing(
+        self,
+        probe_threads: Callable[[int], ThreadPoolExecutor],
+        upload_dir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A PDF whose request is cancelled before its turn is never probed."""
+        executor = probe_threads(1)
+        release = threading.Event()
+        executor.submit(release.wait, 10)
+        probed: list[str | None] = []
+        submitted = _submissions(executor, monkeypatch)
+        task = asyncio.create_task(_ingest(_StubRouter(probed.append), _pdf()))
+        await submitted.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert _entries(upload_dir) == []
+        release.set()
+        executor.submit(lambda: None).result(5)
+        assert probed == []
+
+    @pytest.mark.asyncio
+    async def test_cancelled_while_a_probe_runs_leaves_nothing(
+        self,
+        probe_threads: Callable[[int], ThreadPoolExecutor],
+        upload_dir: Path,
+    ) -> None:
+        """A running probe cannot be stopped, but its request is cleaned up."""
+        executor = probe_threads(1)
+        second = _Signal()
+        release = threading.Event()
+        probed: list[str | None] = []
+
+        def probe(mime_type: str | None) -> None:
+            probed.append(mime_type)
+            if len(probed) == 2:
+                second.set()
+                release.wait(10)
+
+        task = asyncio.create_task(
+            _ingest(_StubRouter(probe), _pdf("a.pdf"), _pdf("b.pdf"))
+        )
+        await second.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert _entries(upload_dir) == []
+        release.set()
+        # The thread is free again
+        executor.submit(lambda: None).result(5)
+
+
+class TestEarlyRelease:
+    """A PDF can wait long for its turn; the server's copies must not wait too."""
+
+    @pytest.mark.asyncio
+    async def test_uploads_are_released_before_any_is_inspected(self) -> None:
+        """A file up to 1 MiB stays in memory until it is closed."""
+        files = [
+            UploadFile(BytesIO(b"hello\n"), filename="a.txt"),
+            UploadFile(BytesIO(b""), filename="empty.txt"),
+            UploadFile(BytesIO(samples.text_pdf()), filename="c.pdf"),
+        ]
+        closed: list[list[bool]] = []
+        router = _StubRouter(
+            lambda _: closed.append([upload.file.closed for upload in files])
+        )
+
+        await ingest_files(
+            files=files,
+            priority=Priority.NORMAL,
+            user=_user(),
+            file_router=router,
+        )
+
+        assert closed == [[True, True, True], [True, True, True]]
+
+    @pytest.mark.asyncio
+    async def test_a_refused_upload_is_released_too(self) -> None:
+        """One that is too large or empty is not looked at again."""
+        files = [
+            UploadFile(BytesIO(b"\0" * (MAX_BYTES + 1)), filename="big.bin"),
+            UploadFile(BytesIO(b""), filename="empty.txt"),
+            UploadFile(BytesIO(b"hello\n"), filename="ok.txt"),
+        ]
+        closed: list[list[bool]] = []
+        router = _StubRouter(
+            lambda _: closed.append([upload.file.closed for upload in files])
+        )
+
+        await ingest_files(
+            files=files,
+            priority=Priority.NORMAL,
+            user=_user(),
+            file_router=router,
+        )
+
+        assert closed == [[True, True, True]]
+
+    def test_rejections_stay_in_the_order_of_the_files(
+        self, client: TestClient
+    ) -> None:
+        """Some are refused while being copied, others when they are inspected."""
+        response = _upload(
+            client,
+            ("a.zip", samples.zip_of("x")),
+            ("empty.txt", b""),
+            ("ok.txt", b"hello\n"),
+            ("big.bin", b"\0" * (MAX_BYTES + 1)),
+        )
+
+        assert response.status_code == status.HTTP_201_CREATED
+        refused = [file["filename"] for file in response.json()["rejected"]]
+        assert refused == ["a.zip", "empty.txt", "big.bin"]
