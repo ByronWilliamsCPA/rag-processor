@@ -101,6 +101,11 @@ and for 24 hours. If in doubt, look at **Recent batches** before you upload the 
 
   The server is still working on your first try. Wait, then click **Retry**.
 
+- **"The service lost track of this upload, so it did not queue anything. Send it again."**
+
+  Something went wrong on the server, and none of these files were taken. Click **Retry**. If it
+  happens again, tell your operator.
+
 - **Several parts of the page fail at once, or "Too many requests. Wait a minute, then try
   again."**
 

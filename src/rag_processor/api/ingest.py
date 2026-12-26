@@ -29,7 +29,7 @@ from fastapi import (
 from pydantic import BaseModel, Field
 
 from rag_processor.api.dependencies import get_file_router
-from rag_processor.api.idempotency import IdempotencyKey, run_once
+from rag_processor.api.idempotency import IdempotencyKey, confirm_claim, run_once
 from rag_processor.auth.dependencies import get_current_user
 from rag_processor.auth.models import CloudflareUser
 from rag_processor.core.config import settings
@@ -850,6 +850,9 @@ async def _create_batch(
     # worker still accept uploads without attempting to queue them. The Redis
     # client is synchronous, so run the enqueue off the event loop.
     if settings.enqueue_enabled:
+        # A repeat that took over this request's key will queue the files itself.
+        with _discard_on_failure(batch_dir):
+            await confirm_claim()
         await _persist_and_enqueue(batch, jobs, batch_dir)
 
     logger.info(
