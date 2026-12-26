@@ -121,7 +121,9 @@ It is based on:
   Redis; a band covers a doubling of size; the latest 20 of each, for up to 7 days). A file is compared with runs of
   files from half to twice its size, and at least 5 are needed. The range is their 10th to 90th percentile.
 - **The queues.** The first 200 entries of each queue.
-- **The workers.** Those heard from in the last 90 seconds, with the queues each takes from and the job it is on.
+- **The workers.** Those heard from in the last 90 seconds, with the queues each takes from and the job it is on. An
+  idle worker takes a waiting job at once, so one that leaves jobs waiting and has been silent for 5 seconds is taken
+  to be gone or stuck, and is not counted.
 
 The queues are played forward from there: each worker takes the next job of its first queue that has one. This
 assumes first-in, first-out queues, one job at a time per worker, workers that prefer their queues in the order they

@@ -7,7 +7,7 @@ What the estimate is based on:
   with runs of files between half and twice its size.
 * **What is ahead.** The entries of the queues, and the job each worker is on.
 * **Who does the work.** The workers that are alive, and the queues each takes
-  from.
+  from. An idle one that leaves jobs waiting and has gone silent is not counted.
 
 The queues are then played forward: whoever is free next takes the first job of
 its first queue that has one, until every file of the batch is done. This is done
@@ -89,6 +89,10 @@ SPREAD_SLACK_SECONDS = 2.0
 
 # A running job this much past the long end of its range is not on course.
 OVERRUN_GRACE_SECONDS = 5.0
+
+# An idle worker takes a waiting job at once, and says it is there as it does.
+# One that has done neither for this long is gone or stuck.
+IDLE_GRACE_SECONDS = 5.0
 
 # Most entries read from each queue, and most workers looked at, so that a
 # status request costs the same however long the queues are.
@@ -183,6 +187,8 @@ class _Worker:
     # The run it is on, or None if it is idle.
     run: str | None
     takes_more: bool
+    # Seconds since its last heartbeat.
+    silent: float
 
 
 def predict(runs: Sequence[RunTime], size_bytes: int, now: float) -> TimeRange | None:
@@ -358,7 +364,8 @@ def _live_workers(rows: Sequence[Sequence[str | None]]) -> list[_Worker]:
     for state, heartbeat, queues, current, stopping in rows:
         if not heartbeat or not queues or state == "suspended":
             continue
-        if now - utcparse(heartbeat).timestamp() > WORKER_ALIVE_SECONDS:
+        silent = now - utcparse(heartbeat).timestamp()
+        if silent > WORKER_ALIVE_SECONDS:
             continue
         workers.append(
             _Worker(
@@ -366,6 +373,7 @@ def _live_workers(rows: Sequence[Sequence[str | None]]) -> list[_Worker]:
                 # RQ keeps the name of the last job while the worker is idle
                 current if state == "busy" else None,
                 not stopping,
+                silent,
             )
         )
     return workers
@@ -564,6 +572,16 @@ def _slots(
     slots: list[Slot] = []
     running: list[TimeRange] = []
     for worker in workers:
+        # #ASSUME: Timing: an idle RQ worker blocks on its queues (BLPOP, or
+        # BLMOVE for a single one), so no job stays waiting beside a working one.
+        # A killed idle worker would else count for WORKER_ALIVE_SECONDS.
+        # #VERIFY: tests/unit/test_estimate.py.
+        if (
+            worker.run is None
+            and worker.silent > IDLE_GRACE_SECONDS
+            and any(snapshot.waiting.get(name) for name in worker.queues)
+        ):
+            continue
         serves_batch = bool(holding.intersection(worker.queues))
         left = (
             _left_to_run(worker.run, records, durations, snapshot)

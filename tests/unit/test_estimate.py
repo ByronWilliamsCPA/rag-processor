@@ -371,6 +371,42 @@ class TestFromRedis:
 
         assert system.estimate(batch) is None
 
+    def test_an_idle_worker_that_leaves_jobs_waiting_is_not_counted(
+        self, system: System
+    ) -> None:
+        """Killed or stuck: RQ's idle workers take a waiting job at once."""
+        gone = system.worker()
+        system.worker()
+        system.ran(10)
+        silent_since = utcformat(now() - timedelta(seconds=30))
+        system.raw.hset(gone.key, "last_heartbeat", silent_since)
+
+        assert system.estimate(system.upload(4)) == (40, 40)
+
+    def test_nothing_when_the_only_idle_worker_leaves_jobs_waiting(
+        self, system: System
+    ) -> None:
+        stuck = system.worker()
+        system.ran(10)
+        silent_since = utcformat(now() - timedelta(seconds=30))
+        system.raw.hset(stuck.key, "last_heartbeat", silent_since)
+
+        assert system.estimate(system.upload()) is None
+
+    def test_a_busy_worker_is_counted_between_its_heartbeats(
+        self, system: System
+    ) -> None:
+        worker = system.worker()
+        system.ran(60)
+        batch = system.upload(2)
+        system.start(worker, system.jobs[batch.batch_id][0])
+        silent_since = utcformat(now() - timedelta(seconds=40))
+        system.raw.hset(worker.key, "last_heartbeat", silent_since)
+
+        low, high = system.estimate(batch) or (0, 0)
+
+        assert 119 <= low <= high <= 121
+
     def test_nothing_for_a_job_that_no_queue_holds(self, system: System) -> None:
         system.worker()
         system.ran(10)
