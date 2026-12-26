@@ -139,8 +139,8 @@ accepted is a few hundred bytes under the limit.
 
 The length of a recording is read from the headers of the file (WAV, FLAC, MP3, Ogg, MP4, M4A, QuickTime and
 WebM), and a recording more than 5 seconds over the limit is refused. A file whose length cannot be told is
-accepted and left to Prepare-Audio, for example a fragmented MP4, a WebM saved straight from a browser recorder
-or a FLAC without a sample count. The figure is kept at or under what Prepare-Audio measures with FFprobe, so
+accepted and left to Prepare-Audio, for example a fragmented MP4, a WebM saved straight from a browser recorder,
+a FLAC without a sample count or a file of another kind that you have added to the allowed types. The figure is kept at or under what Prepare-Audio measures with FFprobe, so
 some files are accepted that the service then refuses: an MP3 without a frame count whose bit rate varies is
 one. The variable takes `0.1` or more; to stop the check, set it higher than any recording.
 

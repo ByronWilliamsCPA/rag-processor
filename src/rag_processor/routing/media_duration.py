@@ -1079,6 +1079,13 @@ def _mpeg_audio(source: _Source, start: int) -> float | None:
         float | None: Seconds, or None.
     """
     window = source.at(start, _SYNC_WINDOW)
+    # #CRITICAL: Data Integrity: whatever is not recognised comes here, and another
+    # container (AVI, MPEG-PS) holds MPEG audio frames among far more bytes of
+    # picture: size over bit rate would then say many times the true length.
+    # #VERIFY: without an ID3 tag, the first byte that is not zero padding has to
+    # begin a frame, as it does in what libmagic calls audio/mpeg.
+    if not start and not _frame(window, len(window) - len(window.lstrip(b"\0"))):
+        return None
     offset = _find_sync(window)
     if offset is None:
         return None

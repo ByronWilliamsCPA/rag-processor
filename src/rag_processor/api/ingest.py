@@ -337,9 +337,12 @@ def _check_duration_limit(path: Path, pipeline: Pipeline) -> None:
     seconds = read_duration(path)
     if seconds is None or seconds <= hours * 3600 + _DURATION_MARGIN_SECONDS:
         return
-    # Whole minutes as a player shows them, but never a length within the limit
-    limit = round(hours * 60)
-    length = max(int(seconds // 60), limit + 1)
+    # Whole minutes as a player shows them, and the seconds too where whole
+    # minutes would read as within the limit
+    limit = round(hours * 3600)
+    length = int(seconds // 60) * 60
+    if length <= limit:
+        length = int(seconds)
     msg = (
         f"This recording lasts {_in_words(length)}. Audio and video files longer "
         f"than {_in_words(limit)} cannot be processed."
@@ -347,16 +350,18 @@ def _check_duration_limit(path: Path, pipeline: Pipeline) -> None:
     raise _FileRejectedError(msg)
 
 
-def _in_words(minutes: int) -> str:
+def _in_words(seconds: int) -> str:
     """Say a length of time.
 
     Args:
-        minutes (int): Whole minutes.
+        seconds (int): Whole seconds, more than none.
 
     Returns:
-        str: For example "1 hour 30 minutes".
+        str: For example "1 hour 30 minutes" or "4 hours 6 seconds".
     """
-    parts = zip(divmod(minutes, 60), ("hour", "minute"), strict=True)
+    minutes, seconds = divmod(seconds, 60)
+    amounts = (*divmod(minutes, 60), seconds)
+    parts = zip(amounts, ("hour", "minute", "second"), strict=True)
     return " ".join(f"{n} {unit}{'' if n == 1 else 's'}" for n, unit in parts if n)
 
 

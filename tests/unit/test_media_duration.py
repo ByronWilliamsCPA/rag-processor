@@ -360,6 +360,22 @@ def test_mp3_tags_at_the_end_are_not_counted_as_sound(tag: bytes) -> None:
     assert _seconds(content + tag) == pytest.approx(90, abs=0.1)
 
 
+# Anything the reader does not know is read as MPEG audio. A container of
+# another kind can hold such frames among far more bytes of picture, and size
+# over bit rate would then say many times the true length. libmagic calls only a
+# file that opens with an ID3 tag or a frame audio/mpeg.
+@pytest.mark.parametrize(
+    "opening",
+    [b"RIFF\0\0\0\0AVI LIST", b"\0\0\x01\xba", b"BW64\xff\xff\xff\xffWAVE"],
+    ids=["avi", "mpeg program stream", "bw64"],
+)
+def test_sound_inside_an_unknown_container_has_no_length(opening: bytes) -> None:
+    # 30 s of sound and 2 MB of picture: read as MP3, 280 s.
+    content = opening + bytes(16) + media.mp3(30, kbps=64) + b"\x11" * 2_000_000
+
+    assert _seconds(content) is None
+
+
 # --- Cost ---------------------------------------------------------------------
 
 

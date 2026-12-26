@@ -144,17 +144,55 @@ def test_a_margin_is_left_for_readers_that_differ(
     assert _upload(_recording("talk.wav", seconds)).status_code == status
 
 
-def test_the_length_shown_is_never_within_the_limit(
+@pytest.mark.parametrize(
+    ("hours", "seconds", "length", "limit"),
+    [
+        # Whole minutes would read as within the limit, so seconds are shown.
+        ("1", HOUR + 8, "1 hour 8 seconds", "1 hour"),
+        ("4", 4 * HOUR + 6, "4 hours 6 seconds", "4 hours"),
+        ("4", 4 * HOUR + 125, "4 hours 2 minutes", "4 hours"),
+        # A limit that is no whole number of minutes is named as it is.
+        ("0.125", 470, "7 minutes 50 seconds", "7 minutes 30 seconds"),
+        ("0.125", 500, "8 minutes", "7 minutes 30 seconds"),
+    ],
+)
+def test_the_refusal_states_the_true_length_and_limit(
+    hours: str,
+    seconds: int,
+    length: str,
+    limit: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("PREPARE_AUDIO_MAX_DURATION_HOURS", "1")
+    monkeypatch.setenv("PREPARE_AUDIO_MAX_DURATION_HOURS", hours)
 
-    response = _upload(("talk.wav", media.wav(HOUR + 8, rate=20), "audio/wav"))
+    response = _upload(("talk.wav", media.wav(seconds, rate=20), "audio/wav"))
 
-    assert _errors(response)[0].startswith(
-        "talk.wav: This recording lasts 1 hour 1 minute. Audio and video files "
-        "longer than 1 hour "
+    assert _errors(response) == [
+        (
+            f"talk.wav: This recording lasts {length}. Audio and video files longer "
+            f"than {limit} cannot be processed."
+        )
+    ]
+
+
+def test_a_video_the_reader_does_not_know_is_left_to_the_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # AVI is not accepted as shipped, but an operator can allow it, and
+    # Prepare-Audio takes it. It must not be measured as if it were an MP3.
+    monkeypatch.setenv("PREPARE_AUDIO_MAX_DURATION_HOURS", "0.1")
+    monkeypatch.setattr(
+        settings,
+        "allowed_mime_types",
+        [*settings.allowed_mime_types, "video/x-msvideo"],
     )
+    # 30 s of sound and 4 MB of picture: read as MP3, more than 8 minutes.
+    avi = b"RIFF\0\0\0\0AVI LIST" + bytes(16) + media.mp3(30, kbps=64)
+
+    response = _upload(("clip.avi", avi + b"\x11" * 4_000_000, "video/x-msvideo"))
+
+    assert response.status_code == 201, response.text
+    assert response.json()["jobs"][0]["pipeline"] == "transcription"
 
 
 @pytest.mark.parametrize(
