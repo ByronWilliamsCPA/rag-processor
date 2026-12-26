@@ -117,9 +117,13 @@ shows. It is null when it cannot be said honestly. The code is `src/rag_processo
 
 It is based on:
 
-- **Run times.** Workers note how long each successful run took, by pipeline, file type and size band (`eta:runs:*` in
-  Redis; a band covers a doubling of size; the latest 20 of each, for up to 7 days). A file is compared with runs of
-  files from half to twice its size, and at least 5 are needed. The range is their 10th to 90th percentile.
+- **Run times of documents.** Workers note how long each successful run took, by pipeline, file type and size band
+  (`eta:runs:*` in Redis; a band covers a doubling of size; the latest 20 of each, for up to 7 days). A file is
+  compared with runs of files from half to twice its size, and at least 5 are needed. The range is their 10th to 90th
+  percentile.
+- **Run times of recordings**, never by size. The gateway reads a recording's length from its headers at upload and
+  keeps it on the job record. Workers note it with the run time (`eta:audio:*`; the latest 10 of each doubling of
+  length from 30 seconds up, for up to 7 days). See [Recordings](#recordings).
 - **The queues.** The first 200 entries of each queue.
 - **The workers.** Those heard from in the last 90 seconds, with the queues each takes from and the job it is on. An
   idle worker takes a waiting job at once, so one that leaves jobs waiting and has been silent for 5 seconds is taken
@@ -131,19 +135,36 @@ list them (RQ's default worker does), and that nothing further is uploaded. Whic
 workers serve each, is read from Redis, so it holds for other queue layouts. A new queue must be added to
 `QueueClient`, or batches in it get no estimate.
 
-There is no estimate if any job between the batch and its end lacks a duration: fewer than 5 comparable runs; runs
-whose long ones take over twice as long as the short ones (and more than 2 seconds longer); a pipeline whose last run
-failed for a reason other than the file, until one succeeds (`eta:failing:*`); a running job over its usual time; a
-file of the batch that no queue holds and no live worker is on; a queue ahead of the batch with 200 entries or more;
-or more than 200 unfinished files in the batch. One such job on a worker that also serves the batch's queue is enough,
-even if other workers are free. A worker that takes from no queue with files of the batch is not waited for.
+There is no estimate if any job between the batch and its end lacks a duration: fewer than 5 comparable runs (for a
+recording, runs of its file type); runs whose long ones take over twice as long as the short ones (and more than
+2 seconds longer); a recording of unknown length, or far from the lengths that ran lately (below); a pipeline whose
+last run failed for a reason other than the file, until one succeeds (`eta:failing:*`); a running job over its usual
+time; a file of the batch that no queue holds and no live worker is on; a queue ahead of the batch with 200 entries or
+more; or more than 200 unfinished files in the batch. One such job on a worker that also serves the batch's queue is
+enough, even if other workers are free. A worker that takes from no queue with files of the batch is not waited for.
+
+### Recordings
+
+A run is taken to be a fixed part (sending, waiting for the service, asking for the result) plus a time per second of
+audio, neither negative. Both come from a line fitted through the recent runs of the file type, which needs two runs of
+recordings at least twice as long, and a minute longer, than two others. The range is how far the runs of recordings
+half to twice as long (or, if fewer than 5, the 5 nearest in length) stray from the line, from the 10th to the 90th
+percentile. The line is trusted between the second shortest and the second longest recording that ran.
+For a shorter or longer one, the time may grow in proportion to the length or not at all, so beyond about half or twice
+those lengths there is no estimate. Until the lengths differ enough for a line, a recording is compared only with runs
+of recordings from half to twice as long, and needs 5 of them.
+
+A recording has no known length, and so no estimate, if its headers do not give it (a WebM saved straight from a
+browser recorder, a fragmented MP4, a FLAC without a sample count), if they give only a floor under it (an MP3 whose
+bit rate varies and that states no frame count, or whose header does not fit its size), or if it was uploaded before
+lengths were kept. Such a job also holds up the estimates of batches queued behind it.
 
 The run times say nothing about the load on a service. If it slows down, estimates lag until new runs are recorded.
 
-Size is the only thing known about a file's content, and for recordings it says little when bit rates differ. In a test
-with stand-in services, a recording that took 85 seconds where others of its size had taken 26 was first estimated at
-25 seconds, and documents queued behind it at up to 30 seconds too little. The estimate is withdrawn once a job has run
-5 seconds past the upper end of its usual time.
+What grows with a file's size rather than its length is not seen: sending a large file to the service, or taking the
+sound out of a video. Each file type has its own history, which limits the effect. A document's size is all that is
+known of its content, so one that takes far longer than others of its size is under-estimated until it has run past
+the upper end of its usual time. The estimate is withdrawn once a job has run 5 seconds past it.
 
 ## Restarts and failures
 

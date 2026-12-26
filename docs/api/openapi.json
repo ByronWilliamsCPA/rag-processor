@@ -1330,7 +1330,7 @@
           "high_seconds"
         ],
         "title": "TimeRemaining",
-        "description": "How long an unfinished batch is expected to take from now.\n\nA range, from how long recent files of the same type and similar size took,\nwhat is queued ahead and which workers are there (`queue/estimate.py`). It\nassumes that nothing further is uploaded.\n\nAttributes:\n    low_seconds (int): Seconds if things go quickly.\n    high_seconds (int): Seconds if they go slowly."
+        "description": "How long an unfinished batch is expected to take from now.\n\nA range, from how long recent files took (documents of the same type and\nsimilar size; recordings of the same type, by the length of their audio),\nwhat is queued ahead and which workers are there (`queue/estimate.py`). It\nassumes that nothing further is uploaded.\n\nAttributes:\n    low_seconds (int): Seconds if things go quickly.\n    high_seconds (int): Seconds if they go slowly."
       },
       "TypeLimit": {
         "properties": {

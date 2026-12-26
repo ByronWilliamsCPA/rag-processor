@@ -150,7 +150,8 @@ class JobDetailResponse(BaseModel):
 class TimeRemaining(BaseModel):
     """How long an unfinished batch is expected to take from now.
 
-    A range, from how long recent files of the same type and similar size took,
+    A range, from how long recent files took (documents of the same type and
+    similar size; recordings of the same type, by the length of their audio),
     what is queued ahead and which workers are there (`queue/estimate.py`). It
     assumes that nothing further is uploaded.
 

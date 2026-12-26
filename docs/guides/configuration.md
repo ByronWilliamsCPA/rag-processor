@@ -144,6 +144,10 @@ a FLAC without a sample count or a file of another kind that you have added to t
 some files are accepted that the service then refuses: an MP3 without a frame count whose bit rate varies is
 one. The variable takes `0.1` or more; to stop the check, set it higher than any recording.
 
+The length is also kept on the job record, and the
+[time estimate](operations.md#time-estimates) goes by it, also where no limit applies. A reading that is only a
+floor under the length (such an MP3, or one whose header does not fit its size) may refuse a file but is not kept.
+
 Time limits are set in `config/pipelines.yaml`. As shipped, Prepare-Doc has up to 900 seconds for a document and
 is asked up to three times, so a job can take 2760 seconds before it fails. Prepare-Audio has two hours for a
 recording. A status request that gets no answer within 60 seconds is repeated; the recording is not sent again.
