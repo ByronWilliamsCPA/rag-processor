@@ -92,10 +92,25 @@ class Deployment:
         Returns:
             str: The batch ID.
         """
+        return self.upload_together([(filename, content, kind)], priority)
+
+    def upload_together(
+        self, files: list[tuple[str, bytes, str]], priority: str = "normal"
+    ) -> str:
+        """Upload several files as one batch.
+
+        Args:
+            files (list[tuple[str, bytes, str]]): Name, content and MIME type of
+                each, in the order they are sent.
+            priority (str): `high`, `normal` or `low`.
+
+        Returns:
+            str: The batch ID.
+        """
         response = self.client.post(
             "/api/v1/ingest",
             data={"priority": priority},
-            files=[("files", (filename, content, kind))],
+            files=[("files", file) for file in files],
         )
         assert response.status_code == 201, response.text
         return str(response.json()["batch_id"])
@@ -119,11 +134,15 @@ class Deployment:
 
 @pytest.fixture
 def deployment(
-    redis_address: RedisAddress, tmp_path_factory: pytest.TempPathFactory
+    request: pytest.FixtureRequest,
+    redis_address: RedisAddress,
+    tmp_path_factory: pytest.TempPathFactory,
 ) -> Iterator[Deployment]:
     """Start the gateway and Compose's workers on a Redis database of their own.
 
     Args:
+        request (pytest.FixtureRequest): Its parameter, if it has one, names the
+            workers to start instead of Compose's, as `compose_workers` does.
         redis_address (RedisAddress): The server.
         tmp_path_factory (pytest.TempPathFactory): For uploads, results and logs.
 
@@ -170,7 +189,8 @@ def deployment(
             processes.append(gateway)
             url = f"http://127.0.0.1:{port}"
             _wait_until_ready(url, gateway)
-            for service, replicas in compose_workers().items():
+            workers = getattr(request, "param", None) or compose_workers()
+            for service, replicas in workers.items():
                 for number, arguments in enumerate(replicas, start=1):
                     name = f"{service}-{number}"
                     processes.append(
@@ -189,6 +209,12 @@ def deployment(
                     return len(Worker.all(connection=client)) == len(processes) - 1
 
                 wait_for("the workers to register", all_registered)
+                # A worker that waits for a job is handed it differently from one
+                # that looks for the next job, so let them all start to wait.
+                wait_for(
+                    "the workers to wait for jobs",
+                    lambda: client.info("clients")["blocked_clients"] >= len(processes) - 1,
+                )
             with httpx.Client(base_url=url, timeout=15, trust_env=False) as http:
                 yield Deployment(http, audio, processes)
         finally:
@@ -239,3 +265,29 @@ def test_long_recordings_do_not_delay_a_document(
             f"recording batch {batch} to finish",
             lambda batch=batch: deployment.status(batch) == "completed",
         )
+
+
+@pytest.mark.parametrize(
+    "deployment", [{"worker": [[]]}], indirect=True, ids=["one-plain-worker"]
+)
+def test_an_idle_worker_takes_a_document_before_a_recording_sent_with_it(
+    deployment: Deployment,
+) -> None:
+    """The order within one priority holds also for files uploaded together.
+
+    Redis hands a waiting worker the entry that was added first, not the one from
+    the queue the worker names first.
+    """
+    name = f"long-{uuid.uuid4().hex[:8]}.wav"
+    hold = deployment.audio.hold(name)
+
+    batch = deployment.upload_together(
+        [(name, samples.wav(2.0), WAV), ("after.pdf", samples.text_pdf(), PDF)]
+    )
+    wait_for("the recording to reach Prepare-Audio", hold.arrived.is_set)
+
+    response = deployment.client.get(f"/api/v1/batch/{batch}")
+    states = {job["filename"]: job["status"] for job in response.json()["jobs"]}
+    assert states["after.pdf"] == "completed"
+    deployment.audio.release_all()
+    wait_for("the batch to finish", lambda: deployment.status(batch) == "completed")
