@@ -197,6 +197,16 @@ class TestPredictRecording:
         assert _said(runs, 60) is None
         assert _said(runs, 600) is None
 
+    def test_the_jitter_of_short_runs_does_not_hide_long_ones(self) -> None:
+        """A short run takes 2 s or 5 s, as the worker asks then: 2.5 times apart."""
+        short = [RecordingRun(seconds, 30, NOW) for seconds in (2, 5, 2, 5, 2, 5)]
+        runs = [*short, *_transcribed(*[1800] * MIN_RUNS)]
+
+        found = _said(runs, 1800)
+
+        assert found is not None
+        assert (found.low, found.high) == pytest.approx((95, 95), abs=1)
+
     def test_a_line_is_never_below_nothing(self) -> None:
         """Times that grow faster than the length would give a negative fixed part."""
         runs = [

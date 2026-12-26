@@ -363,13 +363,10 @@ class TranscriptionSpeed:
         runs (tuple[RecordingRun, ...]): The runs, shortest recording first.
         line (_Line | None): Fixed part and time per second of audio, or None if
             the runs cannot tell the two apart.
-        strays (tuple[float, float]): How far runs lie below and above the line,
-            as factors (10th and 90th percentile).
     """
 
     runs: tuple[RecordingRun, ...]
     line: _Line | None
-    strays: tuple[float, float]
 
     @classmethod
     def of(cls, runs: Sequence[RecordingRun], now: float) -> TranscriptionSpeed | None:
@@ -388,13 +385,40 @@ class TranscriptionSpeed:
         )
         if len(recent) < MIN_RUNS:
             return None
-        line = _fit(recent)
-        strays = (1.0, 1.0)
-        if line:
-            strays = _deciles(
-                [run.seconds / line.at(run.audio_seconds) for run in recent]
-            )
-        return cls(tuple(recent), line, strays)
+        return cls(tuple(recent), _fit(recent))
+
+    def _strays(self, line: _Line, audio_seconds: float) -> tuple[float, float]:
+        """Say how far recent runs of recordings like this one lie off the line.
+
+        # #ASSUME: Data Integrity: what short runs stray by, mostly the moment
+        # at which the worker asks, says little about long ones, and the reverse.
+        # #VERIFY: tests/unit/test_estimate.py.
+
+        Args:
+            line (_Line): The fitted line.
+            audio_seconds (float): Length of the recording.
+
+        Returns:
+            tuple[float, float]: Factors below and above (10th and 90th
+                percentile) of the runs half to twice as long, or of the
+                `MIN_RUNS` nearest in length if those are too few.
+        """
+        nearest = sorted(
+            self.runs,
+            key=lambda run: abs(math.log(run.audio_seconds / audio_seconds)),
+        )
+        near = sum(
+            audio_seconds / LENGTH_FACTOR
+            <= run.audio_seconds
+            <= audio_seconds * LENGTH_FACTOR
+            for run in nearest
+        )
+        return _deciles(
+            [
+                run.seconds / line.at(run.audio_seconds)
+                for run in nearest[: max(near, MIN_RUNS)]
+            ]
+        )
 
     def predict(self, audio_seconds: float) -> TimeRange | None:
         """Say how long the transcription of a recording is likely to take.
@@ -430,7 +454,7 @@ class TranscriptionSpeed:
         backed = min(max(audio_seconds, shortest), longest)
         stretch = audio_seconds / backed
         typical = self.line.at(backed)
-        below, above = self.strays
+        below, above = self._strays(self.line, backed)
         return _if_telling(
             typical * min(1.0, stretch) * below, typical * max(1.0, stretch) * above
         )
