@@ -19,9 +19,8 @@ import pytest
 
 from rag_processor.routing import media_duration
 from rag_processor.routing.media_duration import (
-    measure_duration,
     measure_length,
-    read_duration,
+    read_length,
 )
 from tests.unit import media_samples as media
 
@@ -30,8 +29,14 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+def _seconds_of(path: Path) -> float | None:
+    length = read_length(path)
+    return None if length is None else length.seconds
+
+
 def _seconds(content: bytes) -> float | None:
-    return measure_duration(io.BytesIO(content), len(content))
+    length = measure_length(io.BytesIO(content), len(content))
+    return None if length is None else length.seconds
 
 
 # --- Every format ------------------------------------------------------------
@@ -99,7 +104,7 @@ def test_a_damaged_header_does_no_harm(name: str) -> None:
         for _ in range(rng.randrange(1, 8)):
             where = rng.randrange(min(len(damaged), 600))
             damaged[where : where + 4] = rng.choice((*extremes, rng.randbytes(4)))
-        # Raises on a parser fault; `read_duration` would hide one.
+        # Raises on a parser fault; `read_length` would hide one.
         measured = _seconds(bytes(damaged))
         assert measured is None or measured > 0
 
@@ -525,7 +530,7 @@ _MIB = 1024 * 1024
 def test_a_hostile_file_costs_little(content: bytes) -> None:
     stream = _Counting(content)
 
-    assert measure_duration(stream, len(content)) is None
+    assert measure_length(stream, len(content)) is None
     assert stream.total <= 33 * _MIB
 
 
@@ -536,11 +541,11 @@ def test_a_file_is_read_from_disk(tmp_path: Path) -> None:
     path = tmp_path / "recording"
     path.write_bytes(media.wav(90))
 
-    assert read_duration(path) == pytest.approx(90)
+    assert _seconds_of(path) == pytest.approx(90)
 
 
 def test_a_file_that_cannot_be_opened_has_no_length(tmp_path: Path) -> None:
-    assert read_duration(tmp_path / "missing") is None
+    assert read_length(tmp_path / "missing") is None
 
 
 def test_a_fault_in_the_reader_gives_no_length(
@@ -554,7 +559,7 @@ def test_a_fault_in_the_reader_gives_no_length(
     path = tmp_path / "recording"
     path.write_bytes(media.wav(90))
 
-    assert read_duration(path) is None
+    assert read_length(path) is None
 
 
 # --- Against FFprobe -----------------------------------------------------------
@@ -606,7 +611,7 @@ def test_the_reader_agrees_with_ffprobe(name: str, tmp_path: Path) -> None:
     if written.returncode != 0:
         pytest.skip("this FFmpeg has no encoder for it")
 
-    measured = read_duration(path)
+    measured = _seconds_of(path)
 
     service = _ffprobe_seconds(path)
     assert measured is not None

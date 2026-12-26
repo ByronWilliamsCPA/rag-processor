@@ -146,21 +146,6 @@ def read_length(path: Path) -> Length | None:
         return None
 
 
-def read_duration(path: Path) -> float | None:
-    """Read how many seconds a recording lasts, at the least.
-
-    Blocks on file access, so it must not run on the event loop.
-
-    Args:
-        path (Path): The recording.
-
-    Returns:
-        float | None: Seconds, or None if that cannot be told.
-    """
-    length = read_length(path)
-    return None if length is None else length.seconds
-
-
 def measure_length(stream: BinaryIO, size: int) -> Length | None:
     """Read how long an open recording lasts.
 
@@ -195,20 +180,6 @@ def measure_length(stream: BinaryIO, size: int) -> Length | None:
     if seconds is None or not 0 < seconds <= _IMPLAUSIBLE_SECONDS:
         return None
     return Length(seconds, not source.floor_only)
-
-
-def measure_duration(stream: BinaryIO, size: int) -> float | None:
-    """Read how many seconds an open recording lasts, at the least.
-
-    Args:
-        stream (BinaryIO): The recording, seekable.
-        size (int): Its size in bytes.
-
-    Returns:
-        float | None: Seconds, or None if that cannot be told.
-    """
-    length = measure_length(stream, size)
-    return None if length is None else length.seconds
 
 
 # --- ID3 ----------------------------------------------------------------------
