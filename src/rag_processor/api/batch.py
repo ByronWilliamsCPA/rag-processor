@@ -31,6 +31,7 @@ from rag_processor.auth.dependencies import (
 from rag_processor.auth.models import CloudflareUser
 from rag_processor.core.config import settings
 from rag_processor.models.batch import (
+    TERMINAL_BATCH_STATUSES,
     BatchStatus,
 )
 from rag_processor.models.job import (
@@ -329,8 +330,6 @@ def _time_remaining(batch: Batch, jobs: list[Job]) -> TimeRemaining | None:
         TimeRemaining | None: The range, or None if there is nothing to wait for
             or no honest estimate.
     """
-    if not settings.enqueue_enabled:
-        return None
     estimate = estimate_time_remaining(
         batch, jobs, get_redis_store(), get_queue_client().queue_lists()
     )
@@ -629,7 +628,12 @@ async def get_batch(
         warning_files=batch.warning_files,
         created_at=batch.created_at.isoformat(),
         jobs=[JobDetailResponse.from_job(job) for job in jobs],
-        time_remaining=await asyncio.to_thread(_time_remaining, batch, jobs),
+        # A finished batch, or one that nothing works on, costs no thread
+        time_remaining=(
+            await asyncio.to_thread(_time_remaining, batch, jobs)
+            if settings.enqueue_enabled and batch.status not in TERMINAL_BATCH_STATUSES
+            else None
+        ),
     )
 
 

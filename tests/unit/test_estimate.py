@@ -6,6 +6,7 @@ in-memory Redis, so the estimate reads what it would read in service.
 
 from __future__ import annotations
 
+import random
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -32,6 +33,7 @@ from rag_processor.queue import estimate as estimate_module
 from rag_processor.queue import jobs as jobs_module
 from rag_processor.queue.client import QueueClient, run_id
 from rag_processor.queue.estimate import (
+    LENGTH_FACTOR,
     MIN_RUNS,
     Entry,
     Slot,
@@ -232,6 +234,22 @@ def test_lengths_are_banded_by_doubling() -> None:
         8,
         10,
     ]
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_the_neighbours_found_by_place_are_those_found_one_by_one(seed: int) -> None:
+    rng = random.Random(seed)
+    lengths = [rng.choice((15, 30, 60, 120)) * rng.choice((1, 3, 7)) for _ in range(40)]
+    speed = TranscriptionSpeed.of(_transcribed(*lengths), NOW)
+    assert speed is not None
+
+    # Every length that ran, the edges of its neighbourhood, and what is beyond
+    for length in {ran * by for ran in lengths for by in (0.4, 0.5, 1, 2, 2.1)}:
+        assert speed._near(length) == tuple(
+            run
+            for run in speed.runs
+            if length / LENGTH_FACTOR <= run.audio_seconds <= length * LENGTH_FACTOR
+        )
 
 
 def _slot(*queues: str, busy: float = 0, takes_more: bool = True) -> Slot:
@@ -1000,3 +1018,16 @@ class TestBatchStatusResponse:
         monkeypatch.setattr(settings, "enqueue_enabled", False)
 
         assert get(batch)["time_remaining"] is None
+
+    def test_a_finished_batch_costs_no_estimate(
+        self, system: System, get: object
+    ) -> None:
+        batch = system.upload()
+        job = system.jobs[batch.batch_id][0]
+        system.store.update_job_status(job.job_id, status=JobStatus.COMPLETED.value)
+        system.store.refresh_batch_progress(batch.batch_id)
+
+        with patch.object(batch_api, "estimate_time_remaining") as estimate:
+            assert get(batch)["time_remaining"] is None
+
+        estimate.assert_not_called()

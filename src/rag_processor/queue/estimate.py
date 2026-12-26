@@ -58,12 +58,14 @@ no queue with files of the batch is not waited for, whatever it does.)
 
 from __future__ import annotations
 
+import bisect
 import heapq
 import itertools
 import math
 import statistics
 import time
 from dataclasses import dataclass
+from functools import cached_property, lru_cache
 from typing import TYPE_CHECKING
 
 from redis.exceptions import RedisError
@@ -280,15 +282,42 @@ def predict(runs: Sequence[RunTime], size_bytes: int, now: float) -> TimeRange |
         TimeRange | None: From the 10th to the 90th percentile of the comparable
             runs, or None if there are too few or they differ too much.
     """
-    size = max(size_bytes, SIZE_FLOOR_BYTES)
-    seconds = [
-        run.seconds
+    return _from_comparable(_comparable(runs, now), size_bytes)
+
+
+def _comparable(runs: Sequence[RunTime], now: float) -> list[tuple[float, int]]:
+    """Ready runs to be compared with files, once however many files there are.
+
+    Args:
+        runs (Sequence[RunTime]): Recent runs of one pipeline and file type.
+        now (float): Current time, by the clock of the Redis server.
+
+    Returns:
+        list[tuple[float, int]]: Seconds, and size no less than the floor, of
+            the runs that are not too old.
+    """
+    return [
+        (run.seconds, max(run.size_bytes, SIZE_FLOOR_BYTES))
         for run in runs
         if now - run.finished_at <= RUN_TIMES_MAX_AGE_SECONDS
-        and size / SIZE_FACTOR
-        <= max(run.size_bytes, SIZE_FLOOR_BYTES)
-        <= size * SIZE_FACTOR
     ]
+
+
+def _from_comparable(
+    comparable: Sequence[tuple[float, int]], size_bytes: int
+) -> TimeRange | None:
+    """Say how long a document is likely to take, from runs readied for it.
+
+    Args:
+        comparable (Sequence[tuple[float, int]]): What `_comparable` returned.
+        size_bytes (int): Size of the file.
+
+    Returns:
+        TimeRange | None: As `predict`.
+    """
+    size = max(size_bytes, SIZE_FLOOR_BYTES)
+    least, most = size / SIZE_FACTOR, size * SIZE_FACTOR
+    seconds = [took for took, of_size in comparable if least <= of_size <= most]
     if len(seconds) < MIN_RUNS:
         return None
     return _if_telling(*_deciles(seconds))
@@ -326,14 +355,17 @@ def _apart(shorter: float, longer: float) -> bool:
     return longer >= APART_FACTOR * shorter and longer - shorter >= APART_SECONDS
 
 
-def _fit(runs: Sequence[RecordingRun]) -> _Line | None:
+@lru_cache(maxsize=32)
+def _fit(runs: tuple[RecordingRun, ...]) -> _Line | None:
     """Fit a line to the times of recordings, if their lengths allow it.
 
     The slope is the median over pairs of runs of clearly different length (a
-    Theil-Sen fit), so that a single odd run does not turn it.
+    Theil-Sen fit), so that a single odd run does not turn it. The pairs grow
+    with the square of the runs, and the runs change only when one finishes, so
+    the last few answers are kept.
 
     Args:
-        runs (Sequence[RecordingRun]): At least four, shortest recording first.
+        runs (tuple[RecordingRun, ...]): At least four, shortest recording first.
 
     Returns:
         _Line | None: Neither part negative, or None unless two runs are of
@@ -386,7 +418,28 @@ class TranscriptionSpeed:
         )
         if len(recent) < MIN_RUNS:
             return None
-        return cls(tuple(recent), _fit(recent))
+        return cls(tuple(recent), _fit(tuple(recent)))
+
+    @cached_property
+    def _lengths(self) -> list[float]:
+        """Length of the recording of each run, in their order."""
+        return [run.audio_seconds for run in self.runs]
+
+    def _near(self, audio_seconds: float) -> tuple[RecordingRun, ...]:
+        """Return the runs of recordings half to twice as long as one.
+
+        Found by their place, as the runs are in order of length and there may
+        be many recordings to predict.
+
+        Args:
+            audio_seconds (float): Length of the recording.
+
+        Returns:
+            tuple[RecordingRun, ...]: Those runs, shortest recording first.
+        """
+        first = bisect.bisect_left(self._lengths, audio_seconds / LENGTH_FACTOR)
+        past = bisect.bisect_right(self._lengths, audio_seconds * LENGTH_FACTOR)
+        return self.runs[first:past]
 
     def _strays(self, line: _Line, audio_seconds: float) -> tuple[float, float]:
         """Say how far recent runs of recordings like this one lie off the line.
@@ -404,22 +457,13 @@ class TranscriptionSpeed:
                 percentile) of the runs half to twice as long, or of the
                 `MIN_RUNS` nearest in length if those are too few.
         """
-        nearest = sorted(
-            self.runs,
-            key=lambda run: abs(math.log(run.audio_seconds / audio_seconds)),
-        )
-        near = sum(
-            audio_seconds / LENGTH_FACTOR
-            <= run.audio_seconds
-            <= audio_seconds * LENGTH_FACTOR
-            for run in nearest
-        )
-        return _deciles(
-            [
-                run.seconds / line.at(run.audio_seconds)
-                for run in nearest[: max(near, MIN_RUNS)]
-            ]
-        )
+        near: Sequence[RecordingRun] = self._near(audio_seconds)
+        if len(near) < MIN_RUNS:
+            near = sorted(
+                self.runs,
+                key=lambda run: abs(math.log(run.audio_seconds / audio_seconds)),
+            )[:MIN_RUNS]
+        return _deciles([run.seconds / line.at(run.audio_seconds) for run in near])
 
     def predict(self, audio_seconds: float) -> TimeRange | None:
         """Say how long the transcription of a recording is likely to take.
@@ -437,13 +481,7 @@ class TranscriptionSpeed:
                 too little is known about recordings of this length.
         """
         if self.line is None:
-            near = [
-                run
-                for run in self.runs
-                if audio_seconds / LENGTH_FACTOR
-                <= run.audio_seconds
-                <= audio_seconds * LENGTH_FACTOR
-            ]
+            near = self._near(audio_seconds)
             if len(near) < MIN_RUNS:
                 return None
             scales = [audio_seconds / run.audio_seconds for run in near]
@@ -761,17 +799,21 @@ def _durations(
         elif record.audio_seconds is not None:
             kind = (record.pipeline, record.file_type)
             recordings[job_id] = kind, record.audio_seconds
+    lists = {job_id: tuple(record.run_lists) for job_id, record in documents.items()}
     history = store.get_run_times(
-        sorted({key for record in documents.values() for key in record.run_lists}),
+        sorted({key for keys in lists.values() for key in keys}),
         sorted({kind for kind, _ in recordings.values()}),
     )
+    # #ASSUME: Timing: every status request of an unfinished batch does this for
+    # every job that waits, in a thread that competes with uploads for the CPU.
+    # #VERIFY: what does not depend on the file is done once for each kind.
+    comparable = {
+        keys: _comparable([run for key in keys for run in history.by_size[key]], now)
+        for keys in set(lists.values())
+    }
     predicted = {
-        job_id: predict(
-            [run for key in record.run_lists for run in history.by_size[key]],
-            record.size_bytes,
-            now,
-        )
-        for job_id, record in documents.items()
+        job_id: _from_comparable(comparable[keys], documents[job_id].size_bytes)
+        for job_id, keys in lists.items()
     }
     # Learnt once for each kind, however many recordings wait
     speeds = {

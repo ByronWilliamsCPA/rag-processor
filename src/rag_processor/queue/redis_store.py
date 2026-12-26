@@ -156,6 +156,17 @@ return {status, batch[1], completed, failed, total}
 # because Redis out of memory refuses a transaction, but still runs a ZREM.
 #
 # KEYS: the job, the deadlines. ARGV: job ID, the run that stopped.
+# One command for any number of hashes. A pipeline with an HMGET for each costs
+# the gateway several times more to send and to parse, on every status request
+# of an unfinished batch, for every job that waits.
+_HASH_FIELDS_SCRIPT = """
+local rows = {}
+for i, key in ipairs(KEYS) do
+    rows[i] = redis.call('HMGET', key, unpack(ARGV))
+end
+return rows
+"""
+
 _CLEAR_DEADLINE_SCRIPT = """
 if redis.call('EXISTS', KEYS[1]) == 1 then
     local run = redis.call('HGET', KEYS[1], 'trace_id')
@@ -1404,10 +1415,12 @@ class RedisStore:
             list[list[str | None]]: For each key, the values of `fields`, None
                 where there is none.
         """
-        pipe = self._redis.pipeline(transaction=False)
-        for key in keys:
-            pipe.hmget(key, list(fields))
-        return cast("list[list[str | None]]", pipe.execute())
+        if not keys:
+            return []
+        return cast(
+            "list[list[str | None]]",
+            self._redis.eval(_HASH_FIELDS_SCRIPT, len(keys), *keys, *fields),
+        )
 
     def get_batches_by_email(self, email: str) -> list[Batch]:
         """List the batches that were uploaded under an email address.

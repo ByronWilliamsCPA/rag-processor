@@ -25,6 +25,7 @@ from rag_processor.models.batch import Batch, BatchStatus
 from rag_processor.models.job import Job, JobStatus
 from rag_processor.models.job import Pipeline as ProcessingPipeline
 from rag_processor.models.job_warnings import JobWarning
+from rag_processor.queue import estimate as estimate_module
 from rag_processor.queue import jobs as jobs_module
 from rag_processor.queue.client import QueueClient
 from rag_processor.queue.estimate import MIN_RUNS, estimate_time_remaining
@@ -245,6 +246,51 @@ def test_estimating_takes_four_round_trips_whatever_is_queued(
     assert found is not None
     # The queues, the workers, the other jobs' records, and the past run times
     assert sent[0] == 4
+
+
+def test_many_hashes_are_read_at_once_with_gaps_left_as_none(
+    store: RedisStore,
+) -> None:
+    store._redis.hset("one", mapping={"a": "1", "b": "2"})
+    store._redis.hset("three", mapping={"b": "3"})
+
+    with round_trips() as sent:
+        rows = store.get_hash_fields(["one", "two", "three"], ("a", "b"))
+        none = store.get_hash_fields([], ("a", "b"))
+
+    assert rows == [["1", "2"], [None, None], [None, "3"]]
+    assert none == []
+    assert sent[0] == 1
+
+
+@pytest.mark.parametrize("files", [6, 60])
+def test_runs_are_readied_once_for_each_kind_however_many_files_wait(
+    files: int,
+) -> None:
+    """Predicting is done for every file that waits, on every status request."""
+    server = fakeredis.FakeServer()
+    store = RedisStore(fakeredis.FakeRedis(server=server, decode_responses=True))
+    raw = fakeredis.FakeRedis(server=server)
+    client = QueueClient(redis_client=raw)
+    Worker(list(client.queue_lists()), connection=raw, name="one").register_birth()
+    for _ in range(MIN_RUNS):
+        store.record_run_time(ProcessingPipeline.OCR.value, "application/pdf", 10, 1.0)
+    batch, jobs = _new_batch(*[JobStatus.QUEUED] * files)
+    for job in jobs:
+        job.routed_to = ProcessingPipeline.OCR
+    with (
+        patch.object(jobs_module, "get_redis_store", return_value=store),
+        patch.object(jobs_module, "get_queue_client", return_value=client),
+    ):
+        jobs_module.enqueue_batch_jobs(batch, jobs)
+
+    with patch.object(
+        estimate_module, "_comparable", wraps=estimate_module._comparable
+    ) as readied:
+        found = estimate_time_remaining(batch, jobs, store, client.queue_lists())
+
+    assert found is not None
+    assert readied.call_count == 1
 
 
 # --- Status of a batch -----------------------------------------------------
