@@ -82,6 +82,7 @@ These are the limits with the standard settings. Here 1 MB is 1,048,576 bytes.
 | --- | --- |
 | Any file, through the web page | 90 MB |
 | PDF and image files (PDF, PNG, JPEG, TIFF, WebP) | 50 MB |
+| Length of a recording, audio or video | 4 hours |
 | Pages of a PDF that are processed | The first 100 |
 | Pages of a TIFF that are processed | The first 1 |
 | Files sent in one request | 100 |
@@ -89,6 +90,9 @@ These are the limits with the standard settings. Here 1 MB is 1,048,576 bytes.
 - The hint under the upload box shows the size limits in force, for example
   "Max 90MB per file (PDF and image files: 50MB)". Trust the hint if it differs from this page.
 - The page limits belong to the processing service. Your operator can change them.
+- The length of a recording is checked when you upload it, not when you choose it. A longer one
+  is listed under **Files not accepted**. Cut it into parts. Saving it in a smaller format does
+  not help. Your operator can change the limit.
 - You can choose more than 100 files, or more than 90 MB in total. The page sends them in
   several requests, and each request becomes a batch of its own.
 - Your operator can set lower limits for one request. The page then follows them.
@@ -100,7 +104,8 @@ The page refuses some files as soon as you choose them: an unsupported ending, m
 The reason appears in a red box.
 
 The server checks the rest when you upload. It refuses, for example, empty files, PDFs that
-need a password and damaged PDFs. Accepted files are still uploaded, and the others are listed
+need a password, damaged PDFs and recordings over the length limit. Accepted files are still
+uploaded, and the others are listed
 under **Files not accepted** with the reason. If the server refuses every file, nothing is
 uploaded, and the reasons appear in a red box.
 

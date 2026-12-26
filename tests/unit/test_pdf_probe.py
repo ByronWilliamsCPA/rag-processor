@@ -253,9 +253,10 @@ class TestSameAsPdfplumber:
         )
         resources = pdf.add(b"<< /Font << /F1 %d 0 R >> >>" % font)
         pdf.page(b"BT /F1 9 Tf 72 700 Td (words) Tj ET", resources=resources)
+        content = io.BytesIO(pdf.build())
 
         with pytest.raises(UnreadablePdfError, match="damaged"):
-            measure_text(io.BytesIO(pdf.build()), max_pages=10)
+            measure_text(content, max_pages=10)
 
 
 # The uvicorn command, reduced to what matters here: it imports the server, and a

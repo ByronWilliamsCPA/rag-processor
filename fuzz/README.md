@@ -39,6 +39,11 @@ Tests JWT token parsing and header extraction:
 - UTF-8 decoding edge cases
 - Header parsing vulnerabilities
 
+### `fuzz_media_duration.py`
+
+Tests `measure_duration()`, which reads the length of a recording from the headers of WAV, FLAC,
+MP3, Ogg, MP4 and WebM files. Any exception is a finding: the function answers with seconds or None.
+
 ## Running Locally
 
 ### Prerequisites
@@ -62,6 +67,9 @@ uv run python fuzz/fuzz_file_detector.py -max_total_time=60
 
 # JWT validation fuzzer
 uv run python fuzz/fuzz_jwt_validation.py -max_total_time=60
+
+# Recording length fuzzer; seed it with a folder of real recordings if you have one
+uv run python fuzz/fuzz_media_duration.py corpus/ -max_total_time=60
 ```
 
 For longer fuzzing sessions:
@@ -85,6 +93,7 @@ uv run python fuzz/fuzz_file_detector.py -seed=12345
 uv run python fuzz/fuzz_jwt_validation.py -runs=10000
 uv run python fuzz/fuzz_file_classifier.py -runs=10000
 uv run python fuzz/fuzz_file_detector.py -runs=10000
+uv run python fuzz/fuzz_media_duration.py -runs=10000
 ```
 >
 A replacement workflow is tracked in the project backlog. Until then, the

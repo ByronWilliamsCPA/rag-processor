@@ -17,6 +17,9 @@
 #   max_file_size_mb
 #                Largest file the service accepts. Larger uploads are refused at
 #                once. Keep it equal to the service's own setting.
+#   max_duration_hours
+#                Longest recording the service accepts. Longer ones are refused at
+#                upload. Keep it equal to the service's own setting.
 #   retries      Only for temporary failures: no connection, a timeout, HTTP 429
 #                and 5xx. A recording is sent to Prepare-Audio again only if it
 #                cannot have been taken (no connection, 429 or 503): a second copy
@@ -52,6 +55,8 @@ pipelines:
     timeout: 7200
     # The service's AUDIO_MAX_FILE_SIZE_MB.
     max_file_size_mb: "${PREPARE_AUDIO_MAX_FILE_SIZE_MB:-500}"
+    # The service's AUDIO_MAX_DURATION_HOURS.
+    max_duration_hours: "${PREPARE_AUDIO_MAX_DURATION_HOURS:-4}"
     retries:
       max_attempts: 5
       initial_delay: 2.0
