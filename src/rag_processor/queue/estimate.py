@@ -36,7 +36,8 @@ no queue with files of the batch is not waited for, whatever it does.)
 # #EDGE: Data integrity: size is all that is known about a document's content.
 # One that takes far longer than others of its size is under-estimated until it
 # has run past the usual time.
-# #VERIFY: recordings go by their length; see tests/e2e/test_estimate.py.
+# #VERIFY: the estimate is then withdrawn (`OVERRUN_GRACE_SECONDS`);
+# tests/unit/test_estimate.py.
 
 # #ASSUME: External Resources: a transcription takes a fixed time plus time in
 # proportion to the length of the audio, neither negative. What grows with the

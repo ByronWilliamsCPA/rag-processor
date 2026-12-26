@@ -151,13 +151,15 @@ recordings at least twice as long, and a minute longer, than two others. The ran
 half to twice as long (or, if fewer than 5, the 5 nearest in length) stray from the line, from the 10th to the 90th
 percentile. The line is trusted between the second shortest and the second longest recording that ran.
 For a shorter or longer one, the time may grow in proportion to the length or not at all, so beyond about half or twice
-those lengths there is no estimate. Until the lengths differ enough for a line, a recording is compared only with runs
-of recordings from half to twice as long, and needs 5 of them.
+those lengths there is no estimate, unless both ends of the range are within 2 seconds of each other. Until the lengths
+differ enough for a line, a recording is compared only with runs of recordings from half to twice as long, and needs
+5 of them.
 
 A recording has no known length, and so no estimate, if its headers do not give it (a WebM saved straight from a
-browser recorder, a fragmented MP4, a FLAC without a sample count), if they give only a floor under it (an MP3 whose
-bit rate varies and that states no frame count, or whose header does not fit its size), or if it was uploaded before
-lengths were kept. Such a job also holds up the estimates of batches queued behind it.
+browser recorder, a FLAC without a sample count), if they give only a floor under it (an MP3 whose bit rate varies and
+that states no frame count, or whose header does not fit its size; a fragmented MP4; an MP4 whose media header and
+sample table disagree), or if it was uploaded before lengths were kept. Such a job also holds up the estimates of
+batches queued behind it.
 
 The run times say nothing about the load on a service. If it slows down, estimates lag until new runs are recorded.
 

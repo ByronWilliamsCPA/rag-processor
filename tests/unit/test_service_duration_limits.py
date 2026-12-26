@@ -285,9 +285,15 @@ def test_the_length_is_kept_where_the_service_has_no_limit() -> None:
         ("browser.webm", media.webm(None), "video/webm"),
         # Varying bit rate and no frame count: the reading is only a floor
         ("vbr.mp3", media.id3() + media.mp3(30) + media.mp3(30, kbps=64), "audio/mpeg"),
+        # The first fragment only: the rest of the recording follows it
+        (
+            "frag.m4a",
+            media.movie(media.track(5), media.box(b"mvex"), brand=b"M4A "),
+            "audio/mp4",
+        ),
         ("note.md", b"# Note\n", "text/markdown"),
     ],
-    ids=["no duration", "only a floor", "a document"],
+    ids=["no duration", "only a floor", "a first fragment", "a document"],
 )
 def test_no_length_is_kept_where_it_is_not_known(
     file: tuple[str, bytes, str],
