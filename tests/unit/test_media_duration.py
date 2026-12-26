@@ -409,6 +409,31 @@ def test_a_length_that_the_headers_give_is_whole(content: bytes) -> None:
     assert _whole(content)
 
 
+def test_the_first_fragment_of_an_mp4_is_only_a_floor() -> None:
+    """As FFmpeg writes with `-movflags frag_keyframe`: the rest follows."""
+    opening = media.movie(media.track(5), media.box(b"mvex", bytes(8)))
+
+    length = measure_length(io.BytesIO(opening), len(opening))
+
+    assert length == (pytest.approx(5), False)
+
+
+@pytest.mark.parametrize(
+    "trak",
+    [
+        media.track(90, declared=600),
+        media.track(600, declared=90),
+    ],
+    ids=["samples missing", "header short"],
+)
+def test_an_mp4_whose_header_and_samples_disagree_is_not_whole(trak: bytes) -> None:
+    assert not _whole(media.movie(trak))
+
+
+def test_the_rounding_of_an_mp4_header_leaves_its_length_whole() -> None:
+    assert _whole(media.movie(media.track(90, declared=90.04)))
+
+
 def test_an_mp3_of_varying_bit_rate_without_a_count_is_only_a_floor() -> None:
     assert not _whole(media.mp3(30) + media.mp3(30, kbps=64))
 

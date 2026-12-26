@@ -118,7 +118,8 @@ class Length(NamedTuple):
     Attributes:
         seconds (float): The reading, never meant to be above FFprobe's.
         whole (bool): False if it is only a floor: the recording may well last
-            longer (an MP3 of varying bit rate that states no frame count).
+            longer (an MP3 of varying bit rate that states no frame count, or a
+            fragmented MP4 that lists its first fragment in front).
     """
 
     seconds: float
@@ -935,8 +936,10 @@ def _mp4(source: _Source, start: int) -> float | None:
     header declares and not beyond what the edit list plays. The duration in the
     movie header is not used by it, nor here.
 
-    A fragmented file lists its samples piece by piece; its length is left
-    unknown.
+    A fragmented file lists its samples piece by piece, and only those in front
+    are added up here: none, which leaves the length unknown, or the first
+    fragment, which makes the reading a floor. It is a floor too where the media
+    header and the samples of a track disagree.
 
     Args:
         source (_Source): The file.
@@ -953,16 +956,26 @@ def _mp4(source: _Source, start: int) -> float | None:
         return None
     movie_scale = 0
     traks: list[_Box] = []
+    # #CRITICAL: Data Integrity: `frag_keyframe` without `empty_moov` leaves the
+    # first fragment's samples in `moov`: seconds of a recording of hours.
+    # #VERIFY: `mvex`, which a fragmented file has to carry, marks the reading
+    # as a floor; test_media_duration.py.
     for box in _boxes(source, moov.body, moov.end):
         if box.kind == b"mvhd":
             movie_scale = _timing(source, box)[0]
         elif box.kind == b"trak" and len(traks) < _MAX_TRACKS:
             traks.append(box)
+        elif box.kind == b"mvex":
+            source.floor_only = True
     longest: float | None = None
     for trak in traks:
         track = _track(source, trak)
         if track.handler not in _PLAYED_TRACKS or not track.scale:
             continue
+        # A table cut off, or a header that says less than the samples do
+        apart = abs(track.declared - track.sampled)
+        if apart > max(track.declared, track.sampled) // 16:
+            source.floor_only = True
         seconds = min(track.declared, track.sampled) / track.scale
         if track.edited and movie_scale:
             seconds = min(seconds, track.edited / movie_scale)
