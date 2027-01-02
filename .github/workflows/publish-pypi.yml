@@ -25,7 +25,7 @@ jobs:
   publish:
     name: Publish Package
     if: vars.PYPI_PUBLISH_ENABLED == 'true'
-    uses: ByronWilliamsCPA/.github/.github/workflows/python-publish-pypi.yml@74cfc8e9d1ea1f6babc40bea102b3071af620942 # main
+    uses: ByronWilliamsCPA/.github/.github/workflows/python-publish-pypi.yml@3255dd25ba7a0dc875e5f0dbde1ec139d4a93daa # main
     with:
       python-version: '3.12'
       package-name: 'rag-processor'
